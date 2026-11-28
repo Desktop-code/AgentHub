@@ -2,6 +2,7 @@ package com.agenthub.runtime.application;
 
 import com.agenthub.agent.domain.model.AgentDef;
 import com.agenthub.agent.domain.model.AgentRunMode;
+import com.agenthub.agent.domain.model.AgentRuntimeConfig;
 import com.agenthub.agent.domain.model.AgentStatus;
 import com.agenthub.agent.domain.repository.AgentDefRepository;
 import com.agenthub.agent.application.ReceptionSchemeResolver;
@@ -63,6 +64,8 @@ import com.agenthub.runtime.domain.service.VisionOcrTexts;
 import com.agenthub.runtime.domain.service.WorkbenchChoiceJson;
 import com.agenthub.runtime.domain.service.WorkflowRunJson;
 import com.agenthub.runtime.application.router.MaPauseSignal;
+import com.agenthub.runtime.application.router.MaRoundPlanJournal;
+import com.agenthub.runtime.application.router.MaRoundPlanTurn;
 import com.agenthub.runtime.infra.agentscope.ReActTrialExecutor;
 import com.agenthub.runtime.infra.agentscope.VisionOcrExecutor;
 import com.agenthub.workflow.domain.model.WorkflowRun;
@@ -489,6 +492,31 @@ public class TrialRunAppService {
                 }
                 userText = option.get().label();
             }
+            /*
+             * 先分流这一次回复：点原有「先停在这里」沿用现有收口；用户自己打字明确要求停止
+             * （含「其它，我自己说」）结束本轮，不交给下一步；其余一律按答复继续。
+             * 分流必须在机械交接 / 续跑之前完成，规则吃不准才走一次方案已绑定模型。
+             */
+            MaReplyResumer.ReplyIntent intent = maReplies.replyIntent(session, state, optionKey, userText);
+            if (intent == MaReplyResumer.ReplyIntent.HOLD) {
+                MessageResp stopped = stopMaWait(session, state, userText, progress, false);
+                if (stopped != null) {
+                    return stopped;
+                }
+            } else if (intent == MaReplyResumer.ReplyIntent.STOP) {
+                MessageResp stopped = stopMaWait(session, state, userText, progress, true);
+                if (stopped != null) {
+                    return stopped;
+                }
+            }
+            // 「让检查重新检查」：先累加缺结论重试次数，续跑后到顶才不会只剩空转按钮
+            if (com.agenthub.runtime.application.router.GateReworkPolicy.isRetryOption(
+                    state.getChoice(), optionKey, userText)
+                    || com.agenthub.runtime.application.router.MemberConclusionTexts.isRefillOption(
+                    state.getChoice(), optionKey, userText)) {
+                // 检查的「重新检查」和设计 / 实现的「再补一次」都累加在当前停等成员的键上，互不串
+                bumpGateMissingRetry(state);
+            }
             MessageResp resp = chooseMaReply(session, state, userText, progress);
             if (resp != null) {
                 return resp;
@@ -667,6 +695,12 @@ public class TrialRunAppService {
             throw new BizException(ErrorCode.BAD_REQUEST, "该会话正在执行");
         }
         boolean liveStarted = false;
+        /*
+         * 续跑也要一条自己的 trace：这一步会真跑多位专家（设计 / 实现 / 检查 / 打回），
+         * 不 begin 的话 ObsTraceHolder 为空，RouteSpan 全部丢弃，调用追踪里整段消失。
+         * 成功与失败都要收口，失败时把「跑到哪一步失败」写进 trace。
+         */
+        ObsTraceScope trace = obs.begin(session, userText);
         try {
             List<RunEvent> written = new ArrayList<>();
             TrialProgress sink = progress;
@@ -681,17 +715,90 @@ public class TrialRunAppService {
             }
             Optional<MaReplyResumer.Resumed> resumed = maReplies.resumeWaiting(session, state, userText, sink);
             if (resumed.isEmpty()) {
+                obs.finishOk(trace);
                 return null;
             }
             written.addAll(resumed.get().events());
+            /*
+             * 失败轮：已产生的计划帧与成员回合已经由续跑入口落库，这里只补现有失败收口
+             * （ERROR 事件 + 错误摘要 + 轮次记账），会话按现有失败轮规则保持打开。
+             * 不能悄悄按成功收尾：那会把「跑过大半、补课撞限」记成一帆风顺。
+             */
+            if (resumed.get().failed()) {
+                obs.finishError(trace, resumed.get().failure());
+                return fail(session, written, resumed.get().failure(), userText);
+            }
+            obs.finishOk(trace);
             return succeed(session, resumed.get().turn(), written, userText);
+        } catch (BizException ex) {
+            // 方案被停用 / 被删除：等不到续跑了，trace 也要收成失败再交给外层映射
+            obs.finishError(trace, ex.getMessage());
+            throw ex;
+        } catch (RuntimeException ex) {
+            log.warn("方案点选续跑异常 sessionId={} type={} cause={}",
+                    sessionId, ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
+            obs.finishError(trace, "运行失败", null, ex);
+            throw ex;
         } finally {
-            // 续跑同步结束：快照使命完成，权威数据是刚落库的事件
+            // 续跑同步结束：事件（含失败收口）已经全部落库，这里才丢内存快照
             if (liveStarted) {
                 live.clear(sessionId);
             }
+            obs.clear();
             flight.finish(sessionId);
         }
+    }
+
+    /**
+     * 等待中的方案询问真正收口：清掉等待行，不调模型、不开下一位。
+     *
+     * @param session   当前会话
+     * @param state     等待快照（仅用于校验仍可停）
+     * @param userText  回复展示文案
+     * @param progress  增量出口；可空
+     * @param typedStop true 表示用户自己打字要求停止（非失败收口）；false 表示原有 hold
+     * @return 本轮响应；并发已收口时 null
+     */
+    private MessageResp stopMaWait(RunSession session, MaPauseSnapshot state, String userText,
+                                   TrialProgress progress, boolean typedStop) {
+        Long sessionId = session.getId();
+        if (!flight.tryStart(sessionId)) {
+            throw new BizException(ErrorCode.BAD_REQUEST, "该会话正在执行");
+        }
+        try {
+            Optional<MaReplyResumer.Resumed> stopped = typedStop
+                    ? maReplies.stopWaitingAsUserStop(sessionId, session.getUserId(), userText)
+                    : maReplies.stopWaitingAsReply(sessionId, session.getUserId(), userText);
+            if (stopped.isEmpty()) {
+                return null;
+            }
+            List<RunEvent> written = new ArrayList<>(stopped.get().events());
+            return succeed(session, stopped.get().turn(), written, userText);
+        } finally {
+            flight.finish(sessionId);
+        }
+    }
+
+    /**
+     * 用户点了「让检查重新检查」：在内存快照上累加缺结论重试次数，续跑恢复后决定是否到顶。
+     *
+     * @param state 等待快照；会就地改 {@link MaPauseSnapshot#getGateMissingRetries()}
+     */
+    private static void bumpGateMissingRetry(MaPauseSnapshot state) {
+        if (state == null) {
+            return;
+        }
+        String key = state.pausedKey();
+        if (key.isEmpty()) {
+            return;
+        }
+        java.util.Map<String, Integer> counts = state.getGateMissingRetries();
+        if (counts == null) {
+            counts = new java.util.LinkedHashMap<>();
+            state.setGateMissingRetries(counts);
+        }
+        int next = Math.max(0, counts.getOrDefault(key, 0)) + 1;
+        counts.put(key, next);
     }
 
     /**
@@ -1130,6 +1237,26 @@ public class TrialRunAppService {
     }
 
     /**
+     * 业务方案是否按「本轮计划」的停等口径执行。所属域：runtime。
+     *
+     * <p>判定必须与 {@code SchemeRoundPlanTracker} 的生成条件对齐：智能网关、入口模板、
+     * 非「路由后串行」、开关关闭都不算；否则会出现「没生成计划却开了停等」或反之。
+     * 嵌套深度不在这里判：调试 / 试跑入口只跑根层，嵌套停等仍由工作台的既有口径覆盖。
+     *
+     * @param spec 方案执行来源；可空
+     * @return true 表示本轮应按计划停等 / 续跑
+     * @implNote 包可见：让同包单测直接锁住「试跑页也开停等」的判定边界，不另起公开 API
+     */
+    static boolean roundPlanPauseAllowed(MaRunSpec spec) {
+        if (spec == null || spec.receptionDefault()
+                || AgentRuntimeConfig.isEntryRouterTemplate(spec.template())) {
+            return false;
+        }
+        AgentRuntimeConfig runtime = spec.runtime();
+        return runtime != null && runtime.isRouterThenSequence() && runtime.maRoundPlanOn();
+    }
+
+    /**
      * 真正跑一轮：单飞 → 落用户事件 → 按运行模式分派 → 落助手与收尾。
      *
      * @param session  已校验归属的会话（幂等闸门已通过）
@@ -1151,10 +1278,6 @@ public class TrialRunAppService {
         List<String> accepted = VisionOcrTexts.normalize(images);
         List<RunEvent> written = new ArrayList<>();
         ObsTraceScope trace = null;
-        // 结构化选项：只有工作台会话才允许本轮出 chips；调试 / 试跑的口径与接线保持不变
-        if (EntryChannel.isWorkbench(session.getEntryChannel())) {
-            ChoiceCaptureHolder.begin();
-        }
         // 正常成功 / 业务失败都算收尾；只有没走到那两支就逃出才把会话收成取消
         boolean settled = false;
         // 只发图时左栏预览用短标签；失败收口也要看得见，不能写成空预览
@@ -1179,6 +1302,17 @@ public class TrialRunAppService {
             // 工作台虚拟根：方案没配判路由模型时回落平台 ROUTER / CHAT 槽；
             // 调试会话（DEBUG）不经过这一步，/api/runtime/trial/** 语义保持原样
             spec = applyWorkbenchJudge(session, spec);
+            /*
+             * 结构化选项的采集槽：工作台照旧开；业务方案开启「本轮计划」时，调试 / 试跑页也要开。
+             * 为什么必须开：串行停等靠「叶子捕获到选项」触发，没开槽就不会有等待态，
+             * 用户下一句只能被当成新问题重新判路由——正是「名单中途变长」的根因。
+             * 开关关闭的旧方案与智能网关仍不开，行为与现网逐字一致。
+             */
+            boolean pauseCapable = EntryChannel.isWorkbench(session.getEntryChannel())
+                    || roundPlanPauseAllowed(spec);
+            if (pauseCapable) {
+                ChoiceCaptureHolder.begin();
+            }
             if (agent == null && spec == null) {
                 throw new TrialFailure("该会话既没有 Agent 也没有可用的编排方案，无法执行");
             }
@@ -1249,8 +1383,10 @@ public class TrialRunAppService {
              * 方案在对话里停等（子专家询问）：同样把这一句当回复而不是新问题。
              * 与工作流等待互斥；带附件时按普通新问题处理，不把附件静默丢掉。
              * 续跑成功后不落 USER 事件，选项清掉、选择写进该子专家卡。
+             * 业务方案开计划时，试跑页（DEBUG）也走这条续跑：只认自己落过的等待行，
+             * 不做跨会话猜测；开关关闭的旧会话仍按新问题处理。
              */
-            Optional<MaPauseSnapshot> waitingMa = EntryChannel.isWorkbench(session.getEntryChannel())
+            Optional<MaPauseSnapshot> waitingMa = pauseCapable
                     && !spoken.isBlank() && accepted.isEmpty() && acceptedFiles.isEmpty()
                     ? maReplies.waitingRun(sessionId)
                     : Optional.empty();
@@ -1268,10 +1404,45 @@ public class TrialRunAppService {
                 mirrored = TrialLiveBuffer.tee(progress, live.recorder(sessionId));
             }
             if (waitingMa.isPresent()) {
+                MaPauseSnapshot maState = waitingMa.get();
+                /*
+                 * 先分流：点原有「先停在这里」沿用现有收口；用户自己打字明确要求停止
+                 * （含「其它，我自己说」）结束本轮，不交给下一步；其余按答复继续。
+                 * 规则吃不准才走一次方案已绑定模型，失败 / 超时按继续。
+                 */
+                MaReplyResumer.ReplyIntent intent = maReplies.replyIntent(session, maState, "", spoken);
+                Optional<MaReplyResumer.Resumed> stopped = intent == MaReplyResumer.ReplyIntent.HOLD
+                        ? maReplies.stopWaitingAsReply(sessionId, session.getUserId(), spoken)
+                        : intent == MaReplyResumer.ReplyIntent.STOP
+                        ? maReplies.stopWaitingAsUserStop(sessionId, session.getUserId(), spoken)
+                        : Optional.empty();
+                if (stopped.isPresent()) {
+                    written.addAll(stopped.get().events());
+                    obs.finishOk(trace);
+                    MessageResp done = succeed(session, stopped.get().turn(), written, titleSeed);
+                    settled = true;
+                    return done;
+                }
+                if (com.agenthub.runtime.application.router.GateReworkPolicy.isRetryOption(
+                        maState.getChoice(), "", spoken)
+                        || com.agenthub.runtime.application.router.MemberConclusionTexts.isRefillOption(
+                        maState.getChoice(), "", spoken)) {
+                    bumpGateMissingRetry(maState);
+                }
                 Optional<MaReplyResumer.Resumed> resumed = maReplies.resumeWaiting(
-                        session, waitingMa.get(), spoken, mirrored);
+                        session, maState, spoken, mirrored);
                 if (resumed.isPresent()) {
                     written.addAll(resumed.get().events());
+                    /*
+                     * 失败轮同样走现有失败收口：过程已经在续跑入口落库，这里只补 ERROR 与轮次记账。
+                     * 输入框续跑与点选项续跑是同一条运行，不能只有一边有失败收口。
+                     */
+                    if (resumed.get().failed()) {
+                        obs.finishError(trace, resumed.get().failure());
+                        MessageResp failed = fail(session, written, resumed.get().failure(), titleSeed);
+                        settled = true;
+                        return failed;
+                    }
                     obs.finishOk(trace);
                     MessageResp done = succeed(session, resumed.get().turn(), written, titleSeed);
                     settled = true;
@@ -1470,20 +1641,35 @@ public class TrialRunAppService {
             // 只有旧 Agent 试跑路径（spec 为空）才把真实 Agent 传进去。
             AgentDef root = schemeTurn ? null : agent;
             // 路由判定也要看得到图片里的文字，否则「这张发票什么时候到期」会判不出意图。
-            // 可点选项开关只对工作台开：调试 / 试跑轮的提示词与旧口径逐字一致，不注入选项块说明。
-            // 走线程上下文而不是加 execute 参数：那是三处入口共用的公开签名。
-            LeafChoiceHolder.set(EntryChannel.isWorkbench(session.getEntryChannel()));
+            // 可点选项开关：工作台照旧开；业务方案开启「本轮计划」时试跑页也开，
+            // 否则子专家无法产出可恢复的询问，停等续跑就退化回「重新选人」。
+            // 开关关闭的旧方案与智能网关保持原口径（不注入选项块说明）。
+            LeafChoiceHolder.set(EntryChannel.isWorkbench(session.getEntryChannel())
+                    || roundPlanPauseAllowed(spec));
+            // 本轮计划 id 的末段用本轮首条事件序号：同一请求内稳定，跨请求不重复
+            MaRoundPlanTurn.begin(String.valueOf(seq));
+            // 计划 / 步骤帧走旁路收集，整轮结束（含失败 / 停等）后按发生顺序落库
+            MaRoundPlanJournal.begin();
             RouterTrialExecutor.RoutedTurn routed;
             try {
                 routed = router.execute(root, spec, query, modelUser, userId,
                         session.getId(), progress, workbenchHint(session, modelUser));
+                // 先落计划卡与步骤，再写各参与者分段：刷新后计划卡仍在执行卡之前
+                seq = timeline.appendPlanFrames(session.getId(), seq, MaRoundPlanJournal.drain(), written);
             } catch (MaPauseSignal pause) {
                 /*
                  * 方案停在某位子专家询问处：落等待态并把已跑成员补写成标准事件。
                  * 这不是失败——本轮以等待说明收尾，下一句回复由 maReplies 直接续跑。
                  */
+                seq = timeline.appendPlanFrames(session.getId(), seq, MaRoundPlanJournal.drain(), written);
                 return maReplies.pauseRun(session.getId(), pause.state(), seq, written);
+            } catch (RuntimeException ex) {
+                // 失败也要把已产生的计划帧落库：时间线必须能看出停在哪一步
+                timeline.appendPlanFrames(session.getId(), seq, MaRoundPlanJournal.drain(), written);
+                throw ex;
             } finally {
+                MaRoundPlanJournal.clear();
+                MaRoundPlanTurn.clear();
                 LeafChoiceHolder.clear();
             }
             // 刀3：单意图成功轮写回沿用线路，多意图轮清空；失败 / 取消走不到这里，不改旧值

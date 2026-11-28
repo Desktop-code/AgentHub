@@ -1,5 +1,10 @@
 package com.agenthub.runtime.domain.service;
 
+import com.agenthub.runtime.domain.model.MaPlanCursor;
+import com.agenthub.runtime.domain.model.MaPlanGate;
+import com.agenthub.runtime.domain.model.MaPlanJoin;
+import com.agenthub.runtime.domain.model.MaPlanMember;
+import com.agenthub.runtime.domain.model.MaRoundPlan;
 import com.agenthub.runtime.domain.model.PlanStep;
 import com.agenthub.runtime.domain.model.PlanState;
 import com.agenthub.runtime.domain.model.PlanView;
@@ -26,6 +31,8 @@ import java.util.Optional;
  * plan: {"planId":"...","state":"PENDING","steps":[{"seq":1,"title":"...","detail":"..."}]}
  * step: {"seq":1,"title":"...","state":"DONE","text":"该步结果"}
  * </pre>
+ * 业务方案本轮计划在同一 plan 根上追加 version / members / gates / join / cursor；
+ * 单 Agent 计划没有这些字段，旧 JSON 解析后仍只得到三列，行为不变。
  * 状态更新类 plan 事件不带 steps（前端沿用已有步骤），与 {@link PlanView#stateOnly} 一致。
  */
 public final class PlanJson {
@@ -58,6 +65,10 @@ public final class PlanJson {
             steps.add(one);
         }
         root.set("steps", steps);
+        // 方案级本轮计划：字段只在有值时写，旧单 Agent 计划 JSON 形状保持不变
+        if (plan.maPlan() != null) {
+            writeRoundPlan(root, plan.maPlan());
+        }
         return root.toString();
     }
 
@@ -74,6 +85,19 @@ public final class PlanJson {
         root.put("title", step.title());
         root.put("state", step.state() == null ? StepState.FAILED.name() : step.state().name());
         root.put("text", step.text());
+        // 方案级坐标：缺省不写，单 Agent 计划的事件形状保持不变
+        if (step.planId() != null) {
+            root.put("planId", step.planId());
+        }
+        if (step.memberKey() != null) {
+            root.put("memberKey", step.memberKey());
+        }
+        if (step.round() != null) {
+            root.put("round", step.round());
+        }
+        if (step.dispatchId() != null) {
+            root.put("dispatchId", step.dispatchId());
+        }
         return root.toString();
     }
 
@@ -102,7 +126,8 @@ public final class PlanJson {
                             one.path("title").asText(""), one.path("detail").asText("")));
                 }
             }
-            return Optional.of(new PlanView(planId, state, steps));
+            MaRoundPlan maPlan = readRoundPlan(root, planId);
+            return Optional.of(new PlanView(planId, state, steps, maPlan));
         } catch (Exception ex) {
             return Optional.empty();
         }
@@ -116,5 +141,91 @@ public final class PlanJson {
         }
         // 状态缺失按「执行失败」处理：伪装成已完成会让界面显示错误结论
         return PlanState.FAILED;
+    }
+
+    /**
+     * 把方案级本轮计划写到 plan 根上。字段名与前端 TrialPlanView 一一对应。
+     *
+     * @param root     plan 根
+     * @param maPlan   本轮计划
+     */
+    private static void writeRoundPlan(ObjectNode root, MaRoundPlan maPlan) {
+        root.put("version", maPlan.version());
+        ArrayNode members = JSON.createArrayNode();
+        for (MaPlanMember member : maPlan.members()) {
+            ObjectNode one = JSON.createObjectNode();
+            one.put("key", member.key());
+            one.put("title", member.title());
+            one.put("role", member.role());
+            members.add(one);
+        }
+        root.set("members", members);
+        ArrayNode gates = JSON.createArrayNode();
+        for (MaPlanGate gate : maPlan.gates()) {
+            ObjectNode one = JSON.createObjectNode();
+            one.put("gateKey", gate.gateKey());
+            one.put("reworkToKey", gate.reworkToKey());
+            one.put("maxRounds", gate.maxRounds());
+            one.put("onExhaust", gate.onExhaust());
+            gates.add(one);
+        }
+        root.set("gates", gates);
+        ObjectNode join = JSON.createObjectNode();
+        join.put("policy", maPlan.join().policy());
+        join.put("timeoutPolicy", maPlan.join().timeoutPolicy());
+        join.put("partialPolicy", maPlan.join().partialPolicy());
+        root.set("join", join);
+        MaPlanCursor cursor = maPlan.cursor();
+        ObjectNode cursorNode = JSON.createObjectNode();
+        cursorNode.put("stepIndex", cursor.stepIndex());
+        cursorNode.put("currentKey", cursor.currentKey());
+        cursorNode.put("round", cursor.round());
+        cursorNode.put("state", cursor.state());
+        root.set("cursor", cursorNode);
+    }
+
+    /**
+     * 从 plan 根解析方案级本轮计划；没有 version / members / cursor 时返回 null。
+     *
+     * @param root    plan 根
+     * @param planId  计划 id
+     * @return 本轮计划；旧单 Agent JSON 返回 null
+     */
+    private static MaRoundPlan readRoundPlan(JsonNode root, String planId) {
+        boolean hasRoundShape = root.has("version") || root.has("members") || root.has("cursor");
+        if (!hasRoundShape) {
+            return null;
+        }
+        int version = root.path("version").asInt(1);
+        List<MaPlanMember> members = new ArrayList<>();
+        JsonNode memberArray = root.path("members");
+        if (memberArray.isArray()) {
+            for (JsonNode one : memberArray) {
+                members.add(new MaPlanMember(one.path("key").asText(""),
+                        one.path("title").asText(""), one.path("role").asText(MaPlanMember.ROLE_WORK)));
+            }
+        }
+        List<MaPlanGate> gates = new ArrayList<>();
+        JsonNode gateArray = root.path("gates");
+        if (gateArray.isArray()) {
+            for (JsonNode one : gateArray) {
+                gates.add(new MaPlanGate(one.path("gateKey").asText(""),
+                        one.path("reworkToKey").asText(""), one.path("maxRounds").asInt(1),
+                        one.path("onExhaust").asText(MaPlanGate.ON_EXHAUST_ACCEPT_CURRENT)));
+            }
+        }
+        JsonNode joinNode = root.path("join");
+        MaPlanJoin join = joinNode.isObject()
+                ? new MaPlanJoin(joinNode.path("policy").asText(MaPlanJoin.WAIT_ALL),
+                        joinNode.path("timeoutPolicy").asText(MaPlanJoin.TIMEOUT_DEGRADE),
+                        joinNode.path("partialPolicy").asText(MaPlanJoin.PARTIAL_SUCCESS))
+                : MaPlanJoin.DEFAULT;
+        JsonNode cursorNode = root.path("cursor");
+        MaPlanCursor cursor = cursorNode.isObject()
+                ? new MaPlanCursor(cursorNode.path("stepIndex").asInt(1),
+                        cursorNode.path("currentKey").asText(""), cursorNode.path("round").asInt(1),
+                        cursorNode.path("state").asText(MaPlanCursor.STATE_EXECUTING))
+                : null;
+        return new MaRoundPlan(planId, version, members, gates, join, cursor);
     }
 }

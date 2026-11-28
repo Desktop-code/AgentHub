@@ -438,43 +438,35 @@
             字段一行一个：Label 里带问号图标后，两列并排会把长标签挤到换行，
             纵向排列也更好按「策略 → 输出 → 规模 → 开关 → 模板专属」顺序读。
           -->
-          <el-form-item>
+          <el-form-item v-if="!isSerialMode">
             <template #label>
               <span class="label-with-tip">
                 上下文策略
                 <el-tooltip
                   placement="top"
-                  :content="isSerialMode
-                    ? '路由后串行已锁定为继承前置结果。' + MA_SERIAL_WORKFLOW_HINT
-                    : '意图路由分发默认隔离：并行的子只看自己的子问题，互不传结论。'"
+                  content="意图路由分发默认隔离：并行的子只看自己的子问题，互不传结论。"
                 >
                   <el-icon class="tip-icon"><QuestionFilled /></el-icon>
                 </el-tooltip>
               </span>
             </template>
-            <el-select v-model="form.config.maContextPolicy" class="full-width" :disabled="isSerialMode">
-              <el-option v-if="!isSerialMode" label="隔离（子只看用户原问/子问）" value="ISOLATED" />
-              <el-option :label="isSerialMode ? '继承前置结果（锁定）' : '只看前置摘要（仅串行）'" value="PRIOR_SUMMARY_ONLY" />
-              <el-option v-if="!isSerialMode" label="共享草稿区（本轮内存）" value="SHARED_SCRATCH" />
+            <el-select v-model="form.config.maContextPolicy" class="full-width">
+              <el-option label="隔离（子只看用户原问/子问）" value="ISOLATED" />
+              <el-option label="只看前置摘要（仅串行）" value="PRIOR_SUMMARY_ONLY" />
+              <el-option label="共享草稿区（本轮内存）" value="SHARED_SCRATCH" />
             </el-select>
-            <el-alert
-              v-if="isSerialMode"
-              type="info"
-              show-icon
-              :closable="false"
-              class="block-alert"
-              :title="MA_SERIAL_WORKFLOW_HINT"
-            />
           </el-form-item>
-          <el-form-item>
+          <!--
+            终答模式只对本轮不生成计划的方案有意义：本轮计划打开后由计划收口，这一行不再展示。
+            行隐藏不清值——answerMode 仍随详情回填、随保存原样提交，关掉计划开关就恢复原选择。
+          -->
+          <el-form-item v-if="!roundPlanHidesAnswerMode">
             <template #label>
               <span class="label-with-tip">
                 终答模式
                 <el-tooltip
                   placement="top"
-                  :content="supportsVote
-                    ? '直接拼接：按序串起子结果；模型汇总：由模型合并成一份终答；投票选优：模型评选一路终答，失败则拼接。'
-                    : '直接拼接：按序串起子结果；模型汇总：由模型合并成一份终答。'"
+                  content="直接拼接：按序串起子结果；模型汇总：由模型合并成一份终答。"
                 >
                   <el-icon class="tip-icon"><QuestionFilled /></el-icon>
                 </el-tooltip>
@@ -484,9 +476,14 @@
             <el-radio-group v-model="form.config.answerMode" :disabled="isEntryScheme">
               <el-radio value="CONCAT">直接拼接</el-radio>
               <el-radio value="SUMMARIZE">模型汇总</el-radio>
-              <!-- 投票选优只对「等齐后统一出终答」的模板开放，与后端 supportsVote 同口径 -->
-              <el-radio v-if="supportsVote" value="VOTE">投票选优</el-radio>
             </el-radio-group>
+            <!--
+              旧配置可能已存成投票选优：本页不再提供该选项，也不改写已存值，
+              运行时仍按原逻辑走投票；这里只说明现状，避免单选组看起来像没选中。
+            -->
+            <span v-if="supportsVote && form.config.answerMode === 'VOTE'" class="field-hint block-hint">
+              该方案此前保存为「投票选优」：本页不再提供该选项，已存值保持不改，运行时仍按投票选优执行。
+            </span>
           </el-form-item>
           <el-form-item>
             <template #label>
@@ -536,6 +533,47 @@
               </span>
             </template>
             <el-switch v-model="form.config.maAllowParentHistoryWhenSingle" />
+          </el-form-item>
+          <!--
+            本轮计划只对业务方案的「路由后串行」生效：入口由平台固定口径，其它模板不生成计划，
+            故不在这里放一个点了却无效的开关。
+          -->
+          <el-form-item v-if="isSerialMode && !isEntryScheme">
+            <template #label>
+              <span class="label-with-tip">
+                生成本轮计划
+                <el-tooltip
+                  placement="top"
+                  content="打开后开跑先锁定成员与顺序、生成计划卡并落库，再按计划派出子 Agent；刷新后可看到执行光标。"
+                >
+                  <el-icon class="tip-icon"><QuestionFilled /></el-icon>
+                </el-tooltip>
+              </span>
+            </template>
+            <el-switch v-model="form.config.maRoundPlanEnabled" />
+            <span class="field-hint block-hint">默认关闭；旧方案保持现有分发行为。</span>
+          </el-form-item>
+          <!--
+            主及时纠错依赖本轮计划的名单与光标：只有生成本轮计划时才生效，
+            因此没有计划开关的模板不显示这个开关，避免「点开了却无效」。
+            它不依赖名单里是否存在检查 / 验收角色：没有闸门时同样可以打开并保存。
+          -->
+          <el-form-item v-if="isSerialMode && !isEntryScheme && form.config.maRoundPlanEnabled">
+            <template #label>
+              <span class="label-with-tip">
+                主及时纠错
+                <el-tooltip
+                  placement="top"
+                  content="子 Agent 交卷后，方案主只判断是否严重偏离任务；这不是检查或验收，没有检查角色时也可以打开。关闭时交接不调模型。"
+                >
+                  <el-icon class="tip-icon"><QuestionFilled /></el-icon>
+                </el-tooltip>
+              </span>
+            </template>
+            <el-switch v-model="form.config.maTimelyCorrection" />
+            <span class="field-hint block-hint">
+              默认关闭；这不是检查或验收，没有检查角色时也可以打开，主只在成员交卷后判断是否严重偏离。
+            </span>
           </el-form-item>
         </section>
         </el-tab-pane>
@@ -670,6 +708,16 @@ const isEntryScheme = computed(() => isEntryRouterTemplate(form.template))
 /** 路由后串行：上下文锁定为继承前置结果，执行顺序可编 */
 const isSerialMode = computed(
   () => canonicalMaTemplate(form.template) === MA_LIST_TEMPLATE_ROUTER_THEN_SEQUENCE
+)
+/**
+ * 终答模式是否整行隐藏。
+ *
+ * <p>只看「真的会生成本轮计划」的情况：路由后串行、非入口、开关已打开。
+ * 入口与其它模板即使库里误存了开关也不隐藏，避免把仍在生效的终答选择藏起来。
+ * 隐藏只影响展示，不改写 answerMode 的已存值（关掉计划开关立即恢复原选择）。
+ */
+const roundPlanHidesAnswerMode = computed(
+  () => isSerialMode.value && !isEntryScheme.value && form.config.maRoundPlanEnabled === true
 )
 /** 当前模板是否先判路由：决定是否显示「判路由模型 + ROUTER 提示词」区块 */
 const routesByJudge = computed(() => routesByJudgeTemplate(form.template))
@@ -806,7 +854,11 @@ function defaultConfig(): MaRuntimeConfig {
     maJudgePromptTemplateId: null,
     maJudgePromptTemplateVersion: null,
     maJudgePromptOverride: {},
-    maJudgePromptExtra: ''
+    maJudgePromptExtra: '',
+    // 本轮计划默认关闭：旧方案与未配置行行为不变
+    maRoundPlanEnabled: false,
+    // 主及时纠错默认关闭：关闭时交接不调模型，偏离仍由检查角色验收
+    maTimelyCorrection: false
   }
 }
 
@@ -1075,7 +1127,11 @@ function editableSnapshot(state: MaFormState = form) {
       maJudgePromptTemplateId: state.config.maJudgePromptTemplateId ?? null,
       maJudgePromptTemplateVersion: state.config.maJudgePromptTemplateVersion ?? null,
       maJudgePromptOverride: { ...(state.config.maJudgePromptOverride || {}) },
-      maJudgePromptExtra: (state.config.maJudgePromptExtra || '').trim()
+      maJudgePromptExtra: (state.config.maJudgePromptExtra || '').trim(),
+      // 本轮计划开关进脏检查：只拨开关也算有改动
+      maRoundPlanEnabled: state.config.maRoundPlanEnabled === true,
+      // 主及时纠错开关同样进脏检查
+      maTimelyCorrection: state.config.maTimelyCorrection === true
     },
     candidates: state.candidates.map((item) => ({
       targetType: item.targetType || 'AGENT',
@@ -1083,7 +1139,9 @@ function editableSnapshot(state: MaFormState = form) {
       maDefId: item.maDefId ?? null,
       workflowDefId: item.workflowDefId ?? null,
       sortNo: item.sortNo ?? null,
-      enabled: item.enabled
+      enabled: item.enabled,
+      // 闸门开关也要进脏检查：只拨开关同样算改动，保存按钮要点得亮
+      isGate: item.isGate === 1 ? 1 : 0
     }))
   }
 }
@@ -1339,7 +1397,9 @@ function fillForm(detail: MaDefDetail) {
     intentDesc: item.intentDesc || '',
     intentDescMissing: item.intentDescMissing === true,
     sortNo: item.sortNo,
-    enabled: item.enabled
+    enabled: item.enabled,
+    // 1=显式闸门；老数据回显 0，开关默认关闭但判定仍按关键词兜底
+    isGate: item.isGate === 1 ? 1 : 0
   }))
 }
 
@@ -1376,7 +1436,9 @@ function addAgentCandidate() {
     intentDesc: '',
     intentDescMissing: false,
     sortNo: undefined,
-    enabled: 1
+    enabled: 1,
+    // 新行默认不当作闸门；需要时在成员行上打开「闸门」开关
+    isGate: 0
   })
   syncCandidateOrder()
   if (isSerialMode.value) assignSerialOrder(form.candidates[form.candidates.length - 1])
@@ -1391,7 +1453,9 @@ function addMaCandidate() {
     intentDesc: '',
     intentDescMissing: false,
     sortNo: undefined,
-    enabled: 1
+    enabled: 1,
+    // 新行默认不当作闸门；需要时在成员行上打开「闸门」开关
+    isGate: 0
   })
   syncCandidateOrder()
   if (isSerialMode.value) assignSerialOrder(form.candidates[form.candidates.length - 1])
@@ -1406,7 +1470,9 @@ function addWorkflowCandidate() {
     intentDesc: '',
     intentDescMissing: false,
     sortNo: undefined,
-    enabled: 1
+    enabled: 1,
+    // 新行默认不当作闸门；需要时在成员行上打开「闸门」开关
+    isGate: 0
   })
   syncCandidateOrder()
   if (isSerialMode.value) assignSerialOrder(form.candidates[form.candidates.length - 1])
@@ -1581,7 +1647,8 @@ function toCandidateSave(item: CandidateRow): MaCandidateSave {
       targetType: 'MA',
       maDefId: item.maDefId ?? null,
       sortNo: item.sortNo,
-      enabled: item.enabled
+      enabled: item.enabled,
+      isGate: item.isGate === 1 ? 1 : 0
     }
   }
   if (item.targetType === 'WORKFLOW') {
@@ -1589,14 +1656,16 @@ function toCandidateSave(item: CandidateRow): MaCandidateSave {
       targetType: 'WORKFLOW',
       workflowDefId: item.workflowDefId ?? null,
       sortNo: item.sortNo,
-      enabled: item.enabled
+      enabled: item.enabled,
+      isGate: item.isGate === 1 ? 1 : 0
     }
   }
   return {
     targetType: 'AGENT',
     agentId: item.agentId as number,
     sortNo: item.sortNo,
-    enabled: item.enabled
+    enabled: item.enabled,
+    isGate: item.isGate === 1 ? 1 : 0
   }
 }
 

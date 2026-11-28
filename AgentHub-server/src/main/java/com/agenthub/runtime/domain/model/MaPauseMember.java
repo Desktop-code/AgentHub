@@ -56,6 +56,19 @@ public class MaPauseMember {
     private String conclusionName;
     /** 目标方案汇总模型的推理 */
     private String conclusionReasoning;
+    /**
+     * 串行队列步骤类型：NORMAL / REWORK / RECHECK / MAIN_FIX。
+     * 可空：老快照缺字段时按普通步续跑，不启动报错。
+     */
+    private String stepKind;
+    /** 所属闸门路由键；普通步为空 */
+    private String gateKey;
+    /** 被打回的交付者 / 主纠错对象路由键；普通步为空 */
+    private String delivererKey;
+    /** 检查列出的未满足条件；补课 / 复检 / 主偏离用 */
+    private List<String> unmet = new ArrayList<>();
+    /** 检查上一轮成文结论；复检对照用；主纠错时亦可夹带上一版产物 */
+    private String previousGateText;
 
     /**
      * 还原成参与者身份。

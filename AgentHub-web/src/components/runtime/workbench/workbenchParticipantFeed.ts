@@ -177,6 +177,10 @@ export interface ParticipantCard {
    */
   answer: string
   /**
+   * 收口后默认露出的一句话。空表示仍按正文展示（单 Agent、询问、流式过程）。
+   */
+  conclusion?: string
+  /**
    * 这一步已经结束、但没有成文正文时的说明。
    *
    * <p>画在正文框外面。不进四行正文框，也不用它或文件卡把已有正文换掉。

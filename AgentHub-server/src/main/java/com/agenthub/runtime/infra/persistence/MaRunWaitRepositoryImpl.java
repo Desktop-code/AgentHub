@@ -140,6 +140,20 @@ public class MaRunWaitRepositoryImpl implements MaRunWaitRepository {
         state.setGateway(pauseJson.readParticipant(entity.getGatewayJson()));
         state.setJudgeReasoning(entity.getJudgeReasoning());
         state.setDecisionBlock(entity.getDecisionBlock());
+        // 计划 id / 版本用于续跑时复用同一张计划卡；老等待行没有这两列时保持为空
+        state.setMaPlanId(entity.getMaPlanId());
+        state.setMaPlanVersion(entity.getMaPlanVersion() == null ? 1 : entity.getMaPlanVersion());
+        // 主及时纠错：开关与交回次数一起恢复，老等待行（无这两列）按关闭处理
+        state.setMaMainCorrection(entity.getMaMainCorrection() != null
+                && entity.getMaMainCorrection() == 1);
+        // main_reworks_json 里用 miss:: 前缀夹带缺结论重试次数，避免本刀再加列；读写必须原样保留
+        CountsSplit split = splitCounts(pauseJson.readCounts(entity.getMainReworksJson()));
+        state.setMainReworks(split.mainReworks());
+        state.setGateMissingRetries(split.missingRetries());
+        // 闸门回修次数单独一列：老行缺字段时 readCounts 返回空表，续跑按「未打回过」处理，不启动报错
+        state.setGateReworks(pauseJson.readCounts(entity.getGateReworksJson()));
+        // 门禁声明按快照恢复；老行缺字段视为空表，由续跑路径决定是否兜底重算
+        state.setPlanGates(pauseJson.readGates(entity.getPlanGatesJson()));
         return state;
     }
 
@@ -186,10 +200,90 @@ public class MaRunWaitRepositoryImpl implements MaRunWaitRepository {
         entity.setGatewayJson(pauseJson.writeParticipant(state.getGateway()));
         entity.setJudgeReasoning(state.getJudgeReasoning());
         entity.setDecisionBlock(state.getDecisionBlock());
+        // 同一 planId / 版本随停等落库：续跑重新挂回计划跟踪器，STEP 才能挂回原卡
+        entity.setMaPlanId(state.getMaPlanId());
+        entity.setMaPlanVersion(Math.max(1, state.getMaPlanVersion()));
+        // 主及时纠错的生效值与交回次数一起落库：续跑按这一份恢复，不读被改过的方案配置
+        entity.setMaMainCorrection(state.isMaMainCorrection() ? 1 : 0);
+        // miss:: 键与主纠错次数合写；不得覆盖或丢掉缺结论重试
+        entity.setMainReworksJson(pauseJson.writeCounts(mergeCounts(
+                state.getMainReworks(), state.getGateMissingRetries())));
+        // 闸门回修次数单独落库，绝不与 main_reworks_json 混写
+        entity.setGateReworksJson(pauseJson.writeCounts(state.getGateReworks()));
+        // 本轮已锁定的闸门声明随停等落库，续跑不再从当前候选重算
+        entity.setPlanGatesJson(pauseJson.writeGates(state.getPlanGates()));
         entity.setState(MaRunWaitState.WAITING.name());
         entity.setCreateTime(now);
         entity.setUpdateTime(now);
         return entity;
+    }
+
+    /** 缺结论重试次数落在 main_reworks_json 时的键前缀；与成员交回次数互不撞名。 */
+    private static final String MISS_PREFIX = "miss::";
+
+    /**
+     * 把主纠错次数与缺结论重试次数合进同一份 JSON（后者带前缀）。
+     *
+     * @param mainReworks    主纠错次数
+     * @param missingRetries 缺结论重试次数
+     * @return 合并后的映射
+     */
+    private static java.util.Map<String, Integer> mergeCounts(
+            java.util.Map<String, Integer> mainReworks,
+            java.util.Map<String, Integer> missingRetries) {
+        java.util.LinkedHashMap<String, Integer> merged = new java.util.LinkedHashMap<>();
+        if (mainReworks != null) {
+            merged.putAll(mainReworks);
+        }
+        if (missingRetries != null) {
+            for (java.util.Map.Entry<String, Integer> entry : missingRetries.entrySet()) {
+                String key = entry.getKey() == null ? "" : entry.getKey().trim();
+                if (key.isEmpty() || entry.getValue() == null || entry.getValue() <= 0) {
+                    continue;
+                }
+                merged.put(MISS_PREFIX + key, entry.getValue());
+            }
+        }
+        return merged;
+    }
+
+    /**
+     * 从合写 JSON 拆回主纠错次数与缺结论重试次数。
+     *
+     * @param combined 合写映射
+     * @return 拆分结果
+     */
+    private static CountsSplit splitCounts(java.util.Map<String, Integer> combined) {
+        java.util.LinkedHashMap<String, Integer> main = new java.util.LinkedHashMap<>();
+        java.util.LinkedHashMap<String, Integer> missing = new java.util.LinkedHashMap<>();
+        if (combined != null) {
+            for (java.util.Map.Entry<String, Integer> entry : combined.entrySet()) {
+                String key = entry.getKey() == null ? "" : entry.getKey().trim();
+                Integer value = entry.getValue();
+                if (key.isEmpty() || value == null) {
+                    continue;
+                }
+                if (key.startsWith(MISS_PREFIX)) {
+                    String gateKey = key.substring(MISS_PREFIX.length()).trim();
+                    if (!gateKey.isEmpty() && value > 0) {
+                        missing.put(gateKey, value);
+                    }
+                } else {
+                    main.put(key, value);
+                }
+            }
+        }
+        return new CountsSplit(main, missing);
+    }
+
+    /**
+     * main_reworks_json 拆分结果。
+     *
+     * @param mainReworks    主纠错次数
+     * @param missingRetries 缺结论重试次数
+     */
+    private record CountsSplit(java.util.Map<String, Integer> mainReworks,
+                               java.util.Map<String, Integer> missingRetries) {
     }
 
     /**

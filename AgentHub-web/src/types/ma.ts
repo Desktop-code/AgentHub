@@ -77,6 +77,20 @@ export interface MaRuntimeConfig {
   maJudgePromptOverride?: Record<string, string>
   /** ROUTER 提示词追加区（append-only） */
   maJudgePromptExtra?: string
+  /**
+   * 业务方案是否生成本轮计划：默认关闭，旧方案与未配置行行为不变。
+   *
+   * <p>只对「路由后串行」业务方案生效；智能网关即使误开也不生成。
+   */
+  maRoundPlanEnabled?: boolean
+  /**
+   * 主及时纠错：默认关闭。
+   *
+   * <p>打开后，非闸门成员交卷、即将交给名单下一位时，方案主只判一次是否严重偏离任务；
+   * 关闭时交接仍是机械短句，不调模型，偏离由检查角色用闸门结论与打回处理。
+   * 依赖本轮计划（名单与光标），未生成本轮计划的方案不生效。
+   */
+  maTimelyCorrection?: boolean
 }
 
 /** 方案编辑页「判路由模型」下拉项：只含启用中、用途属于对话形态的实例 */
@@ -122,6 +136,8 @@ export interface MaCandidate {
   sortNo?: number
   /** 1 启用 / 0 停用 */
   enabled: number
+  /** 1=显式闸门成员（交付后按序上场验收），0=未打标（按名称 / 简介关键词兜底） */
+  isGate?: number
 }
 
 /** 方案详情（编辑抽屉回填用）；字段对齐 MaDefDetailResp，不含列表聚合列 */
@@ -166,6 +182,11 @@ export interface MaCandidateSave {
   intentDesc?: string
   sortNo?: number
   enabled?: number
+  /**
+   * 1=显式闸门成员：交付之后按序上场验收，不受名称 / 简介关键词限制；
+   * 0 / 空=未打标，服务端仍按关键词兜底（老方案不需要先迁移）。
+   */
+  isGate?: number
 }
 
 /**
@@ -205,6 +226,8 @@ export interface MaCandidateRow {
   intentDescMissing?: boolean
   sortNo?: number
   enabled: number
+  /** 1=显式闸门成员，0=未打标（服务端按名称 / 简介关键词兜底） */
+  isGate?: number
 }
 
 /** 保存请求；候选嵌在方案里整份提交 */

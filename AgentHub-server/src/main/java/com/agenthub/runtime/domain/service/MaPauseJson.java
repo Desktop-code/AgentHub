@@ -2,6 +2,7 @@ package com.agenthub.runtime.domain.service;
 
 import com.agenthub.runtime.domain.model.AgentChoice;
 import com.agenthub.runtime.domain.model.MaPauseMember;
+import com.agenthub.runtime.domain.model.MaPlanGate;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -31,6 +32,11 @@ public class MaPauseJson {
     private static final TypeReference<List<MaPauseMember>> MEMBER_LIST = new TypeReference<>() {
     };
     private static final TypeReference<Set<String>> KEY_SET = new TypeReference<>() {
+    };
+    private static final TypeReference<java.util.LinkedHashMap<String, Integer>> COUNT_MAP =
+            new TypeReference<>() {
+            };
+    private static final TypeReference<List<MaPlanGate>> GATE_LIST = new TypeReference<>() {
     };
 
     private final ObjectMapper json;
@@ -149,6 +155,80 @@ public class MaPauseJson {
         } catch (JsonProcessingException ex) {
             log.warn("方案停等已写键解析失败 cause={}", ex.getMessage());
             return new LinkedHashSet<>();
+        }
+    }
+
+    /**
+     * 序列化本轮已锁定的闸门声明。
+     *
+     * @param gates 声明；可空
+     * @return JSON 数组；空列表返回空串
+     */
+    public String writeGates(List<MaPlanGate> gates) {
+        if (gates == null || gates.isEmpty()) {
+            return "";
+        }
+        try {
+            return json.writeValueAsString(gates);
+        } catch (JsonProcessingException ex) {
+            log.warn("方案停等闸门声明序列化失败 size={} cause={}", gates.size(), ex.getMessage());
+            return "";
+        }
+    }
+
+    /**
+     * 读取本轮已锁定的闸门声明。
+     *
+     * @param raw JSON；可空
+     * @return 声明；解析失败或老行缺字段返回空表（不启动报错）
+     */
+    public List<MaPlanGate> readGates(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return new ArrayList<>();
+        }
+        try {
+            List<MaPlanGate> gates = json.readValue(raw, GATE_LIST);
+            return gates == null ? new ArrayList<>() : new ArrayList<>(gates);
+        } catch (JsonProcessingException ex) {
+            log.warn("方案停等闸门声明解析失败 cause={}", ex.getMessage());
+            return new ArrayList<>();
+        }
+    }
+
+    /**
+     * 序列化「成员 → 次数」映射（闸门回修 / 主及时纠错的交回次数）。
+     *
+     * @param counts 映射；可空
+     * @return JSON 对象；空映射返回空串
+     */
+    public String writeCounts(java.util.Map<String, Integer> counts) {
+        if (counts == null || counts.isEmpty()) {
+            return "";
+        }
+        try {
+            return json.writeValueAsString(counts);
+        } catch (JsonProcessingException ex) {
+            log.warn("方案停等计数序列化失败 size={} cause={}", counts.size(), ex.getMessage());
+            return "";
+        }
+    }
+
+    /**
+     * 读取「成员 → 次数」映射。
+     *
+     * @param raw JSON；可空
+     * @return 映射；解析失败返回空表（续跑按未交回过处理，不影响主链可用性）
+     */
+    public java.util.Map<String, Integer> readCounts(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return new java.util.LinkedHashMap<>();
+        }
+        try {
+            java.util.Map<String, Integer> counts = json.readValue(raw, COUNT_MAP);
+            return counts == null ? new java.util.LinkedHashMap<>() : new java.util.LinkedHashMap<>(counts);
+        } catch (JsonProcessingException ex) {
+            log.warn("方案停等计数解析失败 cause={}", ex.getMessage());
+            return new java.util.LinkedHashMap<>();
         }
     }
 

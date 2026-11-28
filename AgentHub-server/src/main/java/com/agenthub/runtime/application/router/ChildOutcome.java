@@ -1,6 +1,7 @@
 package com.agenthub.runtime.application.router;
 
 import com.agenthub.agent.domain.model.AgentDef;
+import com.agenthub.runtime.domain.model.MaMainNote;
 import com.agenthub.runtime.domain.model.ParticipantView;
 import com.agenthub.runtime.domain.model.TrialTurn;
 import com.agenthub.runtime.domain.model.WorkflowRunView;
@@ -25,11 +26,12 @@ import java.util.List;
  * @param conclusionName 目标方案自己的汇总结论名（只有 MA 目标、且真汇总开始过才非空）
  * @param conclusionReasoning 目标方案汇总模型的推理；随「方案结论：X」一起落库
  * @param participant 该子开跑时算定的参与者身份（直播 begin 用的同一份）；跳过 / 未识别时为空
+ * @param mainNote   主及时纠错在本步之后署的短交接 + 判定思考；没有判定时为空
  */
 public record ChildOutcome(RoutedIntent intent, List<String> notices, TrialTurn turn, String error,
                            boolean skipped, List<NestedRoute> children, String reasoning,
                            WorkflowRunView workflow, String conclusionName, String conclusionReasoning,
-                           ParticipantView participant) {
+                           ParticipantView participant, MaMainNote mainNote) {
 
     /**
      * 兼容构造：普通子 Agent / 工作流目标没有下一层可展开。
@@ -42,7 +44,7 @@ public record ChildOutcome(RoutedIntent intent, List<String> notices, TrialTurn 
      */
     public ChildOutcome(RoutedIntent intent, List<String> notices, TrialTurn turn, String error,
                         boolean skipped) {
-        this(intent, notices, turn, error, skipped, List.of(), null, null, null, null, null);
+        this(intent, notices, turn, error, skipped, List.of(), null, null, null, null, null, null);
     }
 
     /**
@@ -57,7 +59,7 @@ public record ChildOutcome(RoutedIntent intent, List<String> notices, TrialTurn 
      */
     public ChildOutcome(RoutedIntent intent, List<String> notices, TrialTurn turn, String error,
                         boolean skipped, List<NestedRoute> children) {
-        this(intent, notices, turn, error, skipped, children, null, null, null, null, null);
+        this(intent, notices, turn, error, skipped, children, null, null, null, null, null, null);
     }
 
     /**
@@ -75,7 +77,7 @@ public record ChildOutcome(RoutedIntent intent, List<String> notices, TrialTurn 
     public ChildOutcome(RoutedIntent intent, List<String> notices, TrialTurn turn, String error,
                         boolean skipped, List<NestedRoute> children, String reasoning,
                         WorkflowRunView workflow) {
-        this(intent, notices, turn, error, skipped, children, reasoning, workflow, null, null, null);
+        this(intent, notices, turn, error, skipped, children, reasoning, workflow, null, null, null, null);
     }
 
     /** 下一层跳防御性归一：null → 空表，调用方不必逐处判空。 */
@@ -116,7 +118,7 @@ public record ChildOutcome(RoutedIntent intent, List<String> notices, TrialTurn 
                                         List<NestedRoute> children, String reasoning,
                                         String conclusionName, String conclusionReasoning) {
         return new ChildOutcome(intent, notices == null ? List.of() : new ArrayList<>(notices), turn, null,
-                false, children, reasoning, null, conclusionName, conclusionReasoning, null);
+                false, children, reasoning, null, conclusionName, conclusionReasoning, null, null);
     }
 
     /**
@@ -132,7 +134,7 @@ public record ChildOutcome(RoutedIntent intent, List<String> notices, TrialTurn 
     public static ChildOutcome ok(RoutedIntent intent, List<String> notices, TrialTurn turn,
                                   List<NestedRoute> children, String reasoning) {
         return new ChildOutcome(intent, notices == null ? List.of() : new ArrayList<>(notices), turn, null,
-                false, children, reasoning, null, null, null, null);
+                false, children, reasoning, null, null, null, null, null);
     }
 
     /**
@@ -147,7 +149,7 @@ public record ChildOutcome(RoutedIntent intent, List<String> notices, TrialTurn 
     public static ChildOutcome okWorkflow(RoutedIntent intent, List<String> notices, TrialTurn turn,
                                           WorkflowRunView workflow) {
         return new ChildOutcome(intent, notices == null ? List.of() : new ArrayList<>(notices), turn, null,
-                false, List.of(), null, workflow);
+                false, List.of(), null, workflow, null, null, null, null);
     }
 
     /**
@@ -162,7 +164,7 @@ public record ChildOutcome(RoutedIntent intent, List<String> notices, TrialTurn 
     public static ChildOutcome ok(RoutedIntent intent, List<String> notices, TrialTurn turn,
                                   List<NestedRoute> children) {
         return new ChildOutcome(intent, notices == null ? List.of() : new ArrayList<>(notices), turn, null,
-                false, children, null, null);
+                false, children, null, null, null, null, null, null);
     }
 
     /**
@@ -202,7 +204,24 @@ public record ChildOutcome(RoutedIntent intent, List<String> notices, TrialTurn 
             return this;
         }
         return new ChildOutcome(intent, notices, turn, error, skipped, children, reasoning, workflow,
-                conclusionName, conclusionReasoning, view);
+                conclusionName, conclusionReasoning, view, mainNote);
+    }
+
+    /**
+     * 挂上方案主及时纠错的短交接与判定思考（不改其它字段）。
+     *
+     * <p>note 写在**本步之后**：直播顺序是「本步正文 → 短交接 → 下一位 begin」，
+     * 落库也按同一顺序写，刷新后思考仍挂在这条短交接下面。
+     *
+     * @param note 短交接记录；null 时原样返回
+     * @return 带 note 的新结果
+     */
+    public ChildOutcome withMainNote(MaMainNote note) {
+        if (note == null) {
+            return this;
+        }
+        return new ChildOutcome(intent, notices, turn, error, skipped, children, reasoning, workflow,
+                conclusionName, conclusionReasoning, participant, note);
     }
 
     /**

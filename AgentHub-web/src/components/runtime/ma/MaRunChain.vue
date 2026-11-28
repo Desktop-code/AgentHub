@@ -6,13 +6,18 @@
       「这一步是路由 / 哪个 Agent / LLM（含模型）/ 调了哪个工具」，不铺入参与摘要；
     - 链路：同一批步骤的树形结构（├── / └──），不显示时间列、入参、摘要与决策说明。
     两种视图都不含总结 / 结论回答；汇总步骤算路由 Agent 自己的收尾一步。
+
+    **本轮计划方案（方案运行页 + 带成员名单）只保留计划卡**：页头、明细 / 链路切换
+    与下面逐步日志整段不渲染；过程看中栏，细的调用去「调用追踪」。
+    没有名单的轮次、单 Agent、绑根 Agent 运行页仍走原来的明细，避免误删。
   -->
   <aside class="ma-chain">
     <!--
       页头固定两行：第一行只放标题与 Type 切换（切换永不参与挤压），
       第二行只放 Agent 角色图例；不再显示轮次 / 耗时 / 模板，避免占宽又易被裁。
+      只留计划卡时不渲染页头，也不留下「执行明细」空标题或空 tab。
     -->
-    <header class="ma-chain__head">
+    <header v-if="!planOnly" class="ma-chain__head">
       <div class="ma-chain__title-row">
         <span class="ma-chain__title">执行明细</span>
         <div class="ma-switch" role="tablist">
@@ -38,7 +43,35 @@
       </div>
     </header>
 
-    <!-- 明细：一行一步，右边依次是 token 消耗 / 耗时 / 执行状态图标 -->
+    <!--
+      本轮名单的「执行计划」卡：标题 / 第 x/y 步 · 第 n 轮 · 状态 / 按计划顺序的步骤与角色。
+      只在这一列出，且只认带成员名单的方案轮；中栏方案头下的进度不受影响也不替代。
+      方案运行页命中本轮计划时，这一块就是右栏的全部内容（下方明细不再渲染）。
+    -->
+    <section
+      v-if="roundPlan"
+      class="ma-chain__plan"
+      :class="{ 'is-only': planOnly }"
+      aria-label="本轮执行计划"
+    >
+      <PlanCard :plan="roundPlan" />
+    </section>
+    <!--
+      本轮计划方案但计划帧还没到：右栏保持干净的空计划位，不回退到旧的明细 / 链路。
+      这里不写「生成中」一类文案，避免计划迟迟不到或本轮已停止时谎报仍在准备。
+    -->
+    <section
+      v-else-if="planOnly"
+      class="ma-chain__plan is-only is-placeholder"
+      aria-label="本轮执行计划"
+    />
+
+    <template v-if="!planOnly">
+    <!--
+      明细：一行一步，右边依次是 token 消耗 / 耗时 / 执行状态图标。
+      右栏只回答「这一步做了什么」，两种视图都以本轮执行明细为准；
+      本轮名单卡在其上方单独成块，不混进明细行。
+    -->
     <div v-if="mode === 'detail'" class="ma-chain__body ma-detail">
       <template v-if="detailLines.length">
         <div v-for="line in detailLines" :key="line.key" class="ma-detail__row" :class="`is-${line.kind}`">
@@ -86,6 +119,7 @@
       </template>
       <p v-else class="ma-chain__empty">{{ emptyText }}</p>
     </div>
+    </template>
   </aside>
 </template>
 
@@ -98,9 +132,13 @@
  *
  * <p>约束：只读展示；数据由父组件按轮次传入，本组件不发请求、不解析正文；
  * 不输出结论文本、思维链与工具长结果；汇总步骤算路由 Agent 的收尾一步。
+ *
+ * <p>本轮计划方案（方案运行页 + 带成员名单）只渲染「执行计划」卡：页头、明细 / 链路
+ * 切换与逐步日志整段不渲染；其他轮次保持不变。
  */
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { Check, Close, Loading, Minus } from '@element-plus/icons-vue'
+import PlanCard from '@/components/runtime/PlanCard.vue'
 import type { MaLineState, MaRunGroup } from '@/components/runtime/ma/maRunView'
 import { buildChainLines, buildDetailLines } from '@/components/runtime/ma/maRunView'
 
@@ -113,10 +151,49 @@ const props = defineProps<{
   loading?: boolean
   /** 是否有 obs 追踪查看权限；缺权限时明确提示，不倒出「没有记录」 */
   canView?: boolean
+  /**
+   * 是否方案运行页（虚拟根 maId）。
+   *
+   * <p>只有这里命中「本轮计划方案」才把右栏收成计划卡一张；绑根 Agent 运行页
+   * 仍保留原来的执行明细，避免套用本刀误删它们的逐步日志。
+   */
+  schemeRun?: boolean
+  /**
+   * 当前会话所属方案已打开「本轮计划」。
+   *
+   * <p>与 {@link schemeRun} 分开：方案运行页不等于本轮计划方案（开关可关）。
+   * 为 true 时不等 {@code PLAN} 帧到达就先收成计划卡模式，右栏不再闪出旧明细。
+   */
+  roundPlanScheme?: boolean
 }>()
 
 /** 右栏视图：默认明细；切换后跨轮次保持 */
 const mode = ref<'detail' | 'chain'>('detail')
+
+/**
+ * 本轮名单计划：只有带成员名单的方案轮才在右栏出「执行计划」卡。
+ *
+ * <p>边界：单 Agent P&E 计划没有 {@code members}，继续由对话区 / 中栏的方案头承载，
+ * 不在右栏重复画一张；本页要的是「本轮名单」这张，不是那张被拿掉的单 Agent 卡。
+ */
+const roundPlan = computed(() => {
+  const plan = props.group?.plan
+  return plan && (plan.members || []).length > 0 ? plan : undefined
+})
+
+/**
+ * 本轮计划方案：右栏只保留计划卡，不再渲染页头、明细 / 链路 tab 与逐步日志。
+ *
+ * <p>判据：
+ * 1) {@code roundPlanScheme}：会话所属方案已开「本轮计划」，计划帧还没到也先收口，
+ *    否则新对话刚开跑的一小段仍会露出旧明细；工作台对话页与方案运行页共用；
+ * 2) 兜底保留原口径：方案运行页且本轮已有成员名单计划。
+ *
+ * <p>单 Agent、未开本轮计划的方案两者都不命中，右栏明细保持不动。
+ */
+const planOnly = computed(
+  () => props.roundPlanScheme === true || (props.schemeRun === true && !!roundPlan.value)
+)
 
 /**
  * 右栏自持的 1Hz 时间锚点。
@@ -146,11 +223,14 @@ function stopTick() {
   }
 }
 
-// 跟随选中轮次的运行态开关秒表：空闲轮次不空转，也不每秒重渲右栏
+/*
+ * 跟随选中轮次的运行态开关秒表：空闲轮次不空转，也不每秒重渲右栏。
+ * 只留计划卡时不走表：计划卡的光标由父级数据推进，不需要本列 1Hz 时间锚点。
+ */
 watch(
-  () => props.group?.status,
-  (status) => {
-    if (status === 'running') {
+  () => [props.group?.status, planOnly.value] as const,
+  ([status, only]) => {
+    if (status === 'running' && !only) {
       startTick()
     } else {
       stopTick()
@@ -225,7 +305,8 @@ function stateLabel(state: MaLineState): string {
   return ''
 }
 
-/** 空态文案：优先报错，其次权限 / 加载，最后才是「没有记录」 */const emptyText = computed(() => {
+/** 空态文案：优先报错，其次权限 / 加载，最后才是「没有记录」 */
+const emptyText = computed(() => {
   if (props.error) {
     return props.error
   }
@@ -277,6 +358,32 @@ function stateLabel(state: MaLineState): string {
   justify-content: space-between;
   gap: 8px;
   min-width: 0;
+}
+
+/*
+ * 本轮名单计划卡：位于页头与明细之间，独立成块。
+ * flex: none + 限高滚动：计划步骤再多也不把下方明细挤没；卡片自带上间距，这里收掉。
+ */
+.ma-chain__plan {
+  flex: none;
+  max-height: 46%;
+  padding: 8px 10px 10px;
+  overflow: auto;
+  border-bottom: 1px solid #eef0f5;
+}
+
+/*
+ * 只留计划卡：右栏没有页头与明细，卡片占满整列自己滚动；
+ * 去掉与明细分隔的底边，避免下面留一条「没有内容的空块」。
+ */
+.ma-chain__plan.is-only {
+  flex: 1;
+  max-height: none;
+  border-bottom: none;
+}
+
+.ma-chain__plan :deep(.plan-block) {
+  margin-top: 0;
 }
 
 .ma-chain__title {

@@ -125,4 +125,18 @@ public class AgentRuntimeConfigReq {
      */
     @Size(max = 32, message = "最长 32")
     private String competeStrategy;
+
+    /**
+     * 业务方案是否生成本轮计划：默认关闭，旧方案与未配置行行为不变。
+     * <p>只对「路由后串行」业务方案生效；智能网关即便误开也不会生成。
+     * 前端提交完整配置时显式传 true / false；未带该字段的更新保留库内原值。
+     */
+    private Boolean maRoundPlanEnabled;
+
+    /**
+     * 业务方案是否打开主及时纠错：默认关闭，旧方案与未配置行行为不变。
+     * <p>关闭时交接不额外调模型；打开后仅在非闸门成员交卷、即将交给下一位时判断一次严重偏离。
+     * 未带该字段的更新保留库内原值。
+     */
+    private Boolean maTimelyCorrection;
 }

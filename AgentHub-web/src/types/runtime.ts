@@ -27,6 +27,8 @@ export interface TrialSession {
   /** 方案编码 / 名称：左栏与页头在虚拟根下用它兜底 */
   maCode?: string
   maName?: string
+  /** 会话所属方案是否打开「本轮计划」；true 时右栏在计划帧到达前就只留计划卡 */
+  roundPlanEnabled?: boolean
   runMode: string
   userId: number
   status: string
@@ -123,6 +125,13 @@ export interface AssistantBlock {
      */
     | 'ROUTER_TRACE'
   text: string
+  /**
+   * 收口后默认露出的一句话。只出现在设计 / 实现 / 检查的交卷上。
+   *
+   * <p>来自助手事件摘要里的 memberConclusion，或参与者终态帧。
+   * 旧数据没有这个字段时保持空，展示层不从正文截一句。
+   */
+  conclusion?: string
   /** 入口预处理快照；仅 kind='preprocess' */
   preprocess?: TrialPreprocessView
   /** 工具结果。和调用行相同或为空时不展示 */
@@ -384,12 +393,51 @@ export interface TrialPlanStep {
   detail: string
 }
 
-/** 计划视图：PENDING / EXECUTING / REJECTED / DONE / FAILED */
+/** 方案本轮计划成员：key 必须是本方案候选的 route_key。 */
+export interface TrialPlanMember {
+  key: string
+  title: string
+  /** WORK = 执行，GATE = 闸门检查 */
+  role: string
+}
+
+/** 闸门约定：本刀只落字段，回修执行器下一刀接。 */
+export interface TrialPlanGate {
+  gateKey: string
+  reworkToKey: string
+  maxRounds: number
+  /** ACCEPT_CURRENT / STOP */
+  onExhaust: string
+}
+
+/** 多路汇合约定：本刀单路串行仍写默认值。 */
+export interface TrialPlanJoin {
+  policy: string
+  timeoutPolicy?: string
+  partialPolicy?: string
+}
+
+/** 本轮计划光标：刷新后据此恢复第几步 / 第几轮。 */
+export interface TrialPlanCursor {
+  stepIndex: number
+  currentKey: string
+  round: number
+  /** EXECUTING / DONE / FAILED / CANCELLED；方案计划不会出现 PENDING */
+  state: string
+}
+
+/** 计划视图：PENDING / EXECUTING / REJECTED / DONE / FAILED / CANCELLED */
 export interface TrialPlanView {
   planId: string
   state: string
   summary?: string
   steps: TrialPlanStep[]
+  /** 业务方案本轮计划字段；单 Agent 计划为空 */
+  version?: number
+  members?: TrialPlanMember[]
+  gates?: TrialPlanGate[]
+  join?: TrialPlanJoin
+  cursor?: TrialPlanCursor
 }
 
 /** 单步进度：RUNNING / RETRYING / DONE / FAILED */
@@ -400,6 +448,11 @@ export interface TrialStepView {
   text: string
   /** 时间线一行文案，服务端已拼好 */
   line?: string
+  /** 方案级坐标：同一计划步骤、同一轮次的稳定派工身份 */
+  planId?: string
+  memberKey?: string
+  round?: number
+  dispatchId?: string
 }
 
 /** 一轮对话。用户是右侧气泡，助手是左侧宽卡片。 */
@@ -441,6 +494,15 @@ export interface ChatTurn {
    * 避免「入口只有判定句、没有思考框」。历史回放没有该字段，走位置口径。
    */
   entryParticipantId?: string
+  /**
+   * 入口参与者的展示名（与 {@link entryParticipantId} 同一帧 `kind=gateway` 的 `name`）。
+   *
+   * <p>为什么记在轮上：虚拟根试跑（直接运行某个业务方案）里，本轮方案自己就是入口，
+   * 只有这一帧带它的名字，方案身份块不会出现。MA 中栏的协调人卡片标题据此兜底；
+   * 主页对话的入口是「智能网关」，投影会按入口 id 与计划所属方案比对，绝不拿它冒充方案名。
+   * 历史回放没有该字段时按空处理，标题仍先读方案身份块。
+   */
+  entryParticipantName?: string
   /**
    * 本轮是「点选项续作」，由同一位专家直接接着跑，**不走入口判定**。
    *

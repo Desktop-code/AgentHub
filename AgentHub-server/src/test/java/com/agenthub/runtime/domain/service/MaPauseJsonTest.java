@@ -125,6 +125,63 @@ class MaPauseJsonTest {
         assertThat(json.readParticipant("{not json")).isNull();
         assertThat(json.writeMember(null)).isEmpty();
         assertThat(json.writeChoice(null)).isEmpty();
+        assertThat(json.readCounts("{not json")).isEmpty();
+        assertThat(json.readGates("{not json")).isEmpty();
+    }
+
+    /**
+     * 补课 / 复检步骤元数据必须活过落库：续跑才能重建 SequenceStep，不能一律普通步。
+     */
+    @Test
+    void memberRoundTripKeepsStepKindAndUnmet() {
+        MaPauseMember member = member("game_implement", "游戏实现", false);
+        member.setStepKind("REWORK");
+        member.setGateKey("game_experience_check");
+        member.setDelivererKey("game_implement");
+        member.setUnmet(List.of("没有平局判定", "缺重开入口"));
+        member.setPreviousGateText("上一轮检查正文");
+
+        MaPauseMember back = json.readMember(json.writeMember(member));
+
+        assertThat(back.getStepKind()).isEqualTo("REWORK");
+        assertThat(back.getGateKey()).isEqualTo("game_experience_check");
+        assertThat(back.getDelivererKey()).isEqualTo("game_implement");
+        assertThat(back.getUnmet()).containsExactly("没有平局判定", "缺重开入口");
+        assertThat(back.getPreviousGateText()).isEqualTo("上一轮检查正文");
+    }
+
+    /**
+     * 老快照缺步骤字段：按普通步兼容，不启动报错。
+     */
+    @Test
+    void memberWithoutStepFieldsStaysCompatible() {
+        MaPauseMember back = json.readMember("""
+                {"routeKey":"game_implement","participantId":"p1","participantName":"实现"}
+                """);
+        assertThat(back).isNotNull();
+        assertThat(back.getStepKind()).isNull();
+        assertThat(back.getUnmet() == null || back.getUnmet().isEmpty()).isTrue();
+    }
+
+    /**
+     * 闸门回修次数与门禁声明各自 round-trip；空串读回空表。
+     */
+    @Test
+    void countsAndGatesRoundTrip() {
+        assertThat(json.readCounts(json.writeCounts(java.util.Map.of("gate_a", 2))))
+                .containsEntry("gate_a", 2);
+        assertThat(json.readCounts("")).isEmpty();
+        assertThat(json.readCounts(null)).isEmpty();
+
+        var gates = List.of(new com.agenthub.runtime.domain.model.MaPlanGate(
+                "game_experience_check", "game_implement", 2,
+                com.agenthub.runtime.domain.model.MaPlanGate.ON_EXHAUST_STOP));
+        var back = json.readGates(json.writeGates(gates));
+        assertThat(back).hasSize(1);
+        assertThat(back.get(0).gateKey()).isEqualTo("game_experience_check");
+        assertThat(back.get(0).reworkToKey()).isEqualTo("game_implement");
+        assertThat(back.get(0).maxRounds()).isEqualTo(2);
+        assertThat(json.readGates("")).isEmpty();
     }
 
     /**

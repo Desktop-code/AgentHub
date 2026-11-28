@@ -23,6 +23,8 @@ export interface ParsedParticipantFrame {
   state?: string
   /** 终态说明；可空 */
   note?: string
+  /** 收口后的一句话；可空 */
+  conclusion?: string
 }
 
 /**

@@ -51,4 +51,21 @@ public class TrialPlan {
      * 调试轮、多意图并行、串行交接、嵌套内层与计划执行保持 false，行为与旧版逐字一致。
      */
     private boolean choiceEnabled;
+
+    /**
+     * 本轮是否安装闸门结构化结论工具 {@code agenthub_gate_result}。
+     *
+     * <p>只由串行链在运行计划中的检查 / 验收 / 评审 / 测试成员时置 true；
+     * 单 Agent、工作流、并行子执行、嵌套内层保持 false，行为与旧版一致。
+     * 与 {@link #choiceEnabled} 相互独立：检查仍可用选项工具问用户，但平台读结论只认本工具。
+     */
+    private boolean gateResultEnabled;
+
+    /**
+     * 本轮是否安装设计 / 实现结论工具 {@code agenthub_member_conclusion}。
+     *
+     * <p>只由串行链在设计或实现成员继续往下走时置 true。单 Agent（含 P&amp;E）、
+     * 工作流、询问、检查都不装，行为与旧版一致。
+     */
+    private boolean memberConclusionEnabled;
 }

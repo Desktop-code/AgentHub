@@ -305,6 +305,8 @@ public class MaDefRepositoryImpl implements MaDefRepository {
             entity.setIntentDesc(candidate.getIntentDesc());
             entity.setSortNo(candidate.getSortNo());
             entity.setEnabled(candidate.getEnabled());
+            // 显式闸门标记随候选整份替换；未传时落 0（未打标，判定按文案兜底）
+            entity.setIsGate(candidate.getIsGate() == null ? 0 : candidate.getIsGate());
             candidateMapper.insert(entity);
         }
     }
@@ -329,6 +331,8 @@ public class MaDefRepositoryImpl implements MaDefRepository {
         entity.setIntentDesc(candidate.getIntentDesc());
         entity.setSortNo(candidate.getSortNo());
         entity.setEnabled(candidate.getEnabled());
+        // 单行插入同样带上闸门标记，避免两条入口（整份替换 / 单行新增）口径漂移
+        entity.setIsGate(candidate.getIsGate() == null ? 0 : candidate.getIsGate());
         candidateMapper.insert(entity);
         return entity.getId();
     }
@@ -404,6 +408,8 @@ public class MaDefRepositoryImpl implements MaDefRepository {
         candidate.setIntentDesc(entity.getIntentDesc());
         candidate.setSortNo(entity.getSortNo());
         candidate.setEnabled(entity.getEnabled());
+        // 列 NOT NULL DEFAULT 0：老数据读出来是 0（未打标），判定层据此走文本兜底
+        candidate.setIsGate(entity.getIsGate());
         candidate.setCreateTime(entity.getCreateTime());
         candidate.setUpdateTime(entity.getUpdateTime());
         return candidate;

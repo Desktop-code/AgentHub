@@ -42,7 +42,8 @@ public final class RouterOutcomeAssembler {
         return new RouteSegment(line, outcome.turn(),
                 outcome.skipped() ? null : outcome.error(), outcome.children(), outcome.reasoning(),
                 outcome.workflow(), outcome.conclusionName(), outcome.conclusionReasoning())
-                .withParticipant(who);
+                .withParticipant(who)
+                .withMainNote(outcome.mainNote());
     }
 
     /**
@@ -201,7 +202,8 @@ public final class RouterOutcomeAssembler {
         segments.set(winnerIndex, new RouteSegment(
                 (old.routeLine() == null ? "" : old.routeLine()) + " · ★ 选中", old.turn(), old.error(),
                 old.children(), old.reasoning()).withWorkflow(old.workflow())
-                .withParticipant(old.participant()));
+                .withParticipant(old.participant())
+                .withMainNote(old.mainNote()));
     }
 
     /**

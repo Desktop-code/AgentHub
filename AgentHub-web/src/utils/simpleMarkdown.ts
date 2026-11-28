@@ -97,13 +97,25 @@ function renderBlocks(lines: string[], slots: string[]): string {
       index += 1
       continue
     }
-    // 标题：1~6 级都认，避免 `####` 原样漏到正文
-    const heading = /^(#{1,6}) (.+)$/.exec(line)
-    if (heading) {
+    // 标题：1~6 级都认，避免 `####` 原样漏到正文。
+    // 中文模型常把标题写成 `##一、...`（# 后没有空格），甚至把正文 / 列表接在同一行；
+    // 这里宽容拆成「标题 + 紧跟的正文」，正文回到下一轮按段落 / 列表继续解析，
+    // 避免标题和加粗挤成一行，也避免整行被当成一个超大标题。
+    const heading = /^(#{1,6})(\s*)(.*)$/.exec(line)
+    if (heading && heading[3].trim()) {
       flushParagraph()
       closeList()
       const level = heading[1].length
-      html.push(`<h${level}>${inline(heading[2])}</h${level}>`)
+      // 规范写法（# 后有空格）整行就是标题，既有口径完全不变
+      const parts = heading[2].length > 0
+        ? { title: heading[3], body: '' }
+        : splitAttachedHeadingBody(heading[3])
+      html.push(`<h${level}>${inline(parts.title)}</h${level}>`)
+      if (parts.body) {
+        // 标题后紧跟的正文放回原行位置，下一轮按普通块（列表 / 段落 / 加粗）解析
+        lines[index] = parts.body
+        continue
+      }
       index += 1
       continue
     }
@@ -139,8 +151,11 @@ function renderBlocks(lines: string[], slots: string[]): string {
       index = table.next
       continue
     }
-    const unordered = /^[-*] (.+)$/.exec(line)
-    const ordered = /^\d+\. (.+)$/.exec(line)
+    // 列表：规范写法 `- 项` / `1. 项` 照旧；中文模型常省略标记后的空格（`-项` / `1.项`），
+    // 这里一并认，避免整段列表被并进同一段。`-` 后紧跟数字（负数 / 日期）不按列表，
+    // 有序列表只认 1~2 位序号，避免把 `2026.11` 当列表。
+    const unordered = /^-\s+(.+)$/.exec(line) || /^-([^\d\s-].*)$/.exec(line) || /^\* (.+)$/.exec(line)
+    const ordered = /^\d{1,2}\.\s*(.+)$/.exec(line)
     if (unordered) {
       flushParagraph()
       if (list !== 'ul') {
@@ -179,6 +194,50 @@ function renderBlocks(lines: string[], slots: string[]): string {
     html.push(renderFence(fence.join('\n'), fenceLang))
   }
   return html.join('')
+}
+
+/**
+ * 拆开「无空格标题 + 紧跟正文」的一行（中文模型常见写法）。
+ *
+ * <p>只在这种情况下调用：行首是 `#`~`######` 但井号后没有空格。
+ * 典型输入：`##一、游戏定义**名称**：井字棋…`、`##二、轮次与先手规则1.每局 X 先手`。
+ * 拆出标题后，剩余部分交给块级解析器当普通正文 / 列表，标题就不会和加粗、列表挤在一行。
+ *
+ * <p>没有可识别正文时不强拆：整行仍作标题，和规范 Markdown 的观感一致。
+ *
+ * @param text 井号后的整行文字（已去掉井号）
+ * @return 标题与紧跟正文；正文为空串表示整行都是标题
+ */
+function splitAttachedHeadingBody(text: string): { title: string; body: string } {
+  const solid = text.trim()
+  if (!solid) {
+    return { title: '', body: '' }
+  }
+  // 1) 紧跟行内加粗：`##一、游戏定义**名称**：…`，从第一个加粗标记处切开
+  const boldAt = solid.indexOf('**')
+  if (boldAt > 0) {
+    return { title: solid.slice(0, boldAt).trim(), body: solid.slice(boldAt).trim() }
+  }
+  // 2) 紧跟有序列表：`##二、轮次与先手规则1.每局…`，从序号处切开
+  const ordered = /\d{1,2}\.(?=\S)/g
+  let orderedMatch = ordered.exec(solid)
+  while (orderedMatch && orderedMatch.index === 0) {
+    orderedMatch = ordered.exec(solid)
+  }
+  if (orderedMatch) {
+    return {
+      title: solid.slice(0, orderedMatch.index).trim(),
+      body: solid.slice(orderedMatch.index).trim()
+    }
+  }
+  // 3) 标题词收尾、正文直接接在后面：`##六、…决策规则程序执 O，…`
+  //    只认以标题词结尾且后面紧跟中文 / 字母的情况；`标准（逐条可测）` 这类仍在标题里。
+  const suffix = /(?:规则|说明|标准|定义|约定|流程|目标|玩法|要求|信息|步骤|范围)(?=[\u4e00-\u9fa5A-Za-z])/.exec(solid)
+  if (suffix) {
+    const cut = suffix.index + suffix[0].length
+    return { title: solid.slice(0, cut).trim(), body: solid.slice(cut).trim() }
+  }
+  return { title: solid, body: '' }
 }
 
 /**

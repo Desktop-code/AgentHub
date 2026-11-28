@@ -3,6 +3,7 @@ package com.agenthub.runtime.application;
 import com.agenthub.agent.application.ReceptionSchemeResolver;
 import com.agenthub.agent.domain.model.MaDef;
 import com.agenthub.agent.domain.repository.AgentDefRepository;
+import com.agenthub.runtime.application.router.MaWaitStopJudge;
 import com.agenthub.runtime.domain.model.AgentChoice;
 import com.agenthub.runtime.domain.model.EventType;
 import com.agenthub.runtime.domain.model.MaPauseMember;
@@ -61,7 +62,7 @@ class MaReplyResumerNestedPauseTest {
 
         resumer = new MaReplyResumer(mock(MaRunWaitRepository.class), writer, mock(RunEventRepository.class),
                 mock(RouterTrialExecutor.class), mock(MaTrialSpecLoader.class), mock(AgentDefRepository.class),
-                reception);
+                reception, mock(MaWaitStopJudge.class));
     }
 
     /**

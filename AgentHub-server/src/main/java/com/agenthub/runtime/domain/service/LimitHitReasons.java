@@ -12,6 +12,8 @@ public final class LimitHitReasons {
     public static final String MAX_LLM_CALLS = "max_llm_calls";
     public static final String CONSECUTIVE_FAIL = "consecutive_fail_abort";
     public static final String ERROR = "error";
+    /** 用户主动中断：不是撞限，也不是失败，串行编排看到它必须停链 */
+    public static final String CANCELLED = "cancelled";
 
     private LimitHitReasons() {
     }

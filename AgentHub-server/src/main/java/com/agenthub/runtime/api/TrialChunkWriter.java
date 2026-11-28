@@ -8,6 +8,10 @@ import com.agenthub.runtime.application.TrialStreamEnd;
 import com.agenthub.runtime.domain.model.AgentChoice;
 import com.agenthub.runtime.domain.model.ChildPlanPendingView;
 import com.agenthub.runtime.domain.model.GeneratedFile;
+import com.agenthub.runtime.domain.model.MaPlanCursor;
+import com.agenthub.runtime.domain.model.MaPlanGate;
+import com.agenthub.runtime.domain.model.MaPlanMember;
+import com.agenthub.runtime.domain.model.MaRoundPlan;
 import com.agenthub.runtime.domain.model.ParticipantView;
 import com.agenthub.runtime.domain.model.PlanStep;
 import com.agenthub.runtime.domain.model.PlanView;
@@ -17,6 +21,7 @@ import com.agenthub.runtime.domain.model.WorkflowRunView;
 import com.agenthub.runtime.domain.service.GeneratedFileMarker;
 import com.agenthub.runtime.domain.service.PreprocessJson;
 import com.agenthub.runtime.domain.service.WorkflowRunJson;
+import com.agenthub.runtime.domain.service.ClosingSentence;
 import com.agenthub.runtime.domain.service.ParticipantJson;
 import com.agenthub.runtime.domain.service.TrialProgress;
 import com.agenthub.runtime.domain.service.TrialTexts;
@@ -203,7 +208,8 @@ public final class TrialChunkWriter implements TrialProgress, TrialStreamEnd {
             return;
         }
         // 终态与 begin 同一事件名，同样交对象：先收成字符串再交出站会再编码一次
-        Map<String, Object> payload = ParticipantJson.frame(known, code, TrialTexts.redact(note));
+        Map<String, Object> payload = ParticipantJson.frame(known, code, TrialTexts.redact(note),
+                ClosingSentence.current());
         if (!payload.isEmpty()) {
             writer.emitLegacy("participant", payload);
         }
@@ -350,7 +356,53 @@ public final class TrialChunkWriter implements TrialProgress, TrialStreamEnd {
         }
         payload.put("steps", steps);
         payload.put("summary", TrialTexts.redact(plan.summary()));
+        // 业务方案本轮计划：与 PLAN 事件正文同名字段，前端一张卡按 planId 原位更新
+        writeRoundPlan(payload, plan.maPlan());
         writer.emitLegacy("plan", payload);
+    }
+
+    /**
+     * 把方案级本轮计划摊进 plan 帧根上（字段名与 PlanJson 一致）。
+     *
+     * @param payload plan 帧
+     * @param maPlan  本轮计划；单 Agent 计划为空，不改变旧帧形状
+     */
+    private void writeRoundPlan(Map<String, Object> payload, MaRoundPlan maPlan) {
+        if (maPlan == null) {
+            return;
+        }
+        payload.put("version", maPlan.version());
+        List<Map<String, Object>> members = new ArrayList<>();
+        for (MaPlanMember member : maPlan.members()) {
+            Map<String, Object> one = new LinkedHashMap<>();
+            one.put("key", member.key());
+            one.put("title", TrialTexts.redact(member.title()));
+            one.put("role", member.role());
+            members.add(one);
+        }
+        payload.put("members", members);
+        List<Map<String, Object>> gates = new ArrayList<>();
+        for (MaPlanGate gate : maPlan.gates()) {
+            Map<String, Object> one = new LinkedHashMap<>();
+            one.put("gateKey", gate.gateKey());
+            one.put("reworkToKey", gate.reworkToKey());
+            one.put("maxRounds", gate.maxRounds());
+            one.put("onExhaust", gate.onExhaust());
+            gates.add(one);
+        }
+        payload.put("gates", gates);
+        Map<String, Object> join = new LinkedHashMap<>();
+        join.put("policy", maPlan.join().policy());
+        join.put("timeoutPolicy", maPlan.join().timeoutPolicy());
+        join.put("partialPolicy", maPlan.join().partialPolicy());
+        payload.put("join", join);
+        MaPlanCursor cursor = maPlan.cursor();
+        Map<String, Object> cursorNode = new LinkedHashMap<>();
+        cursorNode.put("stepIndex", cursor.stepIndex());
+        cursorNode.put("currentKey", cursor.currentKey());
+        cursorNode.put("round", cursor.round());
+        cursorNode.put("state", cursor.state());
+        payload.put("cursor", cursorNode);
     }
 
     /**
@@ -396,6 +448,19 @@ public final class TrialChunkWriter implements TrialProgress, TrialStreamEnd {
         payload.put("state", step.state().name());
         payload.put("text", TrialTexts.redact(step.text()));
         payload.put("line", TrialTexts.redact(step.displayLine()));
+        // 方案级坐标：派工身份 / 计划 / 成员 / 轮次，单 Agent 计划不带这些字段
+        if (step.planId() != null) {
+            payload.put("planId", step.planId());
+        }
+        if (step.memberKey() != null) {
+            payload.put("memberKey", step.memberKey());
+        }
+        if (step.round() != null) {
+            payload.put("round", step.round());
+        }
+        if (step.dispatchId() != null) {
+            payload.put("dispatchId", step.dispatchId());
+        }
         writer.emitLegacy("step", payload);
     }
 

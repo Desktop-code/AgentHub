@@ -59,6 +59,14 @@ public class MaCandidate {
     private Integer sortNo;
     /** 1 启用 / 0 停用 */
     private Integer enabled;
+    /**
+     * 是否显式标记为闸门：1=是，0=未打标（默认）。
+     *
+     * <p>显式标记优先于名称 / 简介里的关键词；未打标的旧方案仍按
+     * {@code SchemePlanRoster} 的文本标记兜底，不需要先迁移才能上场。
+     * 询问型与交付者即使打了标记也不当闸门（不能既交付又验收）。
+     */
+    private Integer isGate;
     private LocalDateTime createTime;
     private LocalDateTime updateTime;
 

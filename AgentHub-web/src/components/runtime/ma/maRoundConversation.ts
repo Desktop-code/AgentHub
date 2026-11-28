@@ -1,0 +1,1204 @@
+/**
+ * 方案本轮计划 → 对话消息投影。所属域：runtime（前端展示）。
+ *
+ * <p>职责：把「一轮助手块 + 本轮计划」归纳成一条有主有子的对话：
+ * - 方案身份（方案头只写自己的本名，不再承载入口来源）；
+ * - 名单（计划成员，按顺序）与当前光标，供方案头下面那行轻量进度原位更新；
+ * - 各成员自己的署名消息（思考 / 工具 / 正文 / 附件 / 选项）；
+ * - 相邻成员之间由方案主署名的短交接。
+ *
+ * <p>入口分发段不在这里：从智能网关发出时，入口卡由 `maEntrySegment.ts` 独立投影，
+ * 与方案段在同一行按段组合，互不遮蔽。
+ *
+ * <p>关键约束：
+ * - 纯函数、零组件依赖，node:test 可直接跑；
+ * - 只读 {@link ChatTurn.blocks} 与 {@link TrialPlanView}，不改名单生成、续跑 trace 合并与路由判定；
+ * - 对话里不出现路由 / 命中 / 派发卡片：route 块只用来认当前是谁在说话，正文不进消息；
+ * - 交接文案由「上一位职责 + 下一成员名 + 用户所选那项」机械拼出，不为此再调模型；
+ * - 同一成员被闸门打回后会第二次上场：按补课 / 复检的机械路由行切出新的访次，消息与卡片 key
+ *   都带访次后缀，直播与回放读到同一份块就得到同一条交回链；进度行仍是一人一行，不新增步骤。
+ * - 直播与回放读同一份块，刷新后顺序、署名、回执位置不变。
+ */
+import type { AssistantBlock, ChatTurn, TrialChoiceView, TrialFileView, TrialPlanView } from '@/types/runtime'
+import type { ProcessStep } from '../trialMessages.ts'
+import { simpleProcessSteps } from '../trialMessages.ts'
+import type { ParticipantCard } from '@/components/runtime/workbench/workbenchParticipantFeed'
+import type { ExpertLookView } from '@/components/runtime/workbench/workbenchThinkTimeline'
+import { resolveFallbackRobotAvatar } from '../../../constants/agentLooks.ts'
+import { entryIsOwnScheme } from './maEntryIdentity.ts'
+
+/** 进度行的一步：完成打勾、当前高亮、未开始置灰 */
+export interface MaRoundProgressStep {
+  /** 与计划步骤序号对齐，从 1 开始 */
+  seq: number
+  /** 成员展示名（计划锁定的那份） */
+  title: string
+  /** 展示状态；error 只用于当前步失败 */
+  state: 'done' | 'current' | 'pending' | 'error'
+}
+
+/** 一条署名消息：成员本人，或方案主的短交接 */
+export interface MaRoundMessage {
+  /** 稳定 key：同一成员 / 同一对相邻成员在刷新后不重建 DOM */
+  key: string
+  /**
+   * member＝子 Agent 自己发言；handoff＝方案主交接（开场 / 相邻成员 / 主纠错）。
+   *
+   * <p>方案头只负责方案身份、名单进度与开场交接；入口是谁、把话交给本方案这件事，
+   * 由同一行上面的入口分发段单独表达，不再写成方案头上的来源角标。
+   */
+  kind: 'member' | 'handoff'
+  /** 展示名（写进卡片顶行，同时是署名） */
+  title: string
+  /**
+   * 这条消息自己是否仍在流式输出。
+   *
+   * <p>为什么按消息算：成员按计划顺序上场，上一位已经收口时，它的思考应折叠、
+   * 正文仍保持四行（展开全文才看全文），不陪着后面仍在跑的实现者继续跟滚。
+   * 方案主短交接恒为 false。组件据此决定交给参与者卡的轮次状态，直播与回放读同一份标记。
+   */
+  streaming: boolean
+  /** 卡片数据；直接交给共享的参与者卡组件渲染四块 */
+  card: ParticipantCard
+  /**
+   * 这一位自己的选项。
+   *
+   * <p>只挂在询问者这条消息上；已答复时 choice.reply 有值、options 为空，
+   * 在同一个位置画「问句 + 您的选择」，不会跑到后面实现代码的最底部。
+   */
+  choice?: TrialChoiceView
+  /**
+   * 是不是「方案头」那一条（开场交接）。
+   *
+   * <p>只有它为真时才把名单进度挂在卡片名字下面；相邻交接、主纠错、成员卡都不挂。
+   * 用显式标记而不是「第一条 + handoff」的推断：入口段也复用同一套渲染，
+   * 用位置推断会把进度画到入口卡上。
+   */
+  head?: boolean
+}
+
+/** 一轮计划的对话投影 */
+export interface MaRoundConversation {
+  /** 本轮计划主键；进度行据此判断是否同一份计划（计划还没到时用直播轮 key 兜底） */
+  planId: string
+  /** 方案主展示名；用于短交接署名 */
+  mainName: string
+  /** 方案头上面那行轻量进度（计划成员顺序，原位更新）；计划还没到时为空 */
+  progress: MaRoundProgressStep[]
+  /** 按时间顺序排列的署名消息（含方案主短交接） */
+  messages: MaRoundMessage[]
+}
+
+/** 构造投影的入参 */
+export interface MaRoundConversationInput {
+  /** 本轮助手消息；没有时不做投影 */
+  turn?: ChatTurn
+  /**
+   * 本轮计划；可空。
+   *
+   * <p>直播里方案身份帧先于计划帧到达：这一段还没有第一位成员，也就没有开场交接句；
+   * 此时先不产出方案主卡（避免空白卡），计划一到再原位补进度行与成员卡。
+   */
+  plan?: TrialPlanView
+  /** 按名称解析参与者形象；缺省走固定机器人兜底 */
+  lookOf?: (name: string) => ExpertLookView
+  /** 调用方已知的方案主名（可选）；投影仍会先从块里找 */
+  mainName?: string
+  /**
+   * 调用方已知「这一轮一定是方案轮」（方案运行页以 maId 为根）。
+   *
+   * <p>为什么需要：虚拟根方案不会出现 {@code participantKind=scheme} 的身份块，
+   * 计划帧又要等判路由跑完才到。若只按块 / 计划判准入，开跑后到计划到达前
+   * 会短暂回落到旧的路由协作卡，正是要避免的「先闪旧卡再切新样式」。
+   * 置真后只放宽「是不是方案轮」这一道准入，不伪造名单：
+   * 入口名与计划都还没有时仍返回 undefined，由调用方保持空白。
+   */
+  expectScheme?: boolean
+}
+
+/** 单个成员的收集桶；只为投影临时使用，不参与落库 */
+interface MemberBucket {  /** 计划步骤序号（从 1 开始） */
+  seq: number
+  /** 计划锁定的展示名 */
+  title: string
+  /** 第几次上场：1＝首次，补课 / 复检为 2、3… */
+  visit: number
+  /** 本访次开始时的机械路由行（补课 / 复检）；普通访次可空 */
+  routeText?: string
+  /** 该成员是否为闸门角色（WORK / GATE） */
+  gate: boolean
+  /** 参与者身份 id（有就带上，便于缓存与排查） */
+  participantId?: string
+  /** 该成员自己的过程块（reasoning / tool），保持事件顺序 */
+  processBlocks: AssistantBlock[]
+  /** 该成员的正文分段，按到达顺序 */
+  answers: string[]
+  /** 收口后的一句话；没有则收口后仍按正文展示 */
+  conclusion?: string
+  /** 该成员的产物；同名文件只留最新一份 */
+  files: TrialFileView[]
+  /** 该成员的选项；同一轮同一成员只留最后一块 */
+  choice?: TrialChoiceView
+  /** 该成员的失败说明 */
+  errors: string[]
+  /** 是否已经上场（身份行 / 过程 / 正文 / 选项任一到达） */
+  started: boolean
+  /** 该参与者的终态；缺省表示还没收到终态帧 */
+  closed?: 'done' | 'failed' | 'aborted'
+}
+
+/**
+ * 方案主「主及时纠错」的一条短交接。
+ *
+ * <p>它不是成员访次：不占计划步骤、不进进度行，只是方案主在成员交卷后署的一句话。
+ * 判定模型的思考挂在这条消息下面；开关关闭时根本不会出现这种块。
+ */
+interface MainNoteEvent {
+  /** 紧跟在哪位成员之后；成员块丢失时为空，由渲染兜底追加到末尾 */
+  anchor?: MemberBucket
+  /** 短交接句（「存在严重偏离，交回…」/「无严重偏离，交给…」） */
+  text: string
+  /** 判定模型的过程块（reasoning / tool），按到达顺序 */
+  blocks: AssistantBlock[]
+  /** 该条交接的参与者 id：只收同一 id 的思考，避免串到别的交接 */
+  participantId: string
+}
+
+/**
+ * 补课 / 复检的机械路由行特征。
+ *
+ * <p>只认方案主交回时生成的两句：「未通过检查，交回 X」与「修复完成，交给 Y 复检」。
+ * 普通成员路由行（「路由到 …」「路由后串行 …」）不会命中，因此不会把同一位成员的
+ * 结论路由行误切成第二次上场。
+ */
+const GATE_HANDOFF_LINE = /(交回|复检)/
+
+/**
+ * 固定机器人形象：未配置头像时与对话页其它参与者同一套兜底。
+ *
+ * @param name 参与者展示名
+ * @return 可直接交给参与者卡的头像视图
+ */
+function fallbackLook(name: string): ExpertLookView {
+  const view = resolveFallbackRobotAvatar(name)
+  return {
+    initial: view.initial,
+    iconSrc: view.imgSrc || undefined,
+    art: view.art,
+    color: view.background,
+    initialColor: view.initialColor,
+    custom: view.isCustom
+  }
+}
+
+/**
+ * 从路由行文案里认子 Agent 名，作为没有 participantName 的历史数据兜底。
+ *
+ * <p>只认明确的派工前缀；判路由总控、跳过行一律不认，避免把方案外壳当成员。
+ *
+ * @param raw 路由块正文
+ * @return 成员名；不是子路由行时为空串
+ */
+function memberNameOfRoute(raw: string): string {
+  const text = (raw || '').trim()
+  if (!text) {
+    return ''
+  }
+  if (text.startsWith('路由到')) {
+    const rest = text.slice('路由到'.length).trim()
+    return (rest.split(/[（，,]/)[0] || '').replace(/[，,。；;·\s]+$/g, '').trim()
+  }
+  const matched = /^(?:竞争选优|固定并行|固定串行|路由后串行)\s*\d*(?:\s*\/\s*\d+)?\s*·\s*([^（·，,]+)/.exec(text)
+  return matched ? (matched[1] || '').replace(/[，,。；;·\s]+$/g, '').trim() : ''
+}
+
+/**
+ * 从补课 / 复检路由行里认领被交回的成员。
+ *
+ * <p>不按「路由到」认人：这两句是方案主的口语交接，命中的是计划里最长的那个成员名，
+ * 避免「游戏实现」与「游戏实现检查」这类前缀相同的名字互相抢占。
+ *
+ * @param raw    路由块正文
+ * @param titles 计划成员名（保持计划顺序）
+ * @return 被交回的成员名；普通路由行返回空串
+ */
+function gateHandoffTargetOf(raw: string, titles: string[]): string {
+  const text = (raw || '').trim()
+  if (!text || !GATE_HANDOFF_LINE.test(text) || text.startsWith('路由到') || text.startsWith('路由后串行')) {
+    return ''
+  }
+  let hit = ''
+  for (const title of titles) {
+    if (title && text.includes(title) && title.length > hit.length) {
+      hit = title
+    }
+  }
+  return hit
+}
+
+/** 角色口径，不是展示名。标题和交接句都不能拿它当这个人的名字 */
+const COORDINATOR_ROLE_WORD = '方案主'
+
+/**
+ * 丢掉角色词，只留可以写进标题的本名。
+ *
+ * @param raw 参与者名或调用方传入的名字
+ * @return 本名；空或就是角色词时返回空串
+ */
+function displayNameOf(raw: string): string {
+  const name = (raw || '').trim()
+  return name && name !== COORDINATOR_ROLE_WORD ? name : ''
+}
+
+/**
+ * 协调人展示名：优先方案身份块上的 Agent 名，其次主交接块上的同一份名字，
+ * 再次是「路由到 X」里不是名单成员的方案外壳名。
+ *
+ * <p>「方案主」只是角色口径。标题旁边的标签才写「方案」，这里不拿角色词充展示名。
+ *
+ * @param blocks 本轮助手块
+ * @param memberTitles 计划成员名（用于排除被误认成外壳的真专家）
+ * @return 协调人本名；找不到时返回空串，调用方不再补角色词
+ */
+function schemeMainNameOf(blocks: AssistantBlock[], memberTitles: Set<string>): string {
+  for (const block of blocks) {
+    const kind = block.participantKind || ''
+    if (kind !== 'scheme' && kind !== 'scheme-main') {
+      continue
+    }
+    const name = displayNameOf(block.participantName || '')
+    if (name) {
+      return name
+    }
+  }
+  for (const block of blocks) {
+    if (block.kind !== 'route') {
+      continue
+    }
+    const text = (block.text || '').trim()
+    if (!text.startsWith('路由到')) {
+      continue
+    }
+    const name = displayNameOf(memberNameOfRoute(text))
+    if (name && !memberTitles.has(name)) {
+      return name
+    }
+  }
+  return ''
+}
+
+/**
+ * 计划成员标题列表：members 优先，旧计划只有 steps 时用 steps 标题兜底。
+ *
+ * @param plan 本轮计划
+ * @return 去重后的成员标题（保持计划顺序）
+ */
+function memberTitlesOf(plan: TrialPlanView): string[] {
+  const titles: string[] = []
+  const seen = new Set<string>()
+  for (const member of plan.members || []) {
+    const title = (member.title || '').trim()
+    if (title && !seen.has(title)) {
+      seen.add(title)
+      titles.push(title)
+    }
+  }
+  if (titles.length) {
+    return titles
+  }
+  for (const step of plan.steps || []) {
+    const title = (step.title || '').trim()
+    if (title && !seen.has(title)) {
+      seen.add(title)
+      titles.push(title)
+    }
+  }
+  return titles
+}
+
+/**
+ * 成员展示状态：终态帧优先，其次计划光标；整轮已结束且没有光标推进时按完成处理。
+ *
+ * @param bucket 成员收集桶
+ * @param plan   本轮计划
+ * @param turn   本轮助手消息
+ * @return 卡片状态
+ */
+function memberStatusOf(
+  bucket: MemberBucket,
+  plan: TrialPlanView,
+  turn: ChatTurn
+): 'running' | 'done' | 'error' | 'cancelled' {
+  if (bucket.closed === 'failed') {
+    return 'error'
+  }
+  if (bucket.closed === 'aborted') {
+    return 'cancelled'
+  }
+  if (bucket.closed === 'done') {
+    return 'done'
+  }
+  const cursor = plan.cursor
+  if (cursor) {
+    if (cursor.stepIndex > bucket.seq) {
+      return 'done'
+    }
+    if (cursor.stepIndex === bucket.seq) {
+      if (cursor.state === 'FAILED') {
+        return 'error'
+      }
+      // 用户中断：光标停在当前步，但该步不能再算「执行中」，头像必须停转
+      if (cursor.state === 'CANCELLED') {
+        return 'cancelled'
+      }
+      if (cursor.state === 'DONE') {
+        return 'done'
+      }
+      if (cursor.state !== 'PENDING') {
+        return 'running'
+      }
+    }
+  }
+  if (plan.state === 'DONE') {
+    return 'done'
+  }
+  // 整轮被中断：计划已收成已结束，未上场成员也不能再按「进行中」转圈
+  if (plan.state === 'CANCELLED') {
+    return 'done'
+  }
+  return turn.status === 'streaming' ? 'running' : 'done'
+}
+
+/**
+ * 该成员这一步是否已经上场（用来决定有没有一条署名消息）。
+ *
+ * @param bucket 成员收集桶
+ * @param plan   本轮计划
+ * @return true 表示应该有消息
+ */
+function memberStarted(bucket: MemberBucket, plan: TrialPlanView): boolean {
+  if (bucket.started || bucket.closed) {
+    return true
+  }
+  if (plan.state === 'DONE') {
+    return true
+  }
+  const cursor = plan.cursor
+  return !!cursor && (cursor.stepIndex > bucket.seq
+    || (cursor.stepIndex === bucket.seq && cursor.state !== 'PENDING'))
+}
+
+/**
+ * 该访次是否已经留下过可见内容。
+ *
+ * <p>用来防止回放的 begin 占位行与紧随其后的补课路由行各切一次访次：
+ * 只有「上一访次已经有内容」时才允许因为交回行另起一条消息。
+ *
+ * @param bucket 成员收集桶
+ * @return true 表示有过过程 / 正文 / 选项 / 失败说明 / 终态
+ */
+function hasContent(bucket: MemberBucket | undefined): boolean {
+  if (!bucket) {
+    return false
+  }
+  return bucket.started && (bucket.answers.length > 0 || bucket.processBlocks.length > 0
+    || bucket.files.length > 0 || !!bucket.choice || bucket.errors.length > 0 || !!bucket.closed)
+}
+
+/**
+ * 新建一个访次桶。
+ *
+ * @param title 成员展示名
+ * @param seq   计划步骤号
+ * @param visit 第几次上场
+ * @param gate  是否闸门角色
+ * @return 空桶
+ */
+function newBucket(title: string, seq: number, visit: number, gate: boolean): MemberBucket {
+  return {
+    seq,
+    title,
+    visit,
+    gate,
+    processBlocks: [],
+    answers: [],
+    files: [],
+    errors: [],
+    started: false
+  }
+}
+
+/**
+ * 由成员收集桶造参与者卡。
+ *
+ * <p>四块对齐单 Agent：思考 / 工具气泡 / 正文 / 附件。选项一并放进卡里，
+ * 由共享的 ChoiceChips 接在正文下面：点选 / 回执都随这条消息原位收口。
+ *
+ * @param bucket    成员收集桶
+ * @param plan      本轮计划
+ * @param turn      本轮助手消息
+ * @param superseded 该成员后面还有访次（本次已不是当前这一次）
+ * @param lookOf    形象解析
+ * @return 可直接交给共享参与者卡的卡片
+ */
+function cardOf(
+  bucket: MemberBucket,
+  plan: TrialPlanView,
+  turn: ChatTurn,
+  superseded: boolean,
+  lookOf?: (name: string) => ExpertLookView
+): ParticipantCard {
+  // 被后续补课 / 复检接替的旧访次一律收口：光标还停在这一步时也不能两块一起转
+  const status = superseded ? 'done' : memberStatusOf(bucket, plan, turn)
+  const steps: ProcessStep[] = simpleProcessSteps(bucket.processBlocks)
+  const key = bucket.visit <= 1
+    ? `ma-plan:${plan.planId}:${bucket.seq}`
+    : `ma-plan:${plan.planId}:${bucket.seq}:v${bucket.visit}`
+  return {
+    key,
+    kind: 'actor',
+    title: bucket.title,
+    participantId: bucket.participantId,
+    participantKind: 'agent',
+    closed: status === 'done' ? 'done' : status === 'error' ? 'failed' : status === 'cancelled' ? 'aborted' : undefined,
+    lines: [],
+    steps,
+    // 正文保持完整：选项回执由卡内的 ChoiceChips 接在正文下面，不把问句从正文里抠走
+    answer: bucket.answers.join('\n\n'),
+    conclusion: bucket.conclusion,
+    // 选项挂在询问者自己的卡上：点选 / 回执都随这条消息原位收口，不落到整轮最底部
+    choice: bucket.choice,
+    errors: bucket.errors,
+    files: bucket.files,
+    look: lookOf?.(bucket.title) || fallbackLook(bucket.title),
+    pending: status === 'running',
+    /*
+     * 成员正文一律按单 Agent「非综答」口径：约四行，超出用「展开全文」。
+     * 不能标成 isFinal：那会让含表的正文绕开四行、整段铺开；收口后也不自动展开。
+     */
+    isFinal: false
+  }
+}
+
+/**
+ * 方案主的开场短交接文案：点第一位成员的名字，机械生成一句。
+ *
+ * <p>不调模型、不借用路由卡，也不写「我派谁、我再汇总」的长正文；
+ * 用户先看到方案主把话交给谁，再看到那位成员自己的署名消息。
+ *
+ * @param firstTitle 计划第一位成员的展示名
+ * @return 可展示的一句话，例如「先交给询问实现语言」
+ */
+function openingHandoffTextOf(firstTitle: string): string {
+  const title = (firstTitle || '').trim()
+  // 计划帧还没到时没有第一位成员：返回空串，调用方据此不出空白方案主卡
+  return title ? `先交给${title}` : ''
+}
+
+/**
+ * 方案主交接卡是否有可读内容。
+ *
+ * <p>交接卡只承担一句短话；没有正文、没有判定思考、没有失败与附件时，
+ * 渲染出来就只有头像和「方案」标签，正文整块空白。这类空卡一律不出，
+ * 作为投影出口的统一兜底：直播、刷新、回放读同一份消息列表，口径一致。
+ *
+ * @param message 投影消息
+ * @return true 表示保留；false 表示这是一条没有信息量的空交接
+ */
+function handoffHasContent(message: MaRoundMessage): boolean {
+  if (message.kind !== 'handoff') {
+    return true
+  }
+  const card = message.card
+  return !!(card.answer || '').trim()
+    || card.lines.length > 0
+    || card.steps.length > 0
+    || card.errors.length > 0
+    || card.files.length > 0
+}
+
+/**
+ * 方案主的一条短交接（开场 / 相邻成员之间）。
+ *
+ * <p>署名仍用方案里已有的主名称；卡片只放这一句短文案，不带思考、工具与附件。
+ * 入口把话交给本方案这件事由同一行上面的入口分发段表达，方案头不再带来源角标。
+ *
+ * @param planId   本轮计划 id（key 稳定，刷新不重建 DOM）
+ * @param mainName 方案主展示名
+ * @param part     交接区段（开场为 open，相邻用两端卡片 key）
+ * @param text     机械生成的短句
+ * @param lookOf   形象解析（与成员同一套兜底）
+ * @return 可直接并入消息列表的交接消息
+ */
+function handoffMessageOf(
+  planId: string,
+  mainName: string,
+  part: string,
+  text: string,
+  lookOf?: (name: string) => ExpertLookView
+): MaRoundMessage {
+  return {
+    key: `ma-handoff:${planId}:${part}`,
+    kind: 'handoff',
+    title: mainName,
+    // 交接是已经说定的一句话，不参与流式跟滚与四行限高
+    streaming: false,
+    card: {
+      key: `ma-handoff-card:${planId}:${part}`,
+      kind: 'actor',
+      title: mainName,
+      roleLabel: '方案',
+      lines: [],
+      steps: [],
+      answer: text,
+      errors: [],
+      files: [],
+      look: lookOf?.(mainName) || fallbackLook(mainName),
+      pending: false,
+      isFinal: true
+    }
+  }
+}
+
+/**
+ * 方案主「主及时纠错」的短交接消息。
+ *
+ * <p>与机械交接同一套外形（kind=handoff、署名方案主），差别只有两点：
+ * 文案来自后端判定（不在这里拼），判定思考放 card.steps 挂在这条短句下面。
+ *
+ * @param planId   本轮计划 id
+ * @param mainName 方案主展示名
+ * @param note     该条交接
+ * @param index    第几条（key 稳定，刷新不重建 DOM）
+ * @param lookOf   形象解析
+ * @return 交接消息
+ */
+function mainNoteMessageOf(
+  planId: string,
+  mainName: string,
+  note: MainNoteEvent,
+  index: number,
+  lookOf?: (name: string) => ExpertLookView
+): MaRoundMessage {
+  return {
+    key: `ma-main-handoff:${planId}:${index}`,
+    kind: 'handoff',
+    title: mainName,
+    streaming: false,
+    card: {
+      key: `ma-main-handoff-card:${planId}:${index}`,
+      kind: 'actor',
+      title: mainName,
+      roleLabel: '方案',
+      lines: [],
+      steps: simpleProcessSteps(note.blocks),
+      answer: note.text,
+      errors: [],
+      files: [],
+      look: lookOf?.(mainName) || fallbackLook(mainName),
+      pending: false,
+      isFinal: true
+    }
+  }
+}
+
+/**
+ * 方案主的短交接文案：按「上一位职责 → 下一成员」机械生成。
+ *
+ * <p>补课 / 复检不另编一套文案：后端交回时已经给出「未通过检查，交回 X」与
+ * 「修复完成，交给 Y 复检」，这里原样复用；老数据缺这两句时按角色兜底。
+ * 点选续跑时带上用户选的那一项；不为此再调一次模型，也不用路由卡充当交接。
+ *
+ * @param previous 上一位成员消息（含选项回执）
+ * @param next     下一位成员消息
+ * @param nextBucket 下一位的访次桶（补课 / 复检带 visit > 1）
+ * @param prevGate 上一位是否闸门角色
+ * @return 可展示的一句话
+ */
+function handoffTextOf(
+  previous: MaRoundMessage,
+  next: MaRoundMessage,
+  nextBucket: MemberBucket,
+  prevGate: boolean
+): string {
+  if (nextBucket.visit > 1) {
+    const line = (nextBucket.routeText || '').trim()
+    if (line && GATE_HANDOFF_LINE.test(line)) {
+      return line
+    }
+    return prevGate ? `未通过检查，交回${next.title}` : `修复完成，交给${next.title}复检`
+  }
+  const reply = (previous.choice?.reply || '').trim()
+  const tail = reply ? `（${reply}）` : ''
+  // 有选项说明上一位是在等用户确认，用「已确认」；否则按普通完成处理
+  const done = previous.choice ? '已确认' : '已完成'
+  return `${previous.title}${done}${tail}，交给${next.title}`
+}
+
+/**
+ * 这一轮是不是「方案本轮计划」的对话轮，而不是单 Agent P&E / 工作流。
+ *
+ * <p>三个来源，任一命中即算：
+ * 1) 计划已带成员或光标（方案轮的正常形状）；
+ * 2) 块上已经有方案身份（{@code scheme} / {@code scheme-main}）；
+ * 3) 步骤块带 {@code planId}（方案派工坐标）。
+ *
+ * <p>为什么不能只看 {@code plan.cursor}：直播里方案身份帧先到、光标要等第一位成员开跑才到，
+ * 只认光标会让这段空窗什么都不画。单 Agent / 工作流没有上面三条，仍走原有渲染。
+ *
+ * @param turn 本轮助手消息
+ * @param plan 本轮计划；可空
+ * @return true 表示走方案对话投影
+ */
+export function isMaRoundConversation(turn?: ChatTurn, plan?: TrialPlanView): boolean {
+  if (!turn || turn.role !== 'assistant') {
+    return false
+  }
+  if (plan && (plan.cursor || (plan.members || []).length > 0)) {
+    return true
+  }
+  for (const block of turn.blocks || []) {
+    const kind = block.participantKind || ''
+    if (kind === 'scheme' || kind === 'scheme-main') {
+      return true
+    }
+    if (block.step && block.step.planId) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * 构建方案本轮计划的对话投影。
+ *
+ * <p>返回 undefined 表示这一轮不是方案计划（没有方案身份 / 没有成员），
+ * 调用方应继续走原有渲染，单 Agent P&E 与工作流因此完全不受影响。
+ * 直播里计划帧可能晚于方案身份帧到达：这一段没有开场交接句，先不产出方案主卡，
+ * 计划到了再原位补进度行与成员卡，绝不画一张只有头像与「方案」标签的空卡。
+ *
+ * @param input 本轮助手消息、计划与形象解析
+ * @return 对话投影；非方案计划时 undefined
+ */
+export function buildMaRoundConversation(input: MaRoundConversationInput): MaRoundConversation | undefined {
+  const { turn, plan } = input
+  if (!turn || turn.role !== 'assistant') {
+    return undefined
+  }
+  /*
+   * 方案运行页（虚拟根）没有方案身份块：调用方用 expectScheme 补「这一轮一定是方案轮」。
+   * 只放宽准入，不跳过下面的名单 / 入口名判定，绝不凭空造一张头。
+   */
+  if (!isMaRoundConversation(turn, plan) && input.expectScheme !== true) {
+    return undefined
+  }
+  const titles = plan ? memberTitlesOf(plan) : []
+  // 计划在、但既没有成员也没有步骤：不是方案轮，交回原有渲染
+  if (plan && !titles.length) {
+    return undefined
+  }
+  /*
+   * 计划带步骤却没有成员名单：单 Agent P&E / 工作流的步骤计划，
+   * 即使同一轮里出现了方案身份块也不投影，仍走原来的计划卡与执行步骤。
+   */
+  if (plan && !(plan.members || []).length) {
+    return undefined
+  }
+  const memberTitles = new Set(titles)
+  const gateTitles = new Set<string>()
+  for (const member of (plan && plan.members) || []) {
+    const title = (member.title || '').trim()
+    if (title && (member.role || '').toUpperCase() === 'GATE') {
+      gateTitles.add(title)
+    }
+  }
+  /*
+   * 本名只认真实署名，顺序固定：
+   * 1) 方案身份块 / 主交接块上的 Agent 名；
+   * 2) 「路由到 X」里不属于名单成员的方案外壳名；
+   * 3) 虚拟根试跑时，入口帧上的名字（仅当入口身份与计划同属一个方案）。
+   * 都不用角色词「方案主」充数；全取不到时留空，由卡片按名字兜底，不能拿错名字顶上。
+   */
+  const schemeName =
+    displayNameOf(input.mainName || '')
+    || schemeMainNameOf(turn.blocks || [], memberTitles)
+  const mainName =
+    schemeName
+    || (plan
+      ? (entryIsOwnScheme(turn, plan, schemeName) ? displayNameOf(turn.entryParticipantName || '') : '')
+      : displayNameOf(turn.entryParticipantName || ''))
+  /*
+   * 连方案名都认不出来、计划也还没到（只有网关身份）：等下一帧，不硬造一张空头。
+   * 计划已在时即使这一帧的存储里没留下方案身份块，也照常投影：
+   * 标题留空好过整段方案对话消失（成员卡与进度仍要在原位）。
+   */
+  if (!mainName && !plan) {
+    return undefined
+  }
+  /*
+   * 计划还没到时没有步骤号可对齐：用轮 key 兜底，保证这一拍出来的方案头
+   * 与随后的计划帧不会因为 key 变化把整行卸载重建。
+   */
+  const planId = ((plan && plan.planId) || '').trim() || `ma-live:${turn.key}`
+  /** 每位成员的第一次上场桶（计划顺序；进度行与开场拿它） */
+  const primary = new Map<string, MemberBucket>()
+  /** 每位成员的全部访次（按创建顺序；末位即当前这一次） */
+  const visitsByTitle = new Map<string, MemberBucket[]>()
+  /** 真正上过场的访次（按事件顺序；交回 / 复检会插在同一位成员的后面） */
+  const visits: MemberBucket[] = []
+  const ordered: MemberBucket[] = []
+  titles.forEach((title, index) => {
+    const bucket = newBucket(title, index + 1, 1, gateTitles.has(title))
+    primary.set(title, bucket)
+    visitsByTitle.set(title, [bucket])
+    ordered.push(bucket)
+  })
+
+  // 当前说话人：身份块 / 路由行决定；正文、工具、选项按它归属
+  let owner = ''
+  /** 当前访次：同一成员第二次上场时切到新桶，正文才不会并回第一次的消息 */
+  let currentVisit: MemberBucket | undefined
+  /** 最近一次真正说过话的成员：没有身份的零散错误挂到它身上，避免丢内容 */
+  let lastVisit: MemberBucket | undefined
+  /** 连成员都归不上的失败（计划刚开始就出错）：单独挂一条方案主说明，不能吞掉 */
+  const looseErrors: string[] = []
+  /** 方案主「主及时纠错」的短交接（按事件顺序） */
+  const mainNotes: MainNoteEvent[] = []
+  /** 正在接收思考的那条主交接；下一条交接或成员块到达时断开 */
+  let pendingMain: MainNoteEvent | undefined
+
+  /**
+   * 把访次登记进事件顺序。
+   *
+   * @param bucket 访次桶
+   * @return 同一个桶
+   */
+  const ensure = (bucket: MemberBucket): MemberBucket => {
+    if (!visits.includes(bucket)) {
+      visits.push(bucket)
+    }
+    return bucket
+  }
+
+  /**
+   * 该成员当前那一次上场。
+   *
+   * @param title 成员展示名
+   * @return 末位访次；成员不存在时 undefined
+   */
+  const lastVisitOf = (title: string): MemberBucket | undefined => {
+    const list = visitsByTitle.get(title)
+    return list && list.length ? list[list.length - 1] : undefined
+  }
+
+  /**
+   * 按参与者 id 找最近一次上场。
+   *
+   * <p>为什么还要这一路：补课 / 复检时后端不再重发 begin 帧（同一 id 已登记），
+   * 直播里只推一条归属帧，块上可能只带 id、没带展示名。只按名字认人时，
+   * 这类块会退回「上一条路由指向的人」，把第二次上场的思考错挂到别人身上。
+   * 同一位成员多次上场共用同一个 id，因此取访次最大的那一次。
+   *
+   * @param participantId 参与者 id（可空）
+   * @return 命中的访次；没有时 undefined
+   */
+  const visitOfParticipantId = (participantId: string): MemberBucket | undefined => {
+    const id = (participantId || '').trim()
+    if (!id) {
+      return undefined
+    }
+    let hit: MemberBucket | undefined
+    for (const list of visitsByTitle.values()) {
+      for (const bucket of list) {
+        if (bucket.participantId === id && (!hit || bucket.visit >= hit.visit)) {
+          hit = bucket
+        }
+      }
+    }
+    return hit
+  }
+
+  /**
+   * 为同一成员开一个新访次（补课 / 复检）。
+   *
+   * @param title     成员展示名
+   * @param routeText 机械交接行（可为空）
+   * @return 新访次桶
+   */
+  const openVisit = (title: string, routeText: string): MemberBucket => {
+    const list = visitsByTitle.get(title)
+    const base = list && list.length ? list[0] : undefined
+    const bucket = newBucket(title, base ? base.seq : 0, list ? list.length + 1 : 1, base?.gate === true)
+    if (routeText) {
+      bucket.routeText = routeText
+    }
+    if (base?.participantId) {
+      // 同一 route_key 的参与者 id 稳定；沿用后卡片的排查口径不变
+      bucket.participantId = base.participantId
+    }
+    if (list) {
+      list.push(bucket)
+    } else {
+      visitsByTitle.set(title, [bucket])
+    }
+    return ensure(bucket)
+  }
+
+  for (const block of turn.blocks || []) {
+    if (block.kind === 'plan' || block.kind === 'step') {
+      continue
+    }
+    /*
+     * 方案主自己的判定过程不挂成员卡：方案头只呈现身份、名单进度与开场交接。
+     * 入口判定过程归入口段，不在这里收编；没有成员归属的过程块走下面的兜底，
+     * 不会凭空造成员消息，也不会把整段直播让成空白。
+     */
+    /*
+     * 主及时纠错的短交接：后端用一个独立的参与者类型（scheme-main）推出「短句 + 判定思考」。
+     * 它不建成员访次、不改进度行；先按类型拦下，不能让下面按「交回…」认人的分支
+     * 把它当成闸门打回而另起访次。思考只收同一 id 的块，前后两条交接不会串。
+     */
+    if ((block.participantKind || '') === 'scheme-main') {
+      const text = (block.text || '').trim()
+      if (block.kind === 'route') {
+        if (text) {
+          const note: MainNoteEvent = {
+            anchor: lastVisit,
+            text,
+            blocks: [],
+            participantId: (block.participantId || '').trim()
+          }
+          mainNotes.push(note)
+          pendingMain = note
+        }
+        continue
+      }
+      if (block.kind === 'reasoning' || block.kind === 'tool') {
+        const sameNote = !pendingMain || !block.participantId
+          || block.participantId === pendingMain.participantId
+        if (pendingMain && sameNote) {
+          pendingMain.blocks.push(block)
+        }
+        continue
+      }
+      continue
+    }
+    pendingMain = undefined
+    if (block.kind === 'route') {
+      const routeText = (block.text || '').trim()
+      /*
+       * 补课 / 复检：方案主把同一位成员再次带上场。
+       * 这一行在直播里没有参与者身份、在回放里是独立 route 事件，所以先按文案认人，
+       * 再只在「上一访次已有内容」时另起一条消息——回放 begin 占位不会造成重复切分。
+       */
+      const handoffTarget = gateHandoffTargetOf(routeText, titles)
+      if (handoffTarget) {
+        const last = lastVisitOf(handoffTarget)
+        let visit = last
+        if (hasContent(last)) {
+          visit = openVisit(handoffTarget, routeText)
+        } else if (last) {
+          if (routeText) {
+            last.routeText = routeText
+          }
+          visit = ensure(last)
+        }
+        if (visit) {
+          if (block.participantId && !visit.participantId) {
+            visit.participantId = block.participantId
+          }
+          if (block.closed) {
+            visit.closed = block.closed
+          }
+          const conclusion = (block.conclusion || '').trim()
+          if (conclusion) {
+            visit.conclusion = conclusion
+          }
+          owner = handoffTarget
+          currentVisit = visit
+          lastVisit = visit
+        }
+        continue
+      }
+      const name = (block.participantName || '').trim() || memberNameOfRoute(routeText)
+      owner = name && memberTitles.has(name) ? name : ''
+      const hit = owner ? lastVisitOf(owner) : undefined
+      if (hit) {
+        hit.started = true
+        // 首次上场的访次也要按事件顺序登记：否则补课 / 复检的新访次会排到它前面
+        ensure(hit)
+        if (block.participantId) {
+          hit.participantId = block.participantId
+        }
+        if (block.closed) {
+          hit.closed = block.closed
+        }
+        const conclusion = (block.conclusion || '').trim()
+        if (conclusion) {
+          hit.conclusion = conclusion
+        }
+        currentVisit = hit
+        lastVisit = hit
+      }
+      continue
+    }
+    const name = (block.participantName || '').trim() || owner
+    /*
+     * 归属先按名字，再按参与者 id：打回后的补课 / 复检，后端不会重发 begin 帧，
+     * 直播里的过程块可能只带 id、没带展示名。只按名字认人时这类块会被丢给
+     * 「上一条路由指向的人」，第二次上场的思考就挂错了地方（或整个没了）。
+     */
+    const bucket = (name ? lastVisitOf(name) : undefined) || visitOfParticipantId(block.participantId || '')
+    if (!bucket) {
+      // 无主错误不凭空造成员卡：挂到最近一位已经上场的成员；一位都没有时留给方案主说明
+      if (block.kind === 'error') {
+        const text = (block.text || '').trim()
+        if (text) {
+          if (lastVisit) {
+            // 同一句失败说明只留一行：中断时参与者终态与整轮 ERROR 都会带「已中断」
+            if (!lastVisit.errors.includes(text)) {
+              lastVisit.errors.push(text)
+            }
+          } else if (!looseErrors.includes(text)) {
+            looseErrors.push(text)
+          }
+        }
+      }
+      continue
+    }
+    currentVisit = bucket
+    // 第一次真正说话就登记访次：顺序由块到达时间决定，不能只靠计划步骤号补位
+    ensure(bucket)
+    if (block.participantId && !bucket.participantId) {
+      bucket.participantId = block.participantId
+    }
+    if (block.kind === 'reasoning' || block.kind === 'tool') {
+      bucket.processBlocks.push(block)
+      bucket.started = true
+      lastVisit = bucket
+      continue
+    }
+    if (block.kind === 'assistant') {
+      const text = (block.text || '').trim()
+      if (text) {
+        bucket.answers.push(text)
+        bucket.started = true
+        lastVisit = bucket
+      }
+      const conclusion = (block.conclusion || '').trim()
+      if (conclusion) {
+        bucket.conclusion = conclusion
+        bucket.started = true
+        lastVisit = bucket
+      }
+      continue
+    }
+    if (block.kind === 'file' && block.file) {
+      const at = bucket.files.findIndex((file) => file.fileName === block.file?.fileName)
+      if (at >= 0) {
+        bucket.files[at] = block.file
+      } else {
+        bucket.files.push(block.file)
+      }
+      bucket.started = true
+      lastVisit = bucket
+      continue
+    }
+    if (block.kind === 'choice' && block.choice) {
+      bucket.choice = block.choice
+      bucket.started = true
+      lastVisit = bucket
+      continue
+    }
+    if (block.kind === 'error') {
+      const text = (block.text || '').trim()
+      if (text) {
+        // 参与者终态与整轮 ERROR 可能各写一条「已中断」：同一句只保留一行
+        if (!bucket.errors.includes(text)) {
+          bucket.errors.push(text)
+        }
+        // 有失败说明这位已经上场过：即使没有正文，也要留下一条署名消息
+        bucket.started = true
+        lastVisit = bucket
+      }
+    }
+  }
+
+  /*
+   * 事件顺序里补齐「光标已推进、但这一位没有任何块」的成员：
+   * 按计划步骤号插到正确位置，既不丢人，也不把多次上场的顺序打乱。
+   * 计划帧还没到时没有步骤号可依，只按事件顺序排列（方案头先行，见下方早退分支）。
+   */
+  const orderedVisits: MemberBucket[] = [...visits]
+  for (const bucket of ordered) {
+    if (!plan || orderedVisits.includes(bucket) || !memberStarted(bucket, plan)) {
+      continue
+    }
+    const at = orderedVisits.findIndex((visit) => visit.seq > bucket.seq)
+    if (at < 0) {
+      orderedVisits.push(bucket)
+    } else {
+      orderedVisits.splice(at, 0, bucket)
+    }
+  }
+
+  /** 每位成员的最后一次上场：进度行仍是一人一行，按最后一次的状态展示 */
+  const latestBySeq = new Map<number, MemberBucket>()
+  for (const visit of orderedVisits) {
+    latestBySeq.set(visit.seq, visit)
+  }
+  /** 每位成员的总访次：旧访次据此收口，不跟当前这一次一起转圈 */
+  const maxVisitByTitle = new Map<string, number>()
+  for (const [title, list] of visitsByTitle) {
+    maxVisitByTitle.set(title, list.length ? list[list.length - 1].visit : 1)
+  }
+
+  const messages: MaRoundMessage[] = []
+  /*
+   * 开场：计划一生成，先由方案主点名第一位成员，再让成员自己上场。
+   * 与相邻交接是同一套机械文案（不调模型、不借用路由卡）；刷新后 key 不变，
+   * 开场这一条仍在原位，不会因为重投影消失。
+   *
+   * 入口把话交给本方案这件事不写在这里：入口段是同一行上面的独立渲染单元，
+   * 方案头只写自己的本名与「先交给 X」；计划帧还没到时这句为空，
+   * 此时**不先画一张只有头像和「方案」标签的空卡**。
+   */
+  const openingText = openingHandoffTextOf(ordered[0] ? ordered[0].title : '')
+  if (openingText) {
+    const opening = handoffMessageOf(
+      planId,
+      mainName,
+      'open',
+      openingText,
+      input.lookOf
+    )
+    // 方案头标记：名单进度挂在它的名字下面（不是上方另起一行）
+    opening.head = true
+    messages.push(opening)
+  }
+  /*
+   * 计划帧还没到：这一拍没有开场句（第一位成员还不知道），先不交任何方案主卡。
+   *
+   * <p>这就是「发出后、第一位成员开跑前」的空窗；空白的方案主卡比晚一点出现更糟，
+   * 计划一到由下面的分支原位补进度行与成员卡，直播、刷新、回放同一条口径。
+   */
+  if (!plan) {
+    return { planId, mainName, progress: [], messages: messages.filter(handoffHasContent) }
+  }
+  /** 已由主交接署过话的成员访次：这一段不再补机械交接，避免同一处出现两条 */
+  const noteAnchors = new Set<MemberBucket>()
+  for (const note of mainNotes) {
+    if (note.anchor) {
+      noteAnchors.add(note.anchor)
+    }
+  }
+  /** 已经渲染过的交接：锚点成员没进事件顺序时，最后再兜底补一次 */
+  const renderedNotes = new Set<MainNoteEvent>()
+  /** 上一条成员消息对应的访次：判断这一处是不是已经由主交接署过话 */
+  let renderedBucket: MemberBucket | undefined
+  for (const bucket of orderedVisits) {
+    const superseded = bucket.visit < (maxVisitByTitle.get(bucket.title) || bucket.visit)
+    const card = cardOf(bucket, plan, turn, superseded, input.lookOf)
+    const message: MaRoundMessage = {
+      key: bucket.visit <= 1
+        ? `ma-member:${planId}:${bucket.seq}`
+        : `ma-member:${planId}:${bucket.seq}:v${bucket.visit}`,
+      kind: 'member',
+      title: bucket.title,
+      // 只有「整轮还在流、这一位仍在跑」才算流式；已收口的成员切成完成态
+      streaming: turn.status === 'streaming' && card.pending === true,
+      card,
+      choice: bucket.choice
+    }
+    // 上一位已经发过言、这一位又上场了：中间补一条方案主短交接；
+    // 这一处若已由主及时纠错署过话，就不再补机械交接
+    const previous = messages[messages.length - 1]
+    if (previous && previous.kind === 'member'
+      && !(renderedBucket && noteAnchors.has(renderedBucket))) {
+      const prevGate = gateTitles.has(previous.title)
+      const handoffText = handoffTextOf(previous, message, bucket, prevGate)
+      // 没有交接文案就不出方案主卡：空卡只有头像和「方案」标签，用户读不到任何信息
+      if (handoffText) {
+        messages.push(handoffMessageOf(
+          planId,
+          mainName,
+          `${previous.card.key}-${message.card.key}`,
+          handoffText,
+          input.lookOf
+        ))
+      }
+    }
+    messages.push(message)
+    renderedBucket = bucket
+    // 主纠错短交接紧跟刚交卷的成员：判定思考挂在这一条下面，正文仍是短句
+    for (const note of mainNotes) {
+      if (note.anchor === bucket) {
+        renderedNotes.add(note)
+        messages.push(mainNoteMessageOf(planId, mainName, note,
+          mainNotes.indexOf(note), input.lookOf))
+      }
+    }
+  }
+  /*
+   * 锚点成员没有进事件顺序（例如它这一访次一个字都没出）时，交接也不能丢：
+   * 追加在最后一位已上场的成员之后，保证刷新后仍看得到这次判定。
+   */
+  for (const note of mainNotes) {
+    if (!renderedNotes.has(note)) {
+      renderedNotes.add(note)
+      messages.push(mainNoteMessageOf(planId, mainName, note,
+        mainNotes.indexOf(note), input.lookOf))
+    }
+  }
+
+  /*
+   * 一位成员都还没上场就失败：单挂一条方案主说明，保证对话里能看到失败，
+   * 又不把失败画成某位专家的正文（它会误导成「谁写的」）。
+   */
+  if (looseErrors.length) {
+    messages.push({
+      key: `ma-loose-errors:${planId}`,
+      kind: 'handoff',
+      title: mainName,
+      streaming: false,
+      card: {
+        key: `ma-loose-errors-card:${planId}`,
+        kind: 'actor',
+        title: mainName,
+        roleLabel: '方案',
+        lines: [],
+        steps: [],
+        answer: '',
+        errors: looseErrors,
+        files: [],
+        look: input.lookOf?.(mainName) || fallbackLook(mainName),
+        pending: false,
+        isFinal: true
+      }
+    })
+  }
+
+  const progress: MaRoundProgressStep[] = ordered.map((bucket) => {
+    const last = latestBySeq.get(bucket.seq)
+    let state: MaRoundProgressStep['state'] = 'pending'
+    if (last) {
+      const status = memberStatusOf(last, plan, turn)
+      if (status === 'done' || status === 'cancelled') {
+        state = 'done'
+      } else if (status === 'error') {
+        state = 'error'
+      } else if (plan.cursor?.state === 'DONE') {
+        state = 'done'
+      } else if (plan.cursor && bucket.seq < plan.cursor.stepIndex) {
+        state = 'done'
+      } else if (plan.cursor && bucket.seq === plan.cursor.stepIndex) {
+        state = 'current'
+      } else if (last.closed === 'done') {
+        state = 'done'
+      }
+    }
+    return { seq: bucket.seq, title: bucket.title, state }
+  })
+
+  return { planId, mainName, progress, messages: messages.filter(handoffHasContent) }
+}

@@ -105,7 +105,7 @@ export interface OrchestrationLaneModel {
   hasRouterTrace: boolean
   /** ROUTE 根步骤；服务端包络后它的区间覆盖整轮，适合画成总控基线而不是 JUDGE 块 */
   routeSpan: ObsSpan | null
-  /** 编排模板；来源 ROUTE span attrs，缺失回落 ROUTER_PARALLEL */
+  /** 编排模板；来源 ROUTE span attrs，缺失按 ROUTE 名称兜底（仍无法识别才回落 ROUTER_PARALLEL） */
   template: string
   /** 汇总策略；来源 attrs，缺失按是否出现汇总 LLM 推断 */
   aggregate: string
@@ -279,6 +279,39 @@ function isFailed(span: ObsSpan): boolean {
 }
 
 /**
+ * 编排模板：优先读 ROUTE attrs 的 {@code ma.template}，缺失时按 ROUTE 名称兜底。
+ *
+ * <p>为什么要兜底：旧版本 jar 只写了 brief、没写 {@code ma.template}。若一律回落到
+ * {@code ROUTER_PARALLEL}，一条「路由后串行 / 续跑」会被中栏描述成「派发 N 个」，
+ * 还会把方案外壳算进名单。ROUTE 名称本身就区分了模板，不依赖新字段也能回放正确。
+ *
+ * @param route ROUTE 根步骤
+ * @param attrs 已解析的 attrs
+ * @return 模板码
+ */
+function templateOfRoute(route: ObsSpan, attrs: Record<string, unknown>): string {
+  const explicit = attrs['ma.template']
+  if (typeof explicit === 'string' && explicit) {
+    return explicit
+  }
+  switch ((route.name || '').trim()) {
+    case 'router-then-sequence':
+    case 'resume-sequence':
+      return LANE_TEMPLATE_ROUTER_THEN_SEQUENCE
+    case 'fixed-sequence':
+      return LANE_TEMPLATE_FIXED_SEQUENCE
+    case 'fixed-parallel':
+      return LANE_TEMPLATE_FIXED_PARALLEL
+    case 'critic-loop':
+      return LANE_TEMPLATE_CRITIC_LOOP
+    case 'compete':
+      return LANE_TEMPLATE_COMPETE
+    default:
+      return LANE_TEMPLATE_ROUTER_PARALLEL
+  }
+}
+
+/**
  * 构建编排泳道模型。
  *
  * @param spans          同一条 trace 的完整步骤（含父子关系）
@@ -335,9 +368,7 @@ export function buildOrchestrationLane(
     return empty
   }
   const attrs = parseAttrs(route.attrsJson)
-  const template = typeof attrs['ma.template'] === 'string' && attrs['ma.template']
-    ? (attrs['ma.template'] as string)
-    : LANE_TEMPLATE_ROUTER_PARALLEL
+  const template = templateOfRoute(route, attrs)
   const decision = parseDecision(route.routeDecision)
   const routeKeys = decision.map((item) => item.routeKey).filter((key) => !!key)
   // 固定模板 / 评审环都没有判路由 LLM：总控行改叫「固定并行/固定串行/评审环」，事件也要说明「跳过判路由」
@@ -371,11 +402,31 @@ export function buildOrchestrationLane(
     }
     return null
   }
-  // 入口 ROUTE 的直接目标：往上没有任何 AGENT 祖先（外壳 / 工作流 / 专家各算一个）
-  const routeChildAgents = agentSpans.filter((span) => agentAncestorOf(span) == null)
+  /*
+   * 入口 ROUTE 的直接目标：往上没有任何 AGENT 祖先（外壳 / 工作流 / 专家各算一个）。
+   *
+   * 但有两类 AGENT 不能算成被派发的子：
+   * 1) ROUTE 自己的 AGENT 祖先（包住这条编排的壳）；
+   * 2) 与 ROUTE 平级的根级方案 / 工作流外壳（agentId 为空、没有任何子步）。
+   *    方案试跑真实埋点里，方案根 AGENT 与 ROUTE 是两条根 span；旧口径会把方案自己
+   *    当成一位专家，页面因此出现「派发 2 个：游戏研发团队、询问实现语言」。
+   */
+  const routeAncestorIds = new Set<number>()
+  for (let cursor = route.parentId != null ? byId.get(route.parentId) : undefined;
+       cursor != null && !routeAncestorIds.has(cursor.id);
+       cursor = cursor.parentId != null ? byId.get(cursor.parentId) : undefined) {
+    routeAncestorIds.add(cursor.id)
+  }
+  // 根级孤立外壳：没有 agentId（不是真 Agent），也没有任何子步，却和 ROUTE 一起挂在根上
+  const isRootShell = (span: ObsSpan) => span.parentId == null
+    && span.agentId == null
+    && kids(span.id).length === 0
+  const routeChildAgents = agentSpans.filter(
+    (span) => agentAncestorOf(span) == null && !routeAncestorIds.has(span.id) && !isRootShell(span)
+  )
   // 子全部结束的时刻：之后的 LLM 只可能是汇总，不可能是判路由
   let childEndMs: number | null = null
-  for (const child of agentSpans) {
+  for (const child of routeChildAgents) {
     const end = msOf(child.endTime)
     if (end != null) {
       childEndMs = childEndMs == null ? end : Math.max(childEndMs, end)

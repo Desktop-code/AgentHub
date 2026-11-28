@@ -2,6 +2,8 @@ package com.agenthub.runtime.application;
 
 import com.agenthub.agent.domain.model.AgentDef;
 import com.agenthub.agent.domain.model.AgentQuery;
+import com.agenthub.agent.domain.model.AgentRunMode;
+import com.agenthub.agent.domain.model.AgentRuntimeConfig;
 import com.agenthub.agent.domain.model.AgentStatus;
 import com.agenthub.agent.domain.model.MaDef;
 import com.agenthub.agent.domain.repository.AgentDefRepository;
@@ -327,6 +329,47 @@ public class TrialSessionQueryService {
     }
 
     /**
+     * 按方案主键取定义（走本次请求内的缓存）。
+     *
+     * @param maId   方案主键；空直接返回 null
+     * @param maCache 本次请求内的方案缓存
+     * @return 方案定义；不存在为 null
+     */
+    private MaDef maOf(Long maId, Map<Long, MaDef> maCache) {
+        return maId == null ? null : maCache.computeIfAbsent(maId, key -> mas.findById(key).orElse(null));
+    }
+
+    /**
+     * 方案是否会在本轮生成「本轮计划」。
+     *
+     * <p>判据与 {@code RouterThenSequenceTopology.planAllowedAtDepth} 对齐，不能只看配置 JSON 里
+     * 残留的模板码：
+     * <ul>
+     *   <li>库内顶层模板必须是 {@code ROUTER_THEN_SEQUENCE}（历史固定串行虽在运行时收成串行，
+     *       但不生成本轮计划，右栏不能跟着隐藏明细）；</li>
+     *   <li>平台默认接待与入口模板不生成计划，它们只做识别与分发；</li>
+     *   <li>方案配置里的「本轮计划」开关必须打开。</li>
+     * </ul>
+     *
+     * @param ma 方案定义；可空
+     * @return true 表示右栏应只留本轮计划卡（计划帧未到也先收口）
+     */
+    private boolean roundPlanEnabledOf(MaDef ma) {
+        if (ma == null || ma.getConfigJson() == null || ma.getConfigJson().isBlank()) {
+            return false;
+        }
+        // 顶层模板是权威值：配置 JSON 里的同名字段可能落后于方案保存后的模板
+        String template = ma.getTemplate();
+        if (!AgentRuntimeConfig.TEMPLATE_ROUTER_THEN_SEQUENCE.equals(template)
+                || AgentRuntimeConfig.isEntryRouterTemplate(template)
+                || Integer.valueOf(1).equals(ma.getIsReceptionDefault())) {
+            return false;
+        }
+        AgentRuntimeConfig config = AgentRuntimeConfig.parse(ma.getConfigJson(), AgentRunMode.ROUTER.name());
+        return config.maRoundPlanOn();
+    }
+
+    /**
      * 会话 → 接口对象。虚拟根没有 Agent：展示名退回方案名，避免左栏出现空白标题。
      *
      * @param session    领域会话
@@ -354,6 +397,13 @@ public class TrialSessionQueryService {
             resp.setMaCode(ma.getCode());
             resp.setMaName(ma.getName());
         }
+        /*
+         * 本轮计划开关跟「当前生效方案」走：工作台未定线时 maDefId 可能为空，
+         * 用会话落定的接待方案兜底；两者都没有就是单 Agent / 未配置，恒为 false。
+         * 前端右栏据此在计划帧到达前就进入计划卡模式，不再闪出旧的执行明细。
+         */
+        MaDef effectiveMa = ma != null ? ma : maOf(session.getReceptionMaId(), maCache);
+        resp.setRoundPlanEnabled(roundPlanEnabledOf(effectiveMa));
         // 方案会话没有 Agent：Agent 名留空，由方案名兜底；旧 Agent 运行仍展示 Agent 名
         resp.setAgentName(agentName.isBlank() && ma != null ? ma.getName() : agentName);
         resp.setRunMode(session.getRunMode());

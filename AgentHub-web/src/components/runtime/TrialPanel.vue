@@ -70,6 +70,10 @@
           :deciding="childDeciding"
           @decide="decideChildPlan"
         />
+        <!--
+          maId 根即「方案自己为根」：中栏从第一帧起就走方案段投影，
+          不给路由 / 运行中旧协作卡留出闪一下的空拍（判路由的思考帧先到）。
+        -->
         <MaRunFlow
           :groups="maGroups"
           :selected-key="selectedMaTurn"
@@ -79,9 +83,11 @@
           :session-ready="sessionReady"
           :blocked-hint="blockedHint"
           :detached="detached"
+          :scheme-run="maMode"
           @select="selectedMaTurn = $event"
-          @send="send"
+          @send="onMaSend"
           @stop="stopRun"
+          @choice-selected="onChoiceSelected"
         />
       </section>
 
@@ -113,6 +119,7 @@
           :router-trace="routerTrace"
           @send="send"
           @stop="stopRun"
+          @choice-selected="onChoiceSelected"
           @approve="approvePlan"
           @reject="rejectPlan"
           @refresh-router="reloadRouterTrace"
@@ -124,6 +131,8 @@
       <aside v-if="variant === 'ma'" class="ma-chain-col">
         <MaRunChain
           :group="selectedMaGroup"
+          :scheme-run="maMode"
+          :round-plan-scheme="session?.roundPlanEnabled === true"
           :error="maTraceError"
           :loading="maTraceLoading"
           :can-view="maCanView"
@@ -195,8 +204,11 @@ import MaRunChain from '@/components/runtime/ma/MaRunChain.vue'
 import { buildMaRunGroups } from '@/components/runtime/ma/maRunView'
 import {
   advancePlanState,
+  appendChoice,
   appendError,
   appendFile,
+  appendParticipantBegin,
+  appendParticipantEnd,
   appendRoute,
   appendText,
   appendPreprocess,
@@ -1981,19 +1993,138 @@ function undoHaltedTail() {
 }
 
 /**
- * SSE 边跑边追加（route 进思考时间线；reasoning / assistant 分进思考与终答）。
- * 临时「新对话」或无 session 时：首问才 create，再用返回 id 转正左栏条目；结束后用落库事件再铺一遍。
+ * 方案中栏的输入发送：停等期间用户手打答复也要回到等待中的那一轮。
+ *
+ * <p>与点选选项卡同一语义：后端不会为「对询问的回复」写 USER 事件，前端若另起一轮，
+ * 直播里计划卡会出现第二张。带附件时后端按新问题处理，这里也不合并。
  *
  * @param content 用户输入
- * @param images  图片 data URI 数组，可空。后端先 OCR 再喂主模型
- * @param files   非图片文件，可空。不进视觉模型
- * @param order   图和文件的添加顺序，可空
+ * @param images  图片 data URI
+ * @param files   非图片文件
+ * @param order   图文混排顺序
+ */
+function onMaSend(
+  content: string,
+  images?: string[],
+  files?: { name: string; size: number; dataUrl: string }[],
+  order?: Array<'image' | 'file'>
+) {
+  const last = maGroups.value[maGroups.value.length - 1]
+  const waitingTurn = last?.choice?.waiting === true ? last.assistant : undefined
+  const hasAttachments = !!(images?.length || files?.length)
+  if (waitingTurn && !hasAttachments) {
+    void sendReplyInTurn(content, waitingTurn.key)
+    return
+  }
+  void send(content, images, files, order)
+}
+
+/**
+ * 试跑页点选专家给出的可点选项。
+ *
+ * <p>方案运行页（variant=ma）与主页保持同一交互：点选是「回复询问」，不是新开一轮提问，
+ * 因此不插用户气泡、不新起助手轮，SSE 增量继续长在等待中的那一轮；否则计划卡会出现第二张、
+ * 路由也会看起来像又派发了一次。
+ *
+ * <p>单 Agent 试跑（drawer / page）没有停等续跑语义，仍按原来的「发一句话」处理。
+ *
+ * @param from     方案页是所属助手轮 key；单 Agent 页是 option id
+ * @param second   方案页是 option id；单 Agent 页是选项文案
+ * @param label    方案页的选项文案；单 Agent 页不传
+ */
+function onChoiceSelected(from: string, second: string, label?: string) {
+  const schemeTurnKey = label == null ? '' : from
+  const text = label == null ? second : label
+  if (!text || sending.value) {
+    return
+  }
+  // 方案停等：只认本会话里仍存在的等待轮，找不到就退回普通发送，避免把回复写丢
+  if (schemeTurnKey && turns.value.some((turn) => turn.key === schemeTurnKey && turn.role === 'assistant')) {
+    void sendReplyInTurn(text, schemeTurnKey)
+    return
+  }
+  void send(text)
+}
+
+/**
+ * 发送一条试跑消息并推进流式事件。
+ *
+ * @param content 用户输入正文
+ * @param images  待发送图片（dataUrl）
+ * @param files   待发送附件
+ * @param order   图文混排顺序
  */
 async function send(
   content: string,
   images?: string[],
   files?: { name: string; size: number; dataUrl: string }[],
   order?: Array<'image' | 'file'>
+) {
+  await runSend(content, images, files, order)
+}
+
+/**
+ * 方案停等续跑：把选项文案当作回复，增量继续写进等待中的那一轮。
+ *
+ * <p>与 {@link send} 分开是为了不改 `@send` 的既有签名（工作台还会传 customAnswer）；
+ * 这里只在试跑页的 MA 中栏使用。
+ *
+ * @param content 选项的服务端权威文案
+ * @param turnKey 等待中的助手轮 key
+ */
+async function sendReplyInTurn(content: string, turnKey: string) {
+  await runSend(content, undefined, undefined, undefined, turnKey)
+}
+
+/**
+ * 把等待中的方案选项就地收口成「已答复」。
+ *
+ * <p>为什么必须在点选 / 输入答复的当下先写：续跑要等后端跑完才会回放 CHOICE 回复，
+ * 这段时间里中栏底部不能还摆着选项卡和「等待你的回复」——用户会以为没点中而重复点，
+ * 而此刻后端其实已经在往下一位专家跑了。
+ *
+ * <p>与对话页 {@code useWorkbenchChat.markWaitingChoiceReplied} 同一口径：只改
+ * {@code waiting=true} 的块（清空选项、写入所选文案），其它轮次 / 单 Agent / 工作流
+ * 的选项块一概不动。
+ *
+ * @param turn      等待中的助手轮
+ * @param replyText 用户选择或输入答复的原文
+ * @return true 表示确实改写了一块
+ */
+function markWaitingChoiceReplied(turn: ChatTurn, replyText: string): boolean {
+  const text = (replyText || '').trim()
+  for (const block of Array.isArray(turn.blocks) ? turn.blocks : []) {
+    if (block?.kind === 'choice' && block.choice?.waiting === true) {
+      // 选项清空 + 记下所选文案：ChoiceChips 据此画「您的选择」回执，同时不可再点
+      block.choice = {
+        question: block.choice.question || '',
+        options: [],
+        reply: text,
+        waiting: false
+      }
+      // 已结算轮的投影带缓存：换代次让中栏立刻重算
+      turn.revision = (turn.revision ?? 0) + 1
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * 发送一条试跑消息并推进流式事件（内部实现）。
+ *
+ * @param content 用户输入正文
+ * @param images  待发送图片（dataUrl）
+ * @param files   待发送附件
+ * @param order   图文混排顺序
+ * @param replyTurnKey 停等续跑时等待中的助手轮 key；传了就不插用户气泡、不新起助手轮
+ */
+async function runSend(
+  content: string,
+  images?: string[],
+  files?: { name: string; size: number; dataUrl: string }[],
+  order?: Array<'image' | 'file'>,
+  replyTurnKey?: string
 ) {
   if (sending.value || (!session.value && !draftReady.value)) {
     return
@@ -2013,28 +2144,62 @@ async function send(
   // 手动发问接管展示：只停轮询，保留本会话的转圈（这一轮改由 SSE 驱动）。
   // 续订期间发送按钮是禁用的（服务端也会拒「该会话正在执行」），正常不会走到这里
   stopPolling()
-  turns.value = [
-    ...turns.value,
-    {
-      key: `local-u-${Date.now()}`,
-      role: 'user',
-      text: content,
-      images: images?.length ? [...images] : undefined,
-      attachments: pendingAttachments(images, files, order),
-      blocks: [],
-      phase: 'done',
-      status: 'done',
-      startTime: 0
-    }
-  ]
-  // 取数组里的响应式代理再改，裸对象上的增量不会驱动思考/终答边收边渲
-  turns.value = [...turns.value, assistantTurn(`local-a-${Date.now()}`, 'streaming')]
-  const live = turns.value[turns.value.length - 1]
+  /*
+   * 停等续跑（方案页点选项）：复用等待中的那一轮，不插用户气泡、不新起助手轮。
+   * 服务端本来就不会为「对询问的回复」写 USER 事件；前端若另起一轮，计划卡会出现第二张，
+   * 刷新后才合并，直播中会与主页表现不一致。
+   */
+  const replyTurn = replyTurnKey
+    ? turns.value.find((turn) => turn.key === replyTurnKey && turn.role === 'assistant')
+    : undefined
+  let live: ChatTurn
+  if (replyTurn) {
+    /*
+     * 停等续跑：先把等待中的选项收成「已答复」，再开流。
+     * 后端的 replied CHOICE 只在整轮结束后才随回放回来，直播这几秒到几十秒里
+     * 若还摆着选项卡，用户会以为没点中而重复续跑。
+     */
+    markWaitingChoiceReplied(replyTurn, content)
+    replyTurn.status = 'streaming'
+    replyTurn.phase = 'planning'
+    replyTurn.startTime = Date.now()
+    live = replyTurn
+  } else {
+    turns.value = [
+      ...turns.value,
+      {
+        key: `local-u-${Date.now()}`,
+        role: 'user',
+        text: content,
+        images: images?.length ? [...images] : undefined,
+        attachments: pendingAttachments(images, files, order),
+        blocks: [],
+        phase: 'done',
+        status: 'done',
+        startTime: 0
+      }
+    ]
+    // 取数组里的响应式代理再改，裸对象上的增量不会驱动思考/终答边收边渲
+    turns.value = [...turns.value, assistantTurn(`local-a-${Date.now()}`, 'streaming')]
+    live = turns.value[turns.value.length - 1]
+  }
   // 不再 abort：关面板后读流与增量累积继续，重开直接接上这份响应式数据。
   // 这是「渐进显示」的前提——中间过程只走 SSE、不落库，断了就只能等整轮落库。
   // controller 仍要传：页面卸载时浏览器会自行中断连接，这里只提供句柄便于将来显式中断。
   const controller = new AbortController()
   let persisted = false
+  /*
+   * MA 调试页中栏的身份游标：与对话页（useWorkbenchChat）同一套口径——begin 建块、
+   * 终态收口、归属切换后把思考 / 工具 / 正文记在当前参与者名下。
+   * 只在 variant=ma 打开：单 Agent 试跑与工作台走各自的投影，块上身份口径不能跟着变。
+   */
+  const trackIdentity = props.variant === 'ma'
+  const speaker = {
+    id: '',
+    name: '',
+    kind: '',
+    depth: undefined as number | undefined
+  }
   // 本次发问实际打到哪个会话，收尾时按它摘转圈、落快照，避免中途 session 被换掉而清错对象
   let sessionId: number | undefined
   // 增量回调里用来节流写快照的会话 id（闭包里 sessionId 可能还没赋值）
@@ -2082,14 +2247,72 @@ async function send(
         }
         live.phase = phase
       },
+      onParticipant: (participant) => {
+        // 身份帧先建占位卡（kind 也落块上）：回放 / 中栏据此把方案外壳和真专家区分开
+        appendParticipantBegin(live, participant)
+        /*
+         * 入口身份与名字落到轮上：虚拟根试跑里本轮方案自己就是入口，方案身份块不会出现，
+         * 中栏协调人卡片标题只能靠这一帧兜底（回放同一字段由 turnsFromEvents 写入）。
+         * 入口帧在 SSE 上先于计划帧到达，标题从第一张协调人卡片起就是本名，不会先空一截。
+         */
+        if (participant.kind === 'gateway') {
+          const entryId = (participant.id || '').trim()
+          if (entryId) {
+            live.entryParticipantId = entryId
+          }
+          const entryName = (participant.name || '').trim()
+          if (entryName) {
+            live.entryParticipantName = entryName
+          }
+        }
+        if (trackIdentity && participant.state) {
+          // 终态帧（begin=false + state）：这一步已经跑完，逐卡收口，不陪整轮一起转圈
+          appendParticipantEnd(live, participant)
+        }
+        if (trackIdentity) {
+          // 归属切换：后续增量记在这位名下；kind / depth 只在这一帧真带了才更新
+          const nextId = (participant.id || '').trim()
+          const samePerson = !!nextId && nextId === speaker.id
+          speaker.id = nextId
+          speaker.name = (participant.name || '').trim() || (samePerson ? speaker.name : '')
+          const nextKind = (participant.kind || '').trim()
+          if (nextKind) {
+            speaker.kind = nextKind
+          } else if (!samePerson) {
+            speaker.kind = ''
+          }
+          if (typeof participant.depth === 'number') {
+            speaker.depth = participant.depth
+          } else if (!samePerson) {
+            speaker.depth = undefined
+          }
+        }
+        touchSnapshot()
+      },
       onRoute: (summary) => {
         // judge 首个路由事件到达：先插编排调度卡（前端态），再记路由正文
         markRouterTrace(live)
-        appendRoute(live, summary)
+        if (trackIdentity) {
+          // 路由行带上身份：中栏据此把成员卡与正文归到同一人，回放也是同一份
+          appendRoute(live, summary, speaker.id, speaker.name, undefined, {
+            participantKind: speaker.kind,
+            participantDepth: speaker.depth
+          })
+        } else {
+          appendRoute(live, summary)
+        }
         touchSnapshot()
       },
       onReasoning: (text) => {
-        appendText(live, 'reasoning', text)
+        if (trackIdentity) {
+          // 思考也带身份帧：主纠错的判定思考回放后要能挂回那条短交接
+          appendText(live, 'reasoning', text, speaker.id, speaker.name, undefined, {
+            participantKind: speaker.kind,
+            participantDepth: speaker.depth
+          })
+        } else {
+          appendText(live, 'reasoning', text)
+        }
         touchSnapshot()
       },
       onVision: (text) => {
@@ -2110,7 +2333,11 @@ async function send(
         if (!userHalted.value) {
           live.phase = 'tool'
         }
-        appendTool(live, tool.line, tool.result)
+        if (trackIdentity) {
+          appendTool(live, tool.line, tool.result, speaker.id, speaker.name)
+        } else {
+          appendTool(live, tool.line, tool.result)
+        }
         touchSnapshot()
       },
       onPlan: (plan) => {
@@ -2123,7 +2350,12 @@ async function send(
             seq: step.seq,
             title: step.title,
             detail: step.detail || ''
-          }))
+          })),
+          version: plan.version,
+          members: plan.members,
+          gates: plan.gates,
+          join: plan.join,
+          cursor: plan.cursor
         })
         touchSnapshot()
       },
@@ -2134,8 +2366,33 @@ async function send(
           title: step.title,
           state: step.state,
           text: step.text || '',
-          line: step.line
+          line: step.line,
+          planId: step.planId,
+          memberKey: step.memberKey,
+          round: step.round,
+          dispatchId: step.dispatchId
         })
+        touchSnapshot()
+      },
+      onChoice: (choice) => {
+        /*
+         * 停等选项直接进当前助手轮：chips 与服务端 CHOICE 事件同形，
+         * 刷新后由回放再补一次身份，原位覆盖，不堆第二块。
+         */
+        const owner = [...live.blocks].reverse().find(
+          (block) => block.kind === 'route' && block.participantId && block.participantKind === 'agent'
+        )
+        appendChoice(
+          live,
+          {
+            question: choice.question,
+            options: choice.options,
+            reply: choice.reply,
+            waiting: choice.waiting
+          },
+          owner?.participantId,
+          owner?.participantName
+        )
         touchSnapshot()
       },
       onChildPlanPending: (pending) => {
@@ -2164,7 +2421,12 @@ async function send(
         if (live.phase !== 'done') {
           live.phase = 'answering'
         }
-        appendText(live, 'assistant', text)
+        if (trackIdentity) {
+          // 正文带上身份：多成员计划里中栏按它把正文拆回各自的卡，不会混成一段
+          appendText(live, 'assistant', text, speaker.id, speaker.name)
+        } else {
+          appendText(live, 'assistant', text)
+        }
         touchSnapshot()
       },
       onDone: (payload) => {

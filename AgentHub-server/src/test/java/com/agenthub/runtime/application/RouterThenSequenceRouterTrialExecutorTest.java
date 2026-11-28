@@ -8,12 +8,35 @@ import com.agenthub.agent.domain.model.AgentStatus;
 import com.agenthub.agent.domain.model.MaCandidate;
 import com.agenthub.agent.domain.repository.AgentDefRepository;
 import com.agenthub.agent.domain.repository.AgentRouteRepository;
+import com.agenthub.runtime.application.router.ChildOutcome;
+import com.agenthub.runtime.application.router.MaPauseSignal;
+import com.agenthub.runtime.application.router.MaRoundPlanJournal;
+import com.agenthub.runtime.domain.model.AgentChoice;
 import com.agenthub.runtime.domain.model.EffectiveLimits;
+import com.agenthub.runtime.domain.model.EventType;
+import com.agenthub.runtime.domain.model.GateResultCapture;
+import com.agenthub.runtime.domain.model.MaGateResult;
+import com.agenthub.runtime.domain.model.MemberConclusion;
+import com.agenthub.runtime.domain.model.MemberConclusionCapture;
+import com.agenthub.runtime.domain.model.MaPauseMember;
+import com.agenthub.runtime.domain.model.MaPauseSnapshot;
+import com.agenthub.runtime.domain.model.MaPlanCursor;
+import com.agenthub.runtime.domain.model.MaPlanMember;
 import com.agenthub.runtime.domain.model.MaRunSpec;
+import com.agenthub.runtime.domain.model.PlanState;
+import com.agenthub.runtime.domain.model.PlanView;
+import com.agenthub.runtime.domain.model.StepState;
+import com.agenthub.runtime.domain.model.StepView;
 import com.agenthub.runtime.domain.model.TrialPlan;
 import com.agenthub.runtime.domain.model.TrialTurn;
+import com.agenthub.runtime.domain.service.ChoiceCaptureHolder;
+import com.agenthub.runtime.domain.service.GateResultCaptureHolder;
+import com.agenthub.runtime.domain.service.MemberConclusionCaptureHolder;
+import com.agenthub.runtime.domain.service.LeafChoiceHolder;
+import com.agenthub.runtime.domain.service.PlanJson;
 import com.agenthub.runtime.domain.service.RuntimeLimitResolver;
 import com.agenthub.runtime.domain.service.TrialFailure;
+import com.agenthub.runtime.domain.service.TrialProgress;
 import com.agenthub.runtime.infra.agentscope.ReActTrialExecutor;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -26,11 +49,14 @@ import java.util.List;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -84,10 +110,25 @@ class RouterThenSequenceRouterTrialExecutorTest {
         when(limitResolver.resolve(any())).thenReturn(limits);
         when(prompts.build(any(), any())).thenReturn("");
         when(memory.recallDurable(any(), any())).thenReturn(new TrialMemoryCoordinator.Augmented("", List.of()));
+        // 与真实装配对齐：每个子 Agent 一份计划，带自己的 agentId（闸门结论要用它认人）
+        when(loader.loadReact(any(), anyString(), any())).thenAnswer(inv -> planFor(inv.getArgument(0)));
+        // 可停等串行链会走四参重载（带选项说明）；不桩它会装配出 null，子执行被压成失败段
+        when(loader.loadReact(any(), anyString(), any(), anyBoolean())).thenAnswer(inv -> planFor(inv.getArgument(0)));
+    }
+
+    /**
+     * 造一份带 Agent 身份的子计划。
+     *
+     * @param agent 子 Agent 定义
+     * @return 装配结果
+     */
+    private TrialPlan planFor(AgentDef agent) {
         TrialPlan plan = new TrialPlan();
+        plan.setAgentId(agent.getId());
+        plan.setAgentName(agent.getName());
         plan.setLimits(limits);
         plan.setNotices(new ArrayList<>());
-        when(loader.loadReact(any(), anyString(), any())).thenReturn(plan);
+        return plan;
     }
 
     @AfterEach
@@ -400,6 +441,646 @@ class RouterThenSequenceRouterTrialExecutorTest {
 
         // 只有制度知识专家被派出：目标方案没有被覆盖判定带上
         verify(react, times(1)).execute(any(), anyString(), anyLong(), anyLong(), any());
+    }
+
+    /**
+     * 业务方案开启本轮计划：名单定稿后先落 EXECUTING 计划卡，再按顺序派工；
+     * 成员只能是候选 route_key，刷新回读能拿到光标与轮次，且绝不出现 PENDING。
+     */
+    @Test
+    void businessSchemeWritesRoundPlanBeforeDispatch() {
+        MaRunSpec spec = roundPlanSpec(true, false);
+        when(react.judge(any(), any(), anyString(), any())).thenReturn(
+                "[{\"route_key\":\"game_implement\",\"sub_query\":\"实现游戏\"},"
+                        + "{\"route_key\":\"play_review\",\"sub_query\":\"点评游戏\"}]");
+        stubGatePass(62L, "可玩版本", "点评完成");
+        TrialProgress progress = mock(TrialProgress.class);
+        MaRoundPlanJournal.begin();
+        List<com.agenthub.runtime.application.PlanProgressRecorder.Frame> persisted;
+        try {
+            executor.execute(null, spec, "做一个猜数字小游戏", "做一个猜数字小游戏", 7L, 61L, progress);
+        } finally {
+            persisted = MaRoundPlanJournal.drain();
+            MaRoundPlanJournal.clear();
+        }
+        // 落库旁路必须收到计划与步骤帧，否则刷新后计划卡就没了
+        assertTrue(persisted.stream().anyMatch(frame -> frame.type() == EventType.PLAN));
+        assertTrue(persisted.stream().anyMatch(frame -> frame.type() == EventType.STEP));
+
+        ArgumentCaptor<PlanView> plans = ArgumentCaptor.forClass(PlanView.class);
+        verify(progress, atLeastOnce()).plan(plans.capture());
+        PlanView first = plans.getAllValues().get(0);
+        assertNotNull(first.maPlan(), "业务方案必须带本轮计划模型");
+        assertEquals(PlanState.EXECUTING, first.state());
+        // 配置了检查角色：交付者之后的检查即使没被路由命中，也要按方案顺序进名单
+        assertEquals(List.of("game_implement", "game_experience_check", "play_review"),
+                first.maPlan().members().stream().map(member -> member.key()).toList());
+        assertEquals(MaPlanMember.ROLE_GATE, first.maPlan().members().get(1).role());
+        // 成员来自候选 route_key，不从平台任意拉人
+        assertTrue(spec.candidates().stream()
+                .anyMatch(row -> "game_implement".equals(row.getRouteKey())));
+        // 方案计划绝不以「待批准」起手，状态推进沿用同一个 planId（前端原位更新一张卡）
+        assertTrue(plans.getAllValues().stream().noneMatch(plan -> plan.state() == PlanState.PENDING));
+        assertEquals(1, plans.getAllValues().stream().map(PlanView::planId).distinct().count());
+
+        PlanView last = plans.getAllValues().get(plans.getAllValues().size() - 1);
+        assertEquals(PlanState.DONE, last.state());
+        assertEquals(MaPlanCursor.STATE_DONE, last.maPlan().cursor().state());
+        assertEquals(3, last.maPlan().cursor().stepIndex());
+        // 落库正文回读 = 刷新后还能看到第几步 / 第几轮
+        PlanView reread = PlanJson.parsePlan(PlanJson.planPayload(last)).orElseThrow();
+        assertEquals(3, reread.maPlan().cursor().stepIndex());
+        assertEquals(1, reread.maPlan().cursor().round());
+
+        ArgumentCaptor<StepView> steps = ArgumentCaptor.forClass(StepView.class);
+        verify(progress, atLeastOnce()).step(steps.capture());
+        List<StepView> rows = steps.getAllValues();
+        // 同一步的 RUNNING / DONE 共用同一派工身份；轮次从 1 开始
+        StepView running = rows.stream()
+                .filter(row -> row.seq() == 1 && row.state() == StepState.RUNNING).findFirst().orElseThrow();
+        StepView done = rows.stream()
+                .filter(row -> row.seq() == 1 && row.state() == StepState.DONE).findFirst().orElseThrow();
+        assertEquals(running.dispatchId(), done.dispatchId());
+        assertEquals(first.maPlan().planId() + "#1@1", done.dispatchId());
+        assertEquals("game_implement", done.memberKey());
+        assertEquals(1, done.round());
+        assertEquals("game_implement", first.maPlan().cursor().currentKey());
+    }
+
+    /**
+     * 判路由给出候选之外的 route_key 时不得拉人进计划：整次失败且不产生计划卡。
+     */
+    @Test
+    void planMemberMustComeFromCandidateRouteKeys() {
+        MaRunSpec spec = roundPlanSpec(true, false);
+        when(react.judge(any(), any(), anyString(), any())).thenReturn(
+                "[{\"route_key\":\"ghost_agent\",\"sub_query\":\"平台外的人\"}]");
+        TrialProgress progress = mock(TrialProgress.class);
+
+        TrialFailure failure = assertThrows(TrialFailure.class,
+                () -> executor.execute(null, spec, "你好", "你好", 7L, 60L, progress));
+
+        assertTrue(failure.getMessage().contains("判路由"), failure.getMessage());
+        verify(progress, never()).plan(any());
+        verify(progress, never()).step(any());
+        verify(react, never()).execute(any(), anyString(), anyLong(), anyLong(), any());
+    }
+
+    /**
+     * 旧方案没开本轮计划：分发照旧，不推任何计划 / 步骤事件。
+     */
+    @Test
+    void legacySchemeWithoutToggleKeepsOldBehavior() {
+        MaRunSpec spec = roundPlanSpec(false, false);
+        when(react.judge(any(), any(), anyString(), any())).thenReturn(
+                "[{\"route_key\":\"game_implement\",\"sub_query\":\"实现游戏\"}]");
+        when(react.execute(any(), anyString(), anyLong(), anyLong(), any())).thenReturn(turn("可玩版本"));
+        TrialProgress progress = mock(TrialProgress.class);
+
+        executor.execute(null, spec, "做一个游戏", "做一个游戏", 7L, 62L, progress);
+
+        // 分发照旧（成员仍被派出），只是不产生计划 / 步骤事件
+        verify(react, atLeastOnce()).execute(any(), anyString(), anyLong(), anyLong(), any());
+        verify(progress, never()).plan(any());
+        verify(progress, never()).step(any());
+    }
+
+    /**
+     * 智能网关即使误开开关也不生成计划：入口只识别与分发。
+     */
+    @Test
+    void receptionGatewayNeverGeneratesRoundPlan() {
+        MaRunSpec spec = roundPlanSpec(true, true);
+        when(react.judge(any(), any(), anyString(), any())).thenReturn(
+                "[{\"route_key\":\"game_implement\",\"sub_query\":\"实现游戏\"}]");
+        when(react.execute(any(), anyString(), anyLong(), anyLong(), any())).thenReturn(turn("可玩版本"));
+        TrialProgress progress = mock(TrialProgress.class);
+
+        executor.execute(null, spec, "做一个游戏", "做一个游戏", 7L, 63L, progress);
+
+        verify(progress, never()).plan(any());
+        verify(progress, never()).step(any());
+        // 入口的分发本身不变：成员照派，只是不生成计划卡
+        verify(react, atLeastOnce()).execute(any(), anyString(), anyLong(), anyLong(), any());
+    }
+
+    /**
+     * 停等续跑沿用已落库计划：不再判路由、已完成步骤不重派、名单不中途变长。
+     *
+     * <p>复现现网：第一位专家停等，用户回复后旧路径又跑了一次判路由，名单从 2 人变成 3 人。
+     * 这里故意让判路由模型返回计划外的人；只要它被调用，断言立刻失败。
+     */
+    @Test
+    void resumeFromPersistedPlanKeepsLockedMembersWithoutRerouting() {
+        MaRunSpec spec = roundPlanSpec(true, false);
+        // 判路由若被重新调用，会拉进计划外的 game_experience_check
+        when(react.judge(any(), any(), anyString(), any())).thenReturn(
+                "[{\"route_key\":\"game_experience_check\",\"sub_query\":\"计划外的人\"}]");
+        stubGatePass(62L, "点评完成");
+
+        TrialProgress progress = mock(TrialProgress.class);
+        MaPauseSnapshot state = pausedPlanState();
+        List<com.agenthub.runtime.application.PlanProgressRecorder.Frame> persisted;
+        MaRoundPlanJournal.begin();
+        try {
+            executor.resumeSerial(null, spec, state, "HTML/CSS/JavaScript单页", 7L, 71L, progress);
+        } finally {
+            persisted = MaRoundPlanJournal.drain();
+            MaRoundPlanJournal.clear();
+        }
+
+        // 续跑只跑「被回复成员 + 剩余成员」，已完成成员不重派
+        verify(react, never()).judge(any(), any(), any(), any());
+        ArgumentCaptor<String> texts = ArgumentCaptor.forClass(String.class);
+        verify(react, times(2)).execute(any(), texts.capture(), anyLong(), anyLong(), any());
+        assertTrue(texts.getAllValues().get(0).contains("【用户已经回复】"), texts.getAllValues().get(0));
+        assertTrue(texts.getAllValues().get(0).contains("HTML/CSS/JavaScript单页"), texts.getAllValues().get(0));
+
+        // 计划仍用原 planId，成员锁定为「已完成 + 待续跑」，不因重新选人而变长
+        ArgumentCaptor<PlanView> plans = ArgumentCaptor.forClass(PlanView.class);
+        verify(progress, atLeastOnce()).plan(plans.capture());
+        List<PlanView> views = plans.getAllValues();
+        assertEquals(1, views.stream().map(PlanView::planId).distinct().count());
+        assertEquals(state.getMaPlanId(), views.get(0).planId());
+        assertEquals(List.of("game_implement", "game_experience_check", "play_review"),
+                views.get(0).maPlan().members().stream().map(member -> member.key()).toList());
+        assertTrue(views.stream().noneMatch(view -> view.state() == PlanState.PENDING));
+        assertEquals(PlanState.DONE, views.get(views.size() - 1).state());
+
+        // 已完成的第 1 步不再派工：STEP 从等待中的第 2 步接着编号
+        ArgumentCaptor<StepView> steps = ArgumentCaptor.forClass(StepView.class);
+        verify(progress, atLeastOnce()).step(steps.capture());
+        List<StepView> rows = steps.getAllValues();
+        assertTrue(rows.stream().noneMatch(row -> row.seq() == 1), "已完成步骤不得重派");
+        assertEquals(List.of(2, 3), rows.stream().map(StepView::seq).distinct().sorted().toList());
+        assertTrue(persisted.stream().anyMatch(frame -> frame.type() == EventType.PLAN));
+    }
+
+    /**
+     * 旧停等（没有计划 id）照旧续跑：名单同样不变，也不补造计划卡。
+     */
+    @Test
+    void resumeLegacyPauseWithoutPlanStillKeepsMembers() {
+        MaRunSpec spec = roundPlanSpec(true, false);
+        when(react.execute(any(), anyString(), anyLong(), anyLong(), any())).thenReturn(
+                turn("实现完成"), turn("点评完成"));
+        TrialProgress progress = mock(TrialProgress.class);
+        MaPauseSnapshot state = pausedPlanState();
+        state.setMaPlanId(null);
+
+        executor.resumeSerial(null, spec, state, "继续", 7L, 72L, progress);
+
+        verify(react, never()).judge(any(), any(), any(), any());
+        verify(react, times(2)).execute(any(), anyString(), anyLong(), anyLong(), any());
+        // 无 planId 不恢复计划：不推计划 / 步骤事件，不凭空补一张卡
+        verify(progress, never()).plan(any());
+        verify(progress, never()).step(any());
+    }
+
+    /**
+     * 复现并锁定「选项卡选完没有后文」：判路由只点了「询问实现语言」时，
+     * 第一版计划必须按方案候选写出真正交付的「游戏实现」（询问在前）；
+     * 询问停等后用户点选项，续跑由计划里的下一位接手，同一 planId 原位推进，
+     * 不再判路由、不重跑询问者。
+     */
+    @Test
+    void askerOnlyHitPlansAskBeforeImplementAndResumeHandsOff() {
+        MaRunSpec spec = roundPlanAskSpec();
+        when(react.judge(any(), any(), anyString(), any(), any())).thenReturn(
+                "[{\"route_key\":\"game_ask_language\",\"sub_query\":\"先问实现语言\"}]");
+        AgentChoice choice = AgentChoice.of("这局井字棋你想用哪种语言实现？",
+                List.of(new AgentChoice.Option("html", "HTML/CSS/JavaScript 单页"),
+                        new AgentChoice.Option("py", "Python 桌面版")));
+        // 询问者只出问句并挂选项：模型若把实现写掉，计划里的实现步骤就永远轮不到
+        when(react.execute(any(), anyString(), anyLong(), anyLong(), any())).thenAnswer(inv -> {
+            var capture = ChoiceCaptureHolder.current();
+            if (capture != null) {
+                capture.accept(choice);
+            }
+            return turn("这局井字棋你想用哪种语言实现？");
+        });
+        TrialProgress progress = mock(TrialProgress.class);
+        ChoiceCaptureHolder.begin();
+        LeafChoiceHolder.set(true);
+        MaRoundPlanJournal.begin();
+        MaPauseSnapshot state;
+        try {
+            MaPauseSignal pause = assertThrows(MaPauseSignal.class,
+                    () -> executor.execute(null, spec, "做一局井字棋", "做一局井字棋", 7L, 80L, progress));
+            state = pause.state();
+        } finally {
+            MaRoundPlanJournal.drain();
+            MaRoundPlanJournal.clear();
+            LeafChoiceHolder.clear();
+            ChoiceCaptureHolder.clear();
+        }
+
+        // 第一版计划：判路由只点了询问，也要补齐真正交付的实现，且开跑即 EXECUTING（不是待批准）
+        ArgumentCaptor<PlanView> firstPlans = ArgumentCaptor.forClass(PlanView.class);
+        verify(progress, atLeastOnce()).plan(firstPlans.capture());
+        PlanView first = firstPlans.getAllValues().get(0);
+        assertEquals(PlanState.EXECUTING, first.state());
+        assertEquals(List.of("game_ask_language", "game_implement"),
+                first.maPlan().members().stream().map(member -> member.key()).toList());
+        assertNotNull(first.maPlan().planId());
+        assertEquals(first.maPlan().planId(), state.getMaPlanId());
+        // 停等时计划保持执行中、光标停在询问者：实现仍在计划里等续跑
+        assertEquals(1, first.maPlan().cursor().stepIndex());
+        assertEquals(MaPlanCursor.STATE_EXECUTING, first.maPlan().cursor().state());
+        assertEquals("game_ask_language", state.getPausedMember().getRouteKey());
+        assertEquals(1, state.getRemaining().size());
+        assertEquals("game_implement", state.getRemaining().get(0).getRouteKey());
+        // 第一轮只跑了询问者：实现留给用户答复之后，不在提问前抢跑
+        verify(react, times(1)).execute(any(), anyString(), anyLong(), anyLong(), any());
+
+        when(react.execute(any(), anyString(), anyLong(), anyLong(), any())).thenAnswer(inv -> {
+            sealMemberConclusion();
+            return turn("已按你选的 HTML/CSS/JavaScript 单页写出可玩版本");
+        });
+        TrialProgress resumed = mock(TrialProgress.class);
+        ChoiceCaptureHolder.begin();
+        LeafChoiceHolder.set(true);
+        MaRoundPlanJournal.begin();
+        List<ChildOutcome> outcomes;
+        try {
+            outcomes = executor.resumeSerial(null, spec, state,
+                    "HTML/CSS/JavaScript 单页", 7L, 81L, resumed);
+        } finally {
+            MaRoundPlanJournal.drain();
+            MaRoundPlanJournal.clear();
+            LeafChoiceHolder.clear();
+            ChoiceCaptureHolder.clear();
+        }
+
+        // 续跑不重新判路由、不重跑询问者：只派计划里的下一位
+        verify(react, never()).judge(any(), any(), any(), any());
+        assertEquals(1, outcomes.size());
+        assertNotNull(outcomes.get(0).turn());
+        ArgumentCaptor<String> texts = ArgumentCaptor.forClass(String.class);
+        verify(react, times(2)).execute(any(), texts.capture(), anyLong(), anyLong(), any());
+        String handoff = texts.getAllValues().get(1);
+        assertTrue(handoff.contains("上一环节只负责确认"), handoff);
+        assertTrue(handoff.contains("HTML/CSS/JavaScript 单页"), handoff);
+
+        // 同一 planId 原位更新：第 1 步收成已答复，第 2 步 RUNNING → DONE，最后计划 DONE
+        ArgumentCaptor<PlanView> plans = ArgumentCaptor.forClass(PlanView.class);
+        verify(resumed, atLeastOnce()).plan(plans.capture());
+        List<PlanView> views = plans.getAllValues();
+        assertEquals(1, views.stream().map(PlanView::planId).distinct().count());
+        assertEquals(state.getMaPlanId(), views.get(0).planId());
+        assertTrue(views.stream().noneMatch(view -> view.state() == PlanState.PENDING));
+        assertEquals(2, views.get(views.size() - 1).maPlan().members().size(), "名单不得中途变长");
+        assertEquals(PlanState.DONE, views.get(views.size() - 1).state());
+        assertEquals(2, views.get(views.size() - 1).maPlan().cursor().stepIndex());
+
+        ArgumentCaptor<StepView> steps = ArgumentCaptor.forClass(StepView.class);
+        verify(resumed, atLeastOnce()).step(steps.capture());
+        List<StepView> rows = steps.getAllValues();
+        assertTrue(rows.stream().anyMatch(row -> row.seq() == 1 && row.state() == StepState.DONE
+                        && "game_ask_language".equals(row.memberKey())),
+                "询问者卡在续跑时必须原位收成已答复，不能一直 RUNNING：" + rows);
+        assertTrue(rows.stream().anyMatch(row -> row.seq() == 2 && row.state() == StepState.RUNNING
+                        && "game_implement".equals(row.memberKey())), rows.toString());
+        assertTrue(rows.stream().anyMatch(row -> row.seq() == 2 && row.state() == StepState.DONE),
+                rows.toString());
+    }
+
+    /**
+     * 这一刀的核心：判路由看起来直接点了「游戏实现」，第一版计划仍要询问在先。
+     *
+     * <p>询问先上场并调现有选项工具停等；选完由计划里的实现者接手写后文。
+     * 不再第二次判路由 / 派发，同一 planId 原位推进，名单不变长。
+     */
+    @Test
+    void implementOnlyHitStillPlansAskFirstAndHandsOff() {
+        MaRunSpec spec = roundPlanAskSpec();
+        when(react.judge(any(), any(), anyString(), any(), any())).thenReturn(
+                "[{\"route_key\":\"game_implement\",\"sub_query\":\"实现游戏\"}]");
+        AgentChoice choice = AgentChoice.of("这局井字棋你想用哪种语言实现？",
+                List.of(new AgentChoice.Option("html", "HTML/CSS/JavaScript 单页"),
+                        new AgentChoice.Option("py", "Python 桌面版")));
+        when(react.execute(any(), anyString(), anyLong(), anyLong(), any())).thenAnswer(inv -> {
+            var capture = ChoiceCaptureHolder.current();
+            if (capture != null) {
+                capture.accept(choice);
+            }
+            return turn("这局井字棋你想用哪种语言实现？");
+        });
+        TrialProgress progress = mock(TrialProgress.class);
+        ChoiceCaptureHolder.begin();
+        LeafChoiceHolder.set(true);
+        MaRoundPlanJournal.begin();
+        MaPauseSnapshot state;
+        try {
+            MaPauseSignal pause = assertThrows(MaPauseSignal.class,
+                    () -> executor.execute(null, spec, "做一局井字棋", "做一局井字棋", 7L, 82L, progress));
+            state = pause.state();
+        } finally {
+            MaRoundPlanJournal.drain();
+            MaRoundPlanJournal.clear();
+            LeafChoiceHolder.clear();
+            ChoiceCaptureHolder.clear();
+        }
+
+        // 判路由只点了实现，计划仍写成 [询问, 实现]，开跑即 EXECUTING（不是待批准）
+        ArgumentCaptor<PlanView> firstPlans = ArgumentCaptor.forClass(PlanView.class);
+        verify(progress, atLeastOnce()).plan(firstPlans.capture());
+        PlanView first = firstPlans.getAllValues().get(0);
+        assertEquals(PlanState.EXECUTING, first.state());
+        assertEquals(List.of("game_ask_language", "game_implement"),
+                first.maPlan().members().stream().map(member -> member.key()).toList());
+        // 询问先上场并停等；实现留给用户答复之后，不在提问前抢跑
+        assertEquals("game_ask_language", state.getPausedMember().getRouteKey());
+        assertEquals(1, state.getRemaining().size());
+        assertEquals("game_implement", state.getRemaining().get(0).getRouteKey());
+        verify(react, times(1)).execute(any(), anyString(), anyLong(), anyLong(), any());
+
+        // 选项续跑：不判路由、不重跑询问者，由实现者写出后文
+        when(react.execute(any(), anyString(), anyLong(), anyLong(), any())).thenAnswer(inv -> {
+            sealMemberConclusion();
+            return turn("已按你选的 HTML/CSS/JavaScript 单页写出可玩版本");
+        });
+        TrialProgress resumed = mock(TrialProgress.class);
+        ChoiceCaptureHolder.begin();
+        LeafChoiceHolder.set(true);
+        MaRoundPlanJournal.begin();
+        List<ChildOutcome> outcomes;
+        try {
+            outcomes = executor.resumeSerial(null, spec, state,
+                    "HTML/CSS/JavaScript 单页", 7L, 83L, resumed);
+        } finally {
+            MaRoundPlanJournal.drain();
+            MaRoundPlanJournal.clear();
+            LeafChoiceHolder.clear();
+            ChoiceCaptureHolder.clear();
+        }
+
+        verify(react, never()).judge(any(), any(), any(), any());
+        assertEquals(1, outcomes.size());
+        assertNotNull(outcomes.get(0).turn());
+        ArgumentCaptor<String> texts = ArgumentCaptor.forClass(String.class);
+        verify(react, times(2)).execute(any(), texts.capture(), anyLong(), anyLong(), any());
+        String handoff = texts.getAllValues().get(1);
+        assertTrue(handoff.contains("上一环节只负责确认"), handoff);
+        assertTrue(handoff.contains("HTML/CSS/JavaScript 单页"), handoff);
+
+        // 同一 planId 原位更新；名单仍是 2 位，不做第二次派发
+        ArgumentCaptor<PlanView> plans = ArgumentCaptor.forClass(PlanView.class);
+        verify(resumed, atLeastOnce()).plan(plans.capture());
+        List<PlanView> views = plans.getAllValues();
+        assertEquals(1, views.stream().map(PlanView::planId).distinct().count());
+        assertEquals(state.getMaPlanId(), views.get(0).planId());
+        assertEquals(2, views.get(views.size() - 1).maPlan().members().size(), "名单不得中途变长");
+        assertEquals(PlanState.DONE, views.get(views.size() - 1).state());
+    }
+
+    /**
+     * 这一刀的核心：实现写完不等于本轮结束，方案里配置的检查必须被继续派工并开口。
+     *
+     * <p>判路由只点「游戏实现」；第一版计划仍应是「询问 → 实现 → 检查」。
+     * 询问停等后续跑，实现者先上场；实现完成后必须继续派到检查，而不是在交付者处收工。
+     */
+    @Test
+    void delivererCompletionDispatchesConfiguredCheckGate() {
+        MaRunSpec spec = roundPlanGateSpec();
+        when(react.judge(any(), any(), anyString(), any(), any())).thenReturn(
+                "[{\"route_key\":\"game_implement\",\"sub_query\":\"实现游戏\"}]");
+        AgentChoice choice = AgentChoice.of("这局井字棋你想用哪种语言实现？",
+                List.of(new AgentChoice.Option("html", "HTML/CSS/JavaScript 单页"),
+                        new AgentChoice.Option("py", "Python 桌面版")));
+        when(react.execute(any(), anyString(), anyLong(), anyLong(), any())).thenAnswer(inv -> {
+            var capture = ChoiceCaptureHolder.current();
+            if (capture != null) {
+                capture.accept(choice);
+            }
+            return turn("这局井字棋你想用哪种语言实现？");
+        });
+        TrialProgress progress = mock(TrialProgress.class);
+        ChoiceCaptureHolder.begin();
+        LeafChoiceHolder.set(true);
+        MaRoundPlanJournal.begin();
+        MaPauseSnapshot state;
+        try {
+            MaPauseSignal pause = assertThrows(MaPauseSignal.class,
+                    () -> executor.execute(null, spec,
+                            "做一局井字棋；要有 3×3 棋盘、双方轮流、已下棋格不能再点、能分出胜负或平局、有再来一局",
+                            "做一局井字棋；要有 3×3 棋盘、双方轮流、已下棋格不能再点、能分出胜负或平局、有再来一局",
+                            7L, 84L, progress));
+            state = pause.state();
+        } finally {
+            MaRoundPlanJournal.drain();
+            MaRoundPlanJournal.clear();
+            LeafChoiceHolder.clear();
+            ChoiceCaptureHolder.clear();
+        }
+
+        // 第一版计划：交付者之后必须有检查，且角色标成闸门；停等时后两位都在 remaining
+        ArgumentCaptor<PlanView> plans = ArgumentCaptor.forClass(PlanView.class);
+        verify(progress, atLeastOnce()).plan(plans.capture());
+        PlanView first = plans.getAllValues().get(0);
+        assertEquals(List.of("game_ask_language", "game_implement", "game_experience_check"),
+                first.maPlan().members().stream().map(MaPlanMember::key).toList());
+        assertEquals(MaPlanMember.ROLE_GATE, first.maPlan().members().get(2).role());
+        assertEquals(List.of("game_implement", "game_experience_check"),
+                state.getRemaining().stream().map(MaPauseMember::getRouteKey).toList());
+
+        // 续跑：实现先写，检查后开口；检查看到前置实现结论与完整验收要求
+        stubGatePass(73L, "可玩版本已写入 tic-tac-toe.html");
+        TrialProgress resumed = mock(TrialProgress.class);
+        ChoiceCaptureHolder.begin();
+        LeafChoiceHolder.set(true);
+        MaRoundPlanJournal.begin();
+        List<ChildOutcome> outcomes;
+        try {
+            outcomes = executor.resumeSerial(null, spec, state,
+                    "HTML/CSS/JavaScript 单页", 7L, 85L, resumed);
+        } finally {
+            MaRoundPlanJournal.drain();
+            MaRoundPlanJournal.clear();
+            LeafChoiceHolder.clear();
+            ChoiceCaptureHolder.clear();
+        }
+
+        // 不在交付者处收工：实现 + 检查各跑一次，检查自己产出验收结论
+        assertEquals(2, outcomes.size());
+        assertEquals("game_implement", outcomes.get(0).intent().candidate().route().getRouteKey());
+        assertEquals("game_experience_check", outcomes.get(1).intent().candidate().route().getRouteKey());
+        assertNotNull(outcomes.get(1).turn());
+        assertTrue(outcomes.get(1).turn().getAssistantText().contains("验收通过"));
+        ArgumentCaptor<String> texts = ArgumentCaptor.forClass(String.class);
+        verify(react, times(3)).execute(any(), texts.capture(), anyLong(), anyLong(), any());
+        String checkInput = texts.getAllValues().get(2);
+        assertTrue(checkInput.contains("【前置专家结论】"), checkInput);
+        assertTrue(checkInput.contains("可玩版本"), checkInput);
+        assertTrue(checkInput.contains("3×3 棋盘"), checkInput);
+
+        // 同一 planId 原位推进到第 3 步，计划卡把检查收成完成
+        ArgumentCaptor<PlanView> resumedPlans = ArgumentCaptor.forClass(PlanView.class);
+        verify(resumed, atLeastOnce()).plan(resumedPlans.capture());
+        List<PlanView> views = resumedPlans.getAllValues();
+        assertEquals(1, views.stream().map(PlanView::planId).distinct().count());
+        assertEquals(state.getMaPlanId(), views.get(0).planId());
+        assertEquals(3, views.get(views.size() - 1).maPlan().cursor().stepIndex());
+        assertEquals(PlanState.DONE, views.get(views.size() - 1).state());
+        assertEquals(MaPlanMember.ROLE_GATE,
+                views.get(views.size() - 1).maPlan().members().get(2).role());
+
+        ArgumentCaptor<StepView> steps = ArgumentCaptor.forClass(StepView.class);
+        verify(resumed, atLeastOnce()).step(steps.capture());
+        List<StepView> rows = steps.getAllValues();
+        assertTrue(rows.stream().anyMatch(row -> row.seq() == 3 && row.state() == StepState.RUNNING
+                && "game_experience_check".equals(row.memberKey())), rows.toString());
+        assertTrue(rows.stream().anyMatch(row -> row.seq() == 3 && row.state() == StepState.DONE
+                && "game_experience_check".equals(row.memberKey())), rows.toString());
+    }
+
+    /**
+     * 桩：闸门成员写一份 PASS 结构化结论，其余成员按调用顺序返回给定正文。
+     *
+     * <p>闸门结论本来由 ReAct 内的 {@code agenthub_gate_result} 工具写进采集槽；
+     * 这里直接在桩里写同一份槽，等价于「检查真的调用了平台工具」，不用正文冒充通过。
+     *
+     * @param gateAgentId 闸门 Agent id
+     * @param answers     非闸门成员正文（按调用顺序；不够时用「完成」兜底）
+     */
+    private void stubGatePass(long gateAgentId, String... answers) {
+        java.util.concurrent.atomic.AtomicInteger at = new java.util.concurrent.atomic.AtomicInteger();
+        when(react.execute(any(), anyString(), anyLong(), anyLong(), any())).thenAnswer(inv -> {
+            TrialPlan plan = inv.getArgument(0);
+            if (Long.valueOf(gateAgentId).equals(plan.getAgentId())) {
+                GateResultCapture capture = GateResultCaptureHolder.current();
+                if (capture != null) {
+                    capture.accept(new MaGateResult(MaGateResult.PASS, List.of(), "验收通过"));
+                }
+                return turn("验收通过：各项要求均满足");
+            }
+            sealMemberConclusion();
+            int index = at.getAndIncrement();
+            return turn(index < answers.length ? answers[index] : "完成");
+        });
+    }
+
+    /**
+     * 设计 / 实现的桩补上结论字段。采集槽没开时（询问、检查、点评、单 Agent）不动。
+     */
+    private static void sealMemberConclusion() {
+        MemberConclusionCapture capture = MemberConclusionCaptureHolder.current();
+        if (capture != null) {
+            capture.accept(MemberConclusion.of("已写出可运行的页面"));
+        }
+    }
+
+    /**
+     * 造一个含「询问 + 交付 + 检查」闸门的业务方案：判路由没点检查时也要带上。
+     *
+     * @return 方案执行来源
+     */
+    private MaRunSpec roundPlanGateSpec() {
+        AgentDef ask = agent(71L, "询问实现语言", AgentRunMode.REACT.name(), AgentStatus.ENABLED, null);
+        ask.setDescription("只负责询问用户想用哪种语言，不写代码");
+        AgentDef implement = agent(72L, "游戏实现", AgentRunMode.REACT.name(), AgentStatus.ENABLED, null);
+        implement.setDescription("按确认的语言写代码，输出完整可运行程序");
+        AgentDef check = agent(73L, "游戏体验检查", AgentRunMode.REACT.name(), AgentStatus.ENABLED, null);
+        check.setDescription("按验收标准检查实现，输出验收意见");
+        when(agents.findById(71L)).thenReturn(Optional.of(ask));
+        when(agents.findById(72L)).thenReturn(Optional.of(implement));
+        when(agents.findById(73L)).thenReturn(Optional.of(check));
+        List<MaCandidate> rows = List.of(
+                specCandidate(71L, "game_ask_language", 10),
+                specCandidate(72L, "game_implement", 20),
+                specCandidate(73L, "game_experience_check", 30));
+        String json = "{\"maTemplate\":\"ROUTER_THEN_SEQUENCE\",\"multiIntentEnabled\":true,"
+                + "\"maxRouteChildren\":5,\"maRoundPlanEnabled\":true}";
+        return new MaRunSpec(7L, "ma_game_team", "游戏研发团队", "从实现到验收",
+                AgentRuntimeConfig.TEMPLATE_ROUTER_THEN_SEQUENCE,
+                AgentRuntimeConfig.parse(json, AgentRunMode.ROUTER.name()), rows, null, 9L, false);
+    }
+
+    /**
+     * 造一个只含「询问实现语言 + 游戏实现」两位候选的业务方案。
+     *
+     * @return 方案执行来源
+     */
+    private MaRunSpec roundPlanAskSpec() {
+        AgentDef ask = agent(71L, "询问实现语言", AgentRunMode.REACT.name(), AgentStatus.ENABLED, null);
+        // 简介是计划补齐的唯一标记真源：询问者声明「只负责确认、不写代码」，实现者声明「写代码」
+        ask.setDescription("只负责询问用户想用哪种语言，不写代码");
+        AgentDef implement = agent(72L, "游戏实现", AgentRunMode.REACT.name(), AgentStatus.ENABLED, null);
+        implement.setDescription("按确认的语言写代码，输出完整可运行程序");
+        when(agents.findById(71L)).thenReturn(Optional.of(ask));
+        when(agents.findById(72L)).thenReturn(Optional.of(implement));
+        List<MaCandidate> rows = List.of(
+                specCandidate(71L, "game_ask_language", 10),
+                specCandidate(72L, "game_implement", 20));
+        String json = "{\"maTemplate\":\"ROUTER_THEN_SEQUENCE\",\"multiIntentEnabled\":true,"
+                + "\"maxRouteChildren\":5,\"maRoundPlanEnabled\":true}";
+        return new MaRunSpec(7L, "ma_game_team", "游戏研发团队", "从实现到点评",
+                AgentRuntimeConfig.TEMPLATE_ROUTER_THEN_SEQUENCE,
+                AgentRuntimeConfig.parse(json, AgentRunMode.ROUTER.name()), rows, null, 9L, false);
+    }
+
+    /**
+     * 造一条「第 1 步已完成、第 2 步停等、第 3 步未跑」的停等快照。
+     *
+     * @return 带已落库 planId / version 的等待态
+     */
+    private MaPauseSnapshot pausedPlanState() {
+        MaPauseSnapshot state = new MaPauseSnapshot();
+        state.setSessionId(71L);
+        state.setMaDefId(7L);
+        state.setSchemeName("游戏研发团队");
+        state.setTemplate(AgentRuntimeConfig.TEMPLATE_ROUTER_THEN_SEQUENCE);
+        state.setDepth(0);
+        state.setUserText("做一个猜数字小游戏");
+        state.setModelUser("做一个猜数字小游戏");
+        state.setMaPlanId("ma-7-0-root-61");
+        state.setMaPlanVersion(1);
+
+        MaPauseMember done = new MaPauseMember();
+        done.setRouteKey("game_implement");
+        done.setParticipantName("游戏实现");
+        done.setSubQuery("实现游戏");
+        done.setAnswer("可玩版本");
+        state.getDone().add(done);
+
+        MaPauseMember paused = new MaPauseMember();
+        paused.setRouteKey("game_experience_check");
+        paused.setParticipantName("体验检查");
+        paused.setSubQuery("检查体验");
+        state.setPausedMember(paused);
+
+        MaPauseMember remaining = new MaPauseMember();
+        remaining.setRouteKey("play_review");
+        remaining.setParticipantName("游戏点评");
+        remaining.setSubQuery("点评游戏");
+        state.getRemaining().add(remaining);
+        return state;
+    }
+
+    /**
+     * 造一个开了 / 关了本轮计划的游戏研发方案：三位候选，判路由只选两位。
+     *
+     * @param roundPlanEnabled 是否开启本轮计划
+     * @param receptionDefault 是否把该方案当智能网关
+     * @return 方案执行来源
+     */
+    private MaRunSpec roundPlanSpec(boolean roundPlanEnabled, boolean receptionDefault) {
+        AgentDef implement = agent(61L, "游戏实现", AgentRunMode.REACT.name(), AgentStatus.ENABLED, null);
+        AgentDef check = agent(62L, "体验检查", AgentRunMode.REACT.name(), AgentStatus.ENABLED, null);
+        AgentDef review = agent(63L, "游戏点评", AgentRunMode.REACT.name(), AgentStatus.ENABLED, null);
+        when(agents.findById(61L)).thenReturn(Optional.of(implement));
+        when(agents.findById(62L)).thenReturn(Optional.of(check));
+        when(agents.findById(63L)).thenReturn(Optional.of(review));
+        List<MaCandidate> rows = List.of(
+                specCandidate(61L, "game_implement", 10),
+                specCandidate(62L, "game_experience_check", 20),
+                specCandidate(63L, "play_review", 30));
+        String json = "{\"maTemplate\":\"ROUTER_THEN_SEQUENCE\",\"multiIntentEnabled\":true,"
+                + "\"maxRouteChildren\":5,\"maRoundPlanEnabled\":" + roundPlanEnabled + "}";
+        return new MaRunSpec(7L, "ma_game_team", "游戏研发团队", "从实现到点评",
+                AgentRuntimeConfig.TEMPLATE_ROUTER_THEN_SEQUENCE,
+                AgentRuntimeConfig.parse(json, AgentRunMode.ROUTER.name()), rows, null, 9L,
+                receptionDefault);
     }
 
     /**

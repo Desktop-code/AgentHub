@@ -77,6 +77,26 @@ public final class ParticipantJson {
     }
 
     /**
+     * 终态帧并带上收口后的一句话。没有结论时不写这个字段，旧前端按原终态帧处理。
+     *
+     * @param participant 参与者身份
+     * @param state       done / failed / aborted
+     * @param note        终态说明；可空
+     * @param conclusion  一句话结论；空白则不写
+     * @return 载荷对象
+     */
+    public static Map<String, Object> frame(ParticipantView participant, String state, String note,
+                                            String conclusion) {
+        Map<String, Object> body = frame(participant, state, note);
+        if (body.isEmpty() || conclusion == null || conclusion.isBlank()) {
+            return body;
+        }
+        // frame 在无法识别时返回不可变空 Map；有身份时是可写的 LinkedHashMap
+        body.put("conclusion", conclusion.trim());
+        return body;
+    }
+
+    /**
      * 序列化一条身份事件，给内存快照和落库正文。
      *
      * <p>这里的字符串只写进事件正文，回放按正文再解析一次。不要把这个字符串交给 SSE 写入器。
@@ -103,6 +123,19 @@ public final class ParticipantJson {
      */
     public static String payload(ParticipantView participant, String state, String note) {
         return write(frame(participant, state, note));
+    }
+
+    /**
+     * 终态事件正文，可带一句话结论。给内存快照用；SSE 仍走对象帧，避免再编码一次。
+     *
+     * @param participant 参与者身份
+     * @param state       done / failed / aborted
+     * @param note        终态说明；可空
+     * @param conclusion  一句话；空白则与三参版本相同
+     * @return JSON 串；写不出时 null
+     */
+    public static String payload(ParticipantView participant, String state, String note, String conclusion) {
+        return write(frame(participant, state, note, conclusion));
     }
 
     /**

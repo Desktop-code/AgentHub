@@ -70,6 +70,16 @@ public class MaCandidateReq {
     private Integer enabled;
 
     /**
+     * 是否把该成员显式标记为闸门：1=是，0 / 空=未打标。
+     *
+     * <p>显式标记优先于名称 / 简介关键词；未打标的旧方案仍按文本标记兜底，
+     * 因此老前端不传该字段时行为与改前一致。
+     */
+    @Min(value = 0, message = "只能是 0 或 1")
+    @Max(value = 1, message = "只能是 0 或 1")
+    private Integer isGate;
+
+    /**
      * @return true 表示本条候选指向另一套编排方案
      */
     public boolean isMaTarget() {

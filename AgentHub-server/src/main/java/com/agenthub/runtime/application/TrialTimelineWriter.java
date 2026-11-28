@@ -1,14 +1,17 @@
 package com.agenthub.runtime.application;
 
+import com.agenthub.runtime.application.router.MaMainCorrection;
 import com.agenthub.runtime.application.router.NestedRoute;
 import com.agenthub.runtime.domain.model.AgentChoice;
 import com.agenthub.runtime.domain.model.EventType;
 import com.agenthub.runtime.domain.model.GeneratedFile;
+import com.agenthub.runtime.domain.model.MaMainNote;
 import com.agenthub.runtime.domain.model.ParticipantView;
 import com.agenthub.runtime.domain.model.RunEvent;
 import com.agenthub.runtime.domain.model.TrialTrace;
 import com.agenthub.runtime.domain.model.TrialTurn;
 import com.agenthub.runtime.domain.service.GeneratedFileMarker;
+import com.agenthub.runtime.domain.service.MemberConclusionJson;
 import com.agenthub.runtime.domain.service.ParticipantJson;
 import com.agenthub.runtime.domain.service.TrialTexts;
 import com.agenthub.runtime.domain.service.WorkbenchChoiceJson;
@@ -146,8 +149,62 @@ final class TrialTimelineWriter {
                 // 这一位自己的终稿写在他的思考 / 工具之后、下一位 begin 之前
                 seq = appendParticipantTurn(sessionId, seq, segment.turn(), written);
             }
+            /*
+             * 主及时纠错的短交接写在本段正文之后、下一位 begin 之前：
+             * 位置与直播一致，刷新后判定思考仍挂在这条短交接下面。
+             */
+            seq = appendMainNote(sessionId, seq, segment.mainNote(), written);
         }
         return appendConclusion(sessionId, seq, routed, written);
+    }
+
+    /**
+     * 落一条方案主短交接：身份行 → 短句 → 判定思考。
+     *
+     * <p>只写这三样：不写路由卡、不写长审稿、不改写子 Agent 的正文。
+     * 身份用与直播同一个参与者 id，刷新与直播投影读同一份块。
+     *
+     * @param sessionId 会话主键
+     * @param seq       当前序号
+     * @param note      短交接记录；为空时不写
+     * @param written   已写事件
+     * @return 推进后的序号
+     */
+    private int appendMainNote(Long sessionId, int seq, MaMainNote note, List<RunEvent> written) {
+        if (note == null || note.line() == null || note.line().isBlank()) {
+            return seq;
+        }
+        seq = appendParticipant(sessionId, seq, MaMainCorrection.noteParticipant(note), written);
+        written.add(writer.append(sessionId, seq++, EventType.ROUTE, note.line(), null, null));
+        if (note.reasoning() != null) {
+            written.add(writer.append(sessionId, seq++, EventType.REASONING, note.reasoning(), null, null));
+        }
+        return seq;
+    }
+
+    /**
+     * 落一条「方案主短交接」：身份行 → 一句话。
+     *
+     * <p>用于用户自己打字结束本轮时的机械收口。与主及时纠错共用同一份
+     * {@code scheme-main} 身份类型与前端投影，不新造事件类型、不拉下一位成员。
+     * 只写身份与短句，不写思考、不写失败。
+     *
+     * @param sessionId     会话主键
+     * @param seq           当前序号
+     * @param participantId 方案主短交接的稳定参与者 id
+     * @param name          方案主展示名
+     * @param line          收口短句；空则不写
+     * @param written       已写事件
+     * @return 推进后的下一条序号
+     */
+    int appendSchemeMainLine(Long sessionId, int seq, String participantId, String name, String line,
+                             List<RunEvent> written) {
+        if (line == null || line.isBlank()) {
+            return seq;
+        }
+        seq = appendParticipant(sessionId, seq, ParticipantView.schemeMain(participantId, name, 0), written);
+        written.add(writer.append(sessionId, seq++, EventType.ROUTE, line.trim(), null, null));
+        return seq;
     }
 
     /**
@@ -254,6 +311,8 @@ final class TrialTimelineWriter {
                 // 子专家的终稿只属于这一跳，不并进方案卡，也不等整轮末尾那条总稿
                 seq = appendParticipantTurn(sessionId, seq, child.turn(), written);
             }
+            // 主及时纠错的短交接同样写在这位成员之后、下一位 begin 之前
+            seq = appendMainNote(sessionId, seq, child.mainNote(), written);
         }
         return seq;
     }
@@ -476,6 +535,12 @@ final class TrialTimelineWriter {
         // 摘要给列表；正文走 content_text，保留 Markdown 换行，不在这里折行
         Integer prompt = recordTokens ? turn.getPromptTokens() : null;
         Integer completion = recordTokens ? turn.getCompletionTokens() : null;
+        String conclusion = MemberConclusionJson.summary(turn.getMemberConclusion());
+        if (!conclusion.isEmpty()) {
+            // 摘要存结论 JSON，正文仍是完整稿。旧行没有这份 JSON，回放不从正文补
+            return writer.append(sessionId, seq, EventType.ASSISTANT, conclusion,
+                    turn.getAssistantText(), prompt, completion);
+        }
         return writer.append(sessionId, seq, EventType.ASSISTANT, turn.getAssistantText(), prompt, completion);
     }
 

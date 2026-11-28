@@ -119,7 +119,7 @@ public class AgentRuntimeConfig {
      * <p>只用于保存校验。读详情和运行装载遇到历史隔离时改收口成继承，不再拿这句当错误抛出。
      */
     public static final String SERIAL_CONTEXT_REJECTED =
-            "路由后串行必须继承前置结果，不能改为隔离。如需 3 步以上复杂依赖或条件判断，请使用工作流。";
+            "路由后串行必须继承前置结果，不能改为隔离。更长的多步协作由开跑后的本轮计划安排，也可改用工作流。";
 
     /**
      * 方案套方案超过 {@link #MAX_MA_NEST_DEPTH} 层时的熔断文案。
@@ -307,6 +307,26 @@ public class AgentRuntimeConfig {
     private String competeStrategy;
 
     /**
+     * 业务方案是否生成本轮计划。默认关闭，旧方案与未配置的行行为与现在一致。
+     *
+     * <p>只有「路由后串行」业务方案会读取本开关；智能网关（{@code ENTRY_ROUTER} /
+     * {@code is_reception_default=1}）即使误开也不会生成计划，入口职责不变。
+     * 打开后开跑先产出计划卡并落库，再按成员顺序派工；本刀仍是单路串行。
+     */
+    private Boolean maRoundPlanEnabled;
+
+    /**
+     * 业务方案是否打开「主及时纠错」。默认关闭；null / 旧方案未配置一律视为关闭。
+     *
+     * <p>关闭时子 Agent 交卷后的交接仍是机械短句，不额外调模型，偏离完全由名单上的检查角色
+     * 通过 {@code agenthub_gate_result} 与打回处理，行为与本刀之前逐字一致。
+     * 打开后只在「非闸门成员交卷、即将交给下一位」时让方案主判断一次是否严重偏离；
+     * 判定结论是平台直接读的结构化结果，不走 ReAct 工具循环，也不替代检查角色的细验收。
+     * 本轮生效值随计划 / 停等快照锁定，运行中途改方案配置不会改动正在跑的这一轮。
+     */
+    private Boolean maTimelyCorrection;
+
+    /**
      * 按运行模式给出默认配置。三种模式都返回完整对象，便于前端统一绑定。
      *
      * @param runMode REACT / ROUTER / PLAN_AND_EXECUTE
@@ -334,6 +354,10 @@ public class AgentRuntimeConfig {
         config.setMaCriticAgentId(null);
         // 竞争选优默认「评选模型选优」：不选策略时也必须是可执行且企业向的默认值
         config.setCompeteStrategy(COMPETE_STRATEGY_JUDGE_PICK);
+        // 本轮计划是业务方案的新能力，默认关闭；旧方案不显式打开时行为完全不变
+        config.setMaRoundPlanEnabled(false);
+        // 主及时纠错同样默认关闭：关闭时交接不调模型，偏离仍由检查角色与打回处理
+        config.setMaTimelyCorrection(false);
         return config;
     }
 
@@ -378,7 +402,8 @@ public class AgentRuntimeConfig {
                         + "\"answerMode\":\"CONCAT\",\"maxRouteChildren\":3,\"requirePlanConfirm\":false,"
                         + "\"maxPlanSteps\":8,\"maxStepRetries\":0,"
                         + "\"maChildRunModesAllowed\":[\"REACT\"],"
-                        + "\"maCriticMaxRounds\":1,\"maCriticAgentId\":null}";
+                        + "\"maCriticMaxRounds\":1,\"maCriticAgentId\":null,"
+                        + "\"maRoundPlanEnabled\":false,\"maTimelyCorrection\":false}";
             }
         }
     }
@@ -445,6 +470,24 @@ public class AgentRuntimeConfig {
      */
     public boolean isRouterThenSequence() {
         return TEMPLATE_ROUTER_THEN_SEQUENCE.equals(maTemplateOrDefault());
+    }
+
+    /**
+     * @return 业务方案是否打开「本轮计划」；空 / 未配置按关闭处理
+     * <p>打开后开跑先产出计划卡并落库，再按成员顺序派工。智能网关在调用侧排除，
+     * 不靠本开关承担入口职责。
+     */
+    public boolean maRoundPlanOn() {
+        return Boolean.TRUE.equals(maRoundPlanEnabled);
+    }
+
+    /**
+     * @return 是否打开「主及时纠错」；未配置 / null 按关闭处理，保证旧方案行为不变
+     * <p>打开后只在非闸门成员交卷、即将交给下一位时让方案主判断一次是否严重偏离；
+     * 细验收仍归检查角色，主判断不产生闸门结论，也不替代打回。
+     */
+    public boolean maTimelyCorrectionOn() {
+        return Boolean.TRUE.equals(maTimelyCorrection);
     }
 
     /**
@@ -884,6 +927,10 @@ public class AgentRuntimeConfig {
         out.setCompeteStrategy(validCompeteStrategy(source.getCompeteStrategy())
                 ? source.getCompeteStrategy()
                 : COMPETE_STRATEGY_JUDGE_PICK);
+        // 本轮计划：显式 true 才打开；缺省 / 旧配置一律关闭，保证存量方案行为不变
+        out.setMaRoundPlanEnabled(Boolean.TRUE.equals(source.getMaRoundPlanEnabled()));
+        // 主及时纠错：与本轮计划同一口径，只有显式 true 才生效
+        out.setMaTimelyCorrection(Boolean.TRUE.equals(source.getMaTimelyCorrection()));
         // 子运行模式：无论请求里给没给，都按白名单清洗并补 REACT；不存在「空集合」这种落库值
         out.setMaChildRunModesAllowed(new ArrayList<>(normalizeChildRunModes(source.getMaChildRunModesAllowed())));
         return out;

@@ -8,6 +8,8 @@ import type {
   TrialChoiceView,
   TrialEvent,
   TrialFileView,
+  TrialPlanCursor,
+  TrialPlanJoin,
   TrialPlanView,
   TrialPreprocessView,
   TrialStepView,
@@ -58,6 +60,11 @@ export function turnsFromEvents(events: TrialEvent[]): ChatTurn[] {
           turnHasEntry = true
           assistant = ensureReplayTurn(turns, assistant, item.id)
           assistant.entryParticipantId = who.id
+          /*
+           * 入口名一并落到轮上：虚拟根试跑只有这一帧带本轮方案名，
+           * 方案身份块不会出现；协调人卡片标题靠它兜底（主页入口名不会被误用，投影会比对方案主键）。
+           */
+          assistant.entryParticipantName = who.name
         } else if (who.kind === 'workflow' && replayHasWaitingCard(assistant, who)) {
           /*
            * 等待回复的续跑（库里没有新的用户消息可作分隔）：这条身份紧跟上一轮的等待卡。
@@ -420,7 +427,9 @@ function ensureReplayTurn(turns: ChatTurn[], assistant: ChatTurn | undefined, ev
  *
  * <p>入口身份可以贴到随后的判定推理上（入口块按 id 认领）。
  * 汇总身份不贴：那一段靠「方案结论：」标记进结论卡，贴到专家上会串块。
- * 路由行只在名字对得上当前参与者时贴，避免把上一位的 id 盖到下一位的「路由到」上。
+ * 路由行只在名字对得上当前参与者时贴，避免把上一位的 id 盖到下一位的「路由到」上；
+ * 例外是方案主的短交接（scheme-main）：它那句不是「路由到 X」，解析不出名字，
+ * 但这一句就是它的 route，直接按上一条身份认领，思考才挂得上去。
  *
  * @param block  本事件转出的块
  * @param active 上一条 begin 身份；没有则本块保持无身份
@@ -431,6 +440,11 @@ function carryReplayIdentity(block: AssistantBlock, active: ReplaySpeaker | unde
   }
   if (block.kind === 'route') {
     if (active.kind === 'gateway') {
+      return
+    }
+    // 主及时纠错的短交接：后端用独立参与者推「身份 → 短句 → 判定思考」，短句没有成员名
+    if (active.kind === 'scheme-main') {
+      applyReplaySpeaker(block, active)
       return
     }
     const name = parseRouteParticipant(block.text)?.name || ''
@@ -552,6 +566,32 @@ export function workflowStillWaitingForReply(view: TrialWorkflowView | undefined
   }
   // 卡片头停在等待、节点都不在等：只要选项还在，就说明用户还没答
   return !!view.choice
+}
+
+/**
+ * 这一轮上还有没有**真的在等回复**的方案选项。所属域：runtime（前端判定）。
+ *
+ * <p>为什么要判「轮次是否已收口」：失败 / 中断收口的那一轮可能仍残留
+ * {@code waiting=true} 的旧选项块（选择没被答复就撞了轮数上限、或被停止）。
+ * 只看选项标记的话，下一句提问会被当成「答复」发出去——前端不插用户气泡、
+ * 正文落进那张旧卡，页面上就只剩右上角会话标题，中栏看不到用户那句话；
+ * 刷新回放也不会补出来（那一次答复后端不落 USER 事件）。
+ *
+ * <p>入口与工作流不受影响：它们没有这种选项块，仍走各自既有判定。
+ *
+ * @param turn 助手轮；可空
+ * @return true 表示这一轮确实还在等用户回复
+ */
+export function turnStillWaitingChoice(turn: ChatTurn | undefined): boolean {
+  if (!turn || turn.role !== 'assistant') {
+    return false
+  }
+  // 已收口的失败 / 中断轮：轮上的 waiting 是历史残留，不再接回复
+  if (turn.status === 'error' || turn.phase === 'error') {
+    return false
+  }
+  const blocks = Array.isArray(turn.blocks) ? turn.blocks : []
+  return blocks.some((block) => block?.kind === 'choice' && block.choice?.waiting === true)
 }
 
 /**
@@ -1122,15 +1162,31 @@ export function appendError(turn: ChatTurn, text: string) {
   turn.blocks.push({ id: nextBlockId(turn), kind: 'error', text: message })
 }
 
-/** 连续的思考或回答拼进同一块，避免每个 token 一块。 */
+/**
+ * 连续的思考或回答拼进同一块，避免每个 token 一块。
+ *
+ * <p>{@code conclusion} 只在回放助手事件带了 {@code memberConclusion} 时传入。
+ * 直播 token 不带这个参数，合并时不能把已经写下的一句清掉。
+ *
+ * @param turn            目标助手轮
+ * @param kind            reasoning 或 assistant
+ * @param text            增量或整段正文；可空（只有结论、正文为空时仍要留下这一句）
+ * @param participantId   参与者 id
+ * @param participantName 参与者展示名
+ * @param conclusion      独立的一句话结论；空表示这次增量没有结论
+ * @param identity        身份帧（参与者种类 / 层级）；主纠错的判定思考靠它挂回短句
+ */
 export function appendText(
   turn: ChatTurn,
   kind: 'reasoning' | 'assistant',
   text: string,
   participantId?: string,
-  participantName?: string
+  participantName?: string,
+  conclusion?: string,
+  identity?: { participantKind?: string; participantDepth?: number }
 ) {
-  if (!text) {
+  const line = (conclusion || '').trim()
+  if (!text && !line) {
     return
   }
   const last = turn.blocks[turn.blocks.length - 1]
@@ -1139,10 +1195,35 @@ export function appendText(
    * 只按类型合并会把 B 的话接进 A 的块里（串块）。身份不同就另起一块。
    */
   if (last && last.kind === kind && (last.participantId || '') === (participantId || '')) {
-    last.text += text
+    if (text) {
+      last.text += text
+    }
+    // 回放补上的一句只写一次；直播后续 token 没有这个字段，不能把已有结论擦掉
+    if (line) {
+      last.conclusion = line
+    }
+    /*
+     * 身份帧只补不擦：直播先到、回放后补都可能，已有种类以先写下的为准，
+     * 否则后续 token 用空身份把主纠错思考的 scheme-main 标记冲掉。
+     */
+    if (!last.participantKind && identity?.participantKind) {
+      last.participantKind = identity.participantKind
+    }
+    if (last.participantDepth === undefined && identity?.participantDepth !== undefined) {
+      last.participantDepth = identity.participantDepth
+    }
     return
   }
-  turn.blocks.push({ id: nextBlockId(turn), kind, text, participantId, participantName })
+  turn.blocks.push({
+    id: nextBlockId(turn),
+    kind,
+    text: text || '',
+    participantId,
+    participantName,
+    conclusion: line || undefined,
+    participantKind: identity?.participantKind,
+    participantDepth: identity?.participantDepth
+  })
 }
 
 /**
@@ -1150,6 +1231,10 @@ export function appendText(
  *
  * <p>为什么入口与汇总不在这里建块：入口块由判定推理 / 判定句建立，汇总由「方案结论：X」
  * 建立；给它们补占位路由行反而会多出一位不存在的专家。
+ *
+ * <p>方案主的主及时纠错（{@code scheme-main}）同样不造占位：它不发「路由到某成员」，
+ * 唯一的一条 route 是那句短交接。给它补「路由到 方案名」会把短句挤成两条路由，
+ * 思考反而挂不上。真实短句到达时由 {@link appendRoute} 按同一身份贴到这条块上。
  *
  * <p>真实路由行随后到达时由 {@link appendRoute} 原位补全这条块（补上「依据」），
  * 因此页面上不会出现同一参与者的两块。
@@ -1167,7 +1252,7 @@ export function appendParticipantBegin(
   const id = (chunk.id || '').trim()
   const name = (chunk.name || '').trim()
   const kind = (chunk.kind || '').trim()
-  if (!id || !name || kind === 'gateway' || kind === 'conclusion') {
+  if (!id || !name || kind === 'gateway' || kind === 'conclusion' || kind === 'scheme-main') {
     return
   }
   // depth 只在帧上真有数字时保留。缺了不猜，投影就不会给它认父
@@ -1219,7 +1304,7 @@ export function appendParticipantBegin(
  */
 export function appendParticipantEnd(
   turn: ChatTurn,
-  chunk: { id?: string; name?: string; state?: string; note?: string }
+  chunk: { id?: string; name?: string; state?: string; note?: string; conclusion?: string }
 ) {
   if (!turn || !chunk || !chunk.state) {
     return
@@ -1230,17 +1315,29 @@ export function appendParticipantEnd(
     return
   }
   const name = (chunk.name || '').trim()
-  const routeBlock = turn.blocks.find(
-    (block) => block.kind === 'route' && (block.participantId === id || routeNameOf(block.text) === name)
-  )
-  // 已经收过口：重复终态帧不再补错误行
+  // 优先收还没 closed 的那张（补课 / 复检的新路由行）。全收过口才退回最后一张，避免把新结论写回第一次
+  const routeBlock = openRouteBlock(turn, id, name)
+  const conclusion = (chunk.conclusion || '').trim()
   if (routeBlock?.closed) {
+    /*
+     * 同一位已经收过口：不再补错误行，也不把后一次的结论盖到第一次的 route 块上。
+     * 新的一句挂到这次自己的正文块，当前访次才不会退回去切正文。
+     */
+    if (conclusion) {
+      stampAssistantConclusion(turn, id, name, conclusion)
+    }
     return
   }
   if (routeBlock) {
     routeBlock.participantId = routeBlock.participantId || id
     routeBlock.participantName = routeBlock.participantName || name || undefined
     routeBlock.closed = state
+    if (conclusion) {
+      routeBlock.conclusion = conclusion
+    }
+  }
+  if (conclusion) {
+    stampAssistantConclusion(turn, id, name, conclusion)
   }
   const note = (chunk.note || '').trim()
   if (state === 'done') {
@@ -1266,6 +1363,59 @@ export function appendParticipantEnd(
     participantId: id,
     participantName: name || undefined
   })
+}
+
+/**
+ * 这位参与者还没收口的 route 块；都收过口时返回最后一张，调用方据此知道不能再改第一次。
+ *
+ * @param turn 助手轮
+ * @param id   参与者 id
+ * @param name 展示名
+ * @return 要收口的 route 块；没有匹配时 undefined
+ */
+function openRouteBlock(turn: ChatTurn, id: string, name: string): AssistantBlock | undefined {
+  let open: AssistantBlock | undefined
+  let last: AssistantBlock | undefined
+  for (const block of turn.blocks) {
+    if (block.kind !== 'route') {
+      continue
+    }
+    if (block.participantId !== id && routeNameOf(block.text) !== name) {
+      continue
+    }
+    last = block
+    if (!block.closed) {
+      open = block
+    }
+  }
+  return open || last
+}
+
+/**
+ * 把一句话结论写到这位参与者最后一段正文上。
+ *
+ * <p>补课 / 复检与第一次共用参与者 id。终态若写回第一张 route 块，当前这次的卡片就没有结论，
+ * 中栏会按正文前几行展示。写在最后一段正文上，投影按块顺序归到当前访次。
+ *
+ * @param turn       助手轮
+ * @param id         参与者 id
+ * @param name       展示名
+ * @param conclusion 一句话；调用方已去掉空白
+ */
+function stampAssistantConclusion(turn: ChatTurn, id: string, name: string, conclusion: string) {
+  for (let index = turn.blocks.length - 1; index >= 0; index -= 1) {
+    const block = turn.blocks[index]
+    if (block.kind !== 'assistant') {
+      continue
+    }
+    const sameId = !!id && block.participantId === id
+    const sameName = !!name && (block.participantName || '').trim() === name
+    if (!sameId && !sameName) {
+      continue
+    }
+    block.conclusion = conclusion
+    return
+  }
 }
 
 /**
@@ -2810,8 +2960,15 @@ export function appendRoute(
   if (!text) {
     return
   }
-  // 身份只在「这条路由确实是这位参与者」时写入，避免把入口的 kind / depth 贴到决策行上
-  const sameOwner = routeNameOf(text) !== '' && routeNameOf(text) === (participantName || '').trim()
+  /*
+   * 身份只在「这条路由确实是这位参与者」时写入，避免把入口的 kind / depth 贴到决策行上。
+   * 方案主的短交接（scheme-main）是例外：那一句是口语交接（「存在严重偏离，交回 X」），
+   * 解析不出成员名，但它就是这位参与者唯一的路由行；直接认领后，
+   * 判定思考才能按同一个 participantId 挂在这条短句下面（回放也走这份块）。
+   */
+  const identityKind = (identity?.participantKind || '').trim()
+  const sameOwner = identityKind === 'scheme-main'
+    || (routeNameOf(text) !== '' && routeNameOf(text) === (participantName || '').trim())
   // 同一位已经有路由行（begin 占位，或回放里身份已经贴上）：原位补全依据，不另起一块
   const placeholder = text.startsWith('路由到')
     ? [...turn.blocks].reverse().find((block) => block.kind === 'route'
@@ -3046,6 +3203,14 @@ export function turnSections(blocks: AssistantBlock[]): TurnSections {
     }
     if (block.kind === 'step' && block.step) {
       const view = block.step
+      /*
+       * 方案本轮计划的 STEP 是派工坐标（planId / memberKey / dispatchId），不是单 Agent P&E
+       * 的「某一步执行块」；真正的执行过程在 route / participant 卡里。若照 P&E 建桶，
+       * 回放会把所有专家过程都挂到最后一步，并让计划卡下面出现一排空的「第 N 步」。
+       */
+      if (view.planId) {
+        continue
+      }
       // 同一 seq 的 RUNNING/DONE 是状态推进，必须合并成一个桶，不能新增行
       let bucket = buckets.find((item) => item.seq === view.seq)
       if (!bucket) {
@@ -3279,7 +3444,12 @@ function userTurn(
 function pushBlock(turn: ChatTurn, block: AssistantBlock, sessionId?: number) {
   // 回放与直播共用 appendText / appendRoute：块上已经贴好的身份必须跟着走，不能在这里丢掉
   if (block.kind === 'reasoning' || block.kind === 'assistant') {
-    appendText(turn, block.kind, block.text, block.participantId, block.participantName)
+    // 回放助手事件的结论在 summary JSON 里，必须跟着正文走；丢掉就会退回去切 content_text
+    // 身份帧同理：主纠错的判定思考靠 kind=scheme-main 挂回那条短句
+    appendText(turn, block.kind, block.text, block.participantId, block.participantName, block.conclusion, {
+      participantKind: block.participantKind,
+      participantDepth: block.participantDepth
+    })
     return
   }
   if (block.kind === 'route') {
@@ -3342,7 +3512,13 @@ function blockFromEvent(item: TrialEvent): AssistantBlock | undefined {
   }
   if (item.eventType === 'assistant') {
     const text = displayText(item)
-    return text ? { kind: 'assistant', text } : undefined
+    const conclusion = memberConclusionOf(item.summary)
+    // 摘要若是结论 JSON，不能再把它当正文：正文只认 contentText
+    const body = (item.contentText || '').trim() ? text : ''
+    if (!body && !conclusion) {
+      return undefined
+    }
+    return { kind: 'assistant', text: body, conclusion: conclusion || undefined }
   }
   if (item.eventType === 'vision') {
     const text = displayText(item)
@@ -3443,8 +3619,11 @@ function blockFromEvent(item: TrialEvent): AssistantBlock | undefined {
  */
 function participantBeginBlock(item: TrialEvent): AssistantBlock | undefined {
   const who = readParticipantEvent(item)
-  // 入口与汇总结论不占专家位：入口靠身份 id 认思考，结论靠「方案结论：」标记
-  if (!who?.begin || who.kind === 'gateway' || who.kind === 'conclusion') {
+  /*
+   * 入口、汇总结论与方案主短交接（scheme-main）都不占专家位：
+   * 入口靠身份 id 认思考，结论靠「方案结论：」标记，主纠错靠随后那条短句 route 认领。
+   */
+  if (!who?.begin || who.kind === 'gateway' || who.kind === 'conclusion' || who.kind === 'scheme-main') {
     return undefined
   }
   return {
@@ -3505,12 +3684,12 @@ function readParticipantEvent(item: TrialEvent): (ReplaySpeaker & { begin: boole
  */
 function readParticipantEnd(
   item: TrialEvent
-): { id: string; name: string; state: string; note: string } | undefined {
+): { id: string; name: string; state: string; note: string; conclusion: string } | undefined {
   const raw = (item.contentText || '').trim()
   if (!raw || raw[0] !== '{') {
     return undefined
   }
-  let chunk: { id?: string; name?: string; state?: string; note?: string; begin?: boolean }
+  let chunk: { id?: string; name?: string; state?: string; note?: string; begin?: boolean; conclusion?: string }
   try {
     chunk = JSON.parse(raw)
   } catch {
@@ -3522,7 +3701,35 @@ function readParticipantEnd(
   if (!chunk || chunk.begin === true || !id || !state) {
     return undefined
   }
-  return { id, name: (chunk.name || '').trim(), state, note: (chunk.note || '').trim() }
+  return {
+    id,
+    name: (chunk.name || '').trim(),
+    state,
+    note: (chunk.note || '').trim(),
+    conclusion: (chunk.conclusion || '').trim()
+  }
+}
+
+/**
+ * 从助手事件摘要里读一句话结论。
+ *
+ * <p>只有 {@code {"memberConclusion":"..."}} 才算。旧摘要是截断正文，解析失败就当没有，
+ * 不把正文前几个字当成结论。
+ *
+ * @param summary 事件摘要
+ * @return 一句话；没有时为空串
+ */
+function memberConclusionOf(summary?: string): string {
+  const raw = (summary || '').trim()
+  if (!raw || raw[0] !== '{') {
+    return ''
+  }
+  try {
+    const parsed = JSON.parse(raw) as { memberConclusion?: unknown }
+    return typeof parsed.memberConclusion === 'string' ? parsed.memberConclusion.trim() : ''
+  } catch {
+    return ''
+  }
 }
 
 /** 展示优先用正文，旧数据没有 contentText 时退回短摘要。 */
@@ -3789,7 +3996,38 @@ export function parsePlan(raw?: string): TrialPlanView | undefined {
         seq: Number(item?.seq) || 0,
         title: String(item?.title || ''),
         detail: String(item?.detail || '')
-      }))
+      })),
+      version: Number.isFinite(Number(data.version)) ? Number(data.version) : undefined,
+      members: Array.isArray(data.members)
+        ? data.members.map((item) => ({
+            key: String(item?.key || ''),
+            title: String(item?.title || ''),
+            role: String(item?.role || 'WORK')
+          }))
+        : undefined,
+      gates: Array.isArray(data.gates)
+        ? data.gates.map((item) => ({
+            gateKey: String(item?.gateKey || ''),
+            reworkToKey: String(item?.reworkToKey || ''),
+            maxRounds: Number(item?.maxRounds) || 1,
+            onExhaust: String(item?.onExhaust || 'ACCEPT_CURRENT')
+          }))
+        : undefined,
+      join: data.join && typeof data.join === 'object'
+        ? {
+            policy: String((data.join as TrialPlanJoin).policy || 'WAIT_ALL'),
+            timeoutPolicy: (data.join as TrialPlanJoin).timeoutPolicy,
+            partialPolicy: (data.join as TrialPlanJoin).partialPolicy
+          }
+        : undefined,
+      cursor: data.cursor && typeof data.cursor === 'object'
+        ? {
+            stepIndex: Number((data.cursor as TrialPlanCursor).stepIndex) || 1,
+            currentKey: String((data.cursor as TrialPlanCursor).currentKey || ''),
+            round: Number((data.cursor as TrialPlanCursor).round) || 1,
+            state: String((data.cursor as TrialPlanCursor).state || 'EXECUTING')
+          }
+        : undefined
     }
   } catch {
     return undefined
@@ -3817,7 +4055,11 @@ export function parseStep(raw?: string): TrialStepView | undefined {
       title: String(data.title || ''),
       state: String(data.state || 'FAILED'),
       text: String(data.text || ''),
-      line: typeof data.line === 'string' ? data.line : undefined
+      line: typeof data.line === 'string' ? data.line : undefined,
+      planId: typeof data.planId === 'string' ? data.planId : undefined,
+      memberKey: typeof data.memberKey === 'string' ? data.memberKey : undefined,
+      round: Number.isFinite(Number(data.round)) && data.round !== undefined ? Number(data.round) : undefined,
+      dispatchId: typeof data.dispatchId === 'string' ? data.dispatchId : undefined
     }
   } catch {
     return undefined
@@ -3835,6 +4077,8 @@ export function planStateText(state?: string): string {
   if (state === 'EXECUTING') return '执行中'
   if (state === 'REJECTED') return '已取消'
   if (state === 'DONE') return '已完成'
+  // 用户中断：中性收口，既不写「已完成」也不写「执行失败」
+  if (state === 'CANCELLED') return '已结束'
   return '执行失败'
 }
 
@@ -3866,7 +4110,13 @@ export function upsertPlan(turn: ChatTurn, next: TrialPlanView) {
       state: next.state,
       summary: next.summary,
       // 状态事件刻意不带 steps；只有首次计划才写步骤
-      steps: next.steps.length ? next.steps : existing.plan.steps
+      steps: next.steps.length ? next.steps : existing.plan.steps,
+      // 计划卡是状态快照：新帧缺字段时沿用上一版，避免光标 / 成员被空值冲掉
+      version: next.version ?? existing.plan.version,
+      members: next.members?.length ? next.members : existing.plan.members,
+      gates: next.gates?.length ? next.gates : existing.plan.gates,
+      join: next.join ?? existing.plan.join,
+      cursor: next.cursor ?? existing.plan.cursor
     }
     existing.text = existing.plan.summary || planText(existing.plan)
   } else {
@@ -3874,7 +4124,12 @@ export function upsertPlan(turn: ChatTurn, next: TrialPlanView) {
       planId: next.planId,
       state: next.state,
       summary: next.summary,
-      steps: next.steps
+      steps: next.steps,
+      version: next.version,
+      members: next.members,
+      gates: next.gates,
+      join: next.join,
+      cursor: next.cursor
     }
     turn.blocks.push({ id: nextBlockId(turn), kind: 'plan', text: plan.summary || planText(plan), plan })
   }

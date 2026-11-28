@@ -42,6 +42,14 @@ public class SessionResp {
     /** 工作台会话落定的默认接待方案；调试会话为空 */
     private Long receptionMaId;
     /**
+     * 当前会话所属方案是否打开「本轮计划」。
+     *
+     * <p>前端右栏据此在计划帧到达前就切成「只留计划卡」：只靠 {@code PLAN} 事件判断时，
+     * 新对话刚开跑的一小段仍会露出旧的执行明细 / 链路页签。单 Agent 与未开本轮计划的
+     * 方案恒为 false，右栏明细不受影响。
+     */
+    private Boolean roundPlanEnabled;
+    /**
      * 沿用的线路 route_key（刀3）。
      *
      * <p>只给前端做「当前 chip 是否有效」的比较用；芯片本身只展示候选名，
