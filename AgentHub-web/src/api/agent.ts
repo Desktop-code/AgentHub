@@ -7,7 +7,6 @@ import type { PageResult, Result } from '@/types'
 import type {
   AgentCard,
   AgentDetail,
-  AgentRouteRow,
   AgentSave,
   ModelBind,
   PlatformPrefix,
@@ -155,31 +154,4 @@ export function updateSkillBind(agentId: number, bindId: number, status: number)
 /** 移除 Skill 绑定。 */
 export function deleteSkillBind(agentId: number, bindId: number) {
   return request.delete<Result<null>>(`/api/agent/agents/${agentId}/skill-binds/${bindId}`)
-}
-
-/** 一层子路由。父节点是 REACT 时也可能还有保留行。 */
-export function listRoutes(agentId: number) {
-  return request.get<Result<AgentRouteRow[]>>(`/api/agent/agents/${agentId}/routes`)
-}
-
-/** 添加子 Agent。意图必填；route_key / sort 可空由后端生成。 */
-export function createRoute(
-  agentId: number,
-  data: { childAgentId: number; routeKey?: string; intent: string; sortOrder?: number }
-) {
-  return request.post<Result<AgentRouteRow>>(`/api/agent/agents/${agentId}/routes`, data)
-}
-
-/** 改路由键、意图、排序或启停。空 route_key 由后端补全。 */
-export function updateRoute(
-  agentId: number,
-  routeId: number,
-  data: { routeKey?: string; intent?: string; sortOrder: number; status: number }
-) {
-  return request.put<Result<AgentRouteRow>>(`/api/agent/agents/${agentId}/routes/${routeId}`, data)
-}
-
-/** 移除子路由。父节点必须当前是 ROUTER。 */
-export function deleteRoute(agentId: number, routeId: number) {
-  return request.delete<Result<null>>(`/api/agent/agents/${agentId}/routes/${routeId}`)
 }
