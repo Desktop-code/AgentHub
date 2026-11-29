@@ -65,16 +65,6 @@ export function listMaAsrModels() {
 }
 
 /**
- * 按 ROUTER 反查绑定中的启用方案；没有返回 data=null。
- *
- * @param agentId ROUTER 主键
- * @return 绑定方案或 null
- */
-export function getMaDefByRoot(agentId: number) {
-  return request.get<Result<MaDefRow | null>>(`/api/agent/multi-agents/by-root/${agentId}`)
-}
-
-/**
  * 新建方案。
  *
  * @param data 方案 + 配置 + 候选
