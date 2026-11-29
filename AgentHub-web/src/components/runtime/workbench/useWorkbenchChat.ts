@@ -76,6 +76,7 @@ import {
   resumeTurnOpen,
   stoppedClosure,
   turnProgressing,
+  turnStillWaitingChoice,
   turnsFromEvents,
   upsertPlan,
   upsertStep,
@@ -272,11 +273,13 @@ export function useWorkbenchChat(pageActive: Ref<boolean>) {
        * 这一拍卡片头仍是 RUNNING。只要任一节点在等待，就必须按「回复」发送，
        * 否则输入框会走普通一轮的入口判路由。
        */
+      // 方案停等：只在「这一轮真的还在等」时成立；收口的失败轮不接回复
+      if (turnStillWaitingChoice(turn)) {
+        return true
+      }
+      // 收口（失败 / 中断）的轮不再接任何回复，工作流卡的等待标记同样是历史残留
+      const closed = turn.status === 'error' || turn.phase === 'error'
       const found = blocks.some((block) => {
-        // 方案停在子专家询问处：CHOICE 标了 waiting，下一句是该成员的回复而不是新问题
-        if (block?.kind === 'choice' && block.choice?.waiting === true) {
-          return true
-        }
         if (block?.kind !== 'workflow') {
           return false
         }
@@ -289,7 +292,7 @@ export function useWorkbenchChat(pageActive: Ref<boolean>) {
         return workflowStillWaitingForReply(block.workflow)
       })
       // 只看最近一条助手轮：它没有等待就说明这一轮已收口
-      return found
+      return !closed && found
     }
     return false
   }
@@ -372,10 +375,13 @@ export function useWorkbenchChat(pageActive: Ref<boolean>) {
       if (turn?.role !== 'assistant') {
         continue
       }
-      const found = (Array.isArray(turn.blocks) ? turn.blocks : []).some(
-        (block) => block?.kind === 'choice' && block.choice?.waiting === true
-      )
-      return found ? turn : undefined
+      /*
+       * 只看「这一轮真的还在等」：失败 / 中断收口的轮上可能残留 waiting 的旧选项，
+       * 若仍按等待处理，下一句提问会被当答复发出去——不插用户气泡、正文落进旧卡，
+       * 表现就是「发出后中栏没有用户气泡，只有右上角标题」。判定收在
+       * {@link turnStillWaitingChoice} 里，与「下一句是答复还是新问题」同一口径。
+       */
+      return turnStillWaitingChoice(turn) ? turn : undefined
     }
     return undefined
   }
@@ -1115,6 +1121,22 @@ export function useWorkbenchChat(pageActive: Ref<boolean>) {
        * 表现就是终答落地后「整块闪一下」。点历史会话时不合并（那是另一份时间线）。
        */
       const fresh = turnsFromEvents(events)
+      /*
+       * 回放里的提问条数少于本地这一轮已有的用户行：说明事件接口还读不到刚落库的这几句
+       * （会话刚建好、流才开头；或本轮刚收尾、事件落后一拍）。
+       * 此刻拿回放拍平会把问题气泡冲掉，表现就是只剩页头标题、中栏第一项直接是助手卡。
+       *
+       * 判定用 {@code mergeKeys}（本轮收尾对齐）而不是 {@code sending}：
+       * 收尾后输入已放开、sending 已翻假，但回放仍可能落后，用户气泡同样不能被拍平。
+       * 点历史会话（mergeKeys=false）仍按回放结果整表替换，不会串上一会话的内容。
+       */
+      const localAsks = turns.value.filter((turn) => turn.role === 'user').length
+      const replayAsks = fresh.filter((turn) => turn.role === 'user').length
+      const replayLostAsk = mergeKeys && localAsks > 0 && replayAsks < localAsks
+      if (replayLostAsk) {
+        sessionLoading.value = false
+        return
+      }
       turns.value = mergeKeys ? mergeTurnsAfterRun(turns.value, fresh) : fresh
       clearSnapshot(id)
       dropLive(id)
@@ -1684,6 +1706,14 @@ export function useWorkbenchChat(pageActive: Ref<boolean>) {
         // 入口身份落到轮上：入口判定的推理按 id 认领，避免被决策行 / 说明行挡在后面时丢掉
         if (participant.kind === 'gateway' && participant.id) {
           live.entryParticipantId = participant.id.trim()
+          /*
+           * 入口名同时记下：虚拟根试跑时方案自己就是入口，协调人卡片标题只能靠这一帧；
+           * 主页对话的入口名是「智能网关」，投影会先比对入口 id 与计划所属方案，不会误用。
+           */
+          const entryName = (participant.name || '').trim()
+          if (entryName) {
+            live.entryParticipantName = entryName
+          }
         }
         const nextId = (participant.id || '').trim()
         const samePerson = !!nextId && nextId === state.activeParticipantId
@@ -1712,7 +1742,11 @@ export function useWorkbenchChat(pageActive: Ref<boolean>) {
         touchSnapshot()
       },
       onReasoning: (text) => {
-        appendText(live, 'reasoning', text, state.activeParticipantId, state.activeParticipantName)
+        // 思考带身份帧：主纠错的判定思考回放后要能挂回那条短交接
+        appendText(live, 'reasoning', text, state.activeParticipantId, state.activeParticipantName, undefined, {
+          participantKind: state.activeKind,
+          participantDepth: state.activeDepth
+        })
         touchSnapshot()
       },
       onVision: (text) => {
@@ -1753,7 +1787,12 @@ export function useWorkbenchChat(pageActive: Ref<boolean>) {
             seq: step.seq,
             title: step.title,
             detail: step.detail || ''
-          }))
+          })),
+          version: plan.version,
+          members: plan.members,
+          gates: plan.gates,
+          join: plan.join,
+          cursor: plan.cursor
         })
         touchSnapshot()
       },
@@ -1764,7 +1803,11 @@ export function useWorkbenchChat(pageActive: Ref<boolean>) {
           title: step.title,
           state: step.state,
           text: step.text || '',
-          line: step.line
+          line: step.line,
+          planId: step.planId,
+          memberKey: step.memberKey,
+          round: step.round,
+          dispatchId: step.dispatchId
         })
         touchSnapshot()
       },
@@ -2519,11 +2562,22 @@ export function useWorkbenchChat(pageActive: Ref<boolean>) {
       bindLiveTurns(id, turns.value)
       return
     }
-    turns.value = turnsFromEvents(events)
-    if (live || turnStillOpen(events, live)) {
-      turns.value = markLiveTail(turns.value, events)
+    const rebuilt = turnsFromEvents(events)
+    /*
+     * 回放少掉了本地已经出现的用户提问（本轮 user 行还没落库 / 事件接口落后一拍）：
+     * 整表替换就会把中栏已经画出来的问答气泡拍掉，只剩助手卡。
+     * 这一拍保留本地时间线（它已有用户气泡与本轮流式内容），元数据照常同步，
+     * 等下一拍回放补齐后再对齐。
+     */
+    const localAsks = turns.value.filter((turn) => turn.role === 'user').length
+    const rebuiltAsks = rebuilt.filter((turn) => turn.role === 'user').length
+    if (rebuiltAsks >= localAsks || !localAsks) {
+      turns.value = rebuilt
+      if (live || turnStillOpen(events, live)) {
+        turns.value = markLiveTail(turns.value, events)
+      }
+      bindLiveTurns(id, turns.value)
     }
-    bindLiveTurns(id, turns.value)
     syncSessionFromEvents(events)
   }
 
@@ -2943,7 +2997,16 @@ export function useWorkbenchChat(pageActive: Ref<boolean>) {
       }
       // 离开期间服务端已经跑完：对齐终态，不再挂轮询
       if (events.length) {
-        turns.value = mergeTurnsAfterRun(turns.value, turnsFromEvents(events))
+        const rebuilt = turnsFromEvents(events)
+        /*
+         * 回放没带上本轮提问（user 行落后）：不许用它覆盖本地，否则用户气泡会消失。
+         * 这条只在「回放不比本地少提问」时才对齐，其余情况保留本地时间线。
+         */
+        const localAsks = turns.value.filter((turn) => turn.role === 'user').length
+        const rebuiltAsks = rebuilt.filter((turn) => turn.role === 'user').length
+        if (!localAsks || rebuiltAsks >= localAsks) {
+          turns.value = mergeTurnsAfterRun(turns.value, rebuilt)
+        }
       } else {
         for (const turn of turns.value) {
           if (turn.role === 'assistant' && turn.status === 'streaming') {

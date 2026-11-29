@@ -3,8 +3,10 @@ package com.agenthub.runtime.domain.model;
 import lombok.Data;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -64,6 +66,29 @@ public class MaPauseSnapshot {
     private String judgeReasoning;
     /** 多意图决策块（机器 JSON）；与普通轮同口径，续跑不重复 */
     private String decisionBlock;
+    /** 方案本轮计划 id；空表示这次停等来自未开启本轮计划的旧运行 */
+    private String maPlanId;
+    /** 方案本轮计划版本；续跑沿用同一张计划卡 */
+    private int maPlanVersion = 1;
+    /**
+     * 本轮「主及时纠错」的生效值；停等时锁定，续跑即使方案配置被改也按这一份恢复。
+     * 默认 false，旧等待行 / 未配置方案按关闭处理。
+     */
+    private boolean maMainCorrection;
+    /** 本轮各闸门已发生的回修轮次；续跑恢复上限计数，避免到顶后又能自动打回 */
+    private Map<String, Integer> gateReworks = new LinkedHashMap<>();
+    /** 本轮各成员已被主及时纠错交回的次数；与闸门回修分开计数，续跑同样恢复 */
+    private Map<String, Integer> mainReworks = new LinkedHashMap<>();
+    /**
+     * 本轮各闸门因缺结构化结论已重新检查的次数；与回修次数分开。
+     * 落库时与 mainReworks 合写进同一 JSON 列（键前缀 {@code miss::}），避免再加列。
+     */
+    private Map<String, Integer> gateMissingRetries = new LinkedHashMap<>();
+    /**
+     * 本轮已锁定的闸门声明；停等时写入，续跑按这一份恢复。
+     * 不因某位已完成成员停用而清空；老等待行缺此字段时为空表。
+     */
+    private List<MaPlanGate> planGates = new ArrayList<>();
 
     /** 防御性归一：null 列表 / 集合 → 空容器。反序列化与装配都走这里。 */
     public MaPauseSnapshot() {
@@ -72,6 +97,7 @@ public class MaPauseSnapshot {
         skipped = new ArrayList<>();
         preWrittenKeys = new LinkedHashSet<>();
         writtenKeys = new LinkedHashSet<>();
+        planGates = new ArrayList<>();
     }
 
     /**

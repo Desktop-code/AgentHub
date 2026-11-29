@@ -24,8 +24,11 @@ import com.agenthub.runtime.domain.model.WorkflowRunSpec;
  * @param agent          子 Agent 定义（启用状态与运行模式已校验）；非 Agent 候选为只读外壳
  * @param maTarget       目标方案执行来源；其它候选为 null
  * @param workflowTarget 目标工作流执行来源；其它候选为 null
+ * @param gate           是否显式标记为闸门（{@code ma_candidate.is_gate=1}）；
+ *                       null / FALSE 表示未打标，闸门判定回落到名称 / 简介关键词
  */
-public record Candidate(AgentRoute route, AgentDef agent, MaRunSpec maTarget, WorkflowRunSpec workflowTarget) {
+public record Candidate(AgentRoute route, AgentDef agent, MaRunSpec maTarget, WorkflowRunSpec workflowTarget,
+                        Boolean gate) {
 
     /**
      * 普通候选（子 Agent）。
@@ -34,7 +37,7 @@ public record Candidate(AgentRoute route, AgentDef agent, MaRunSpec maTarget, Wo
      * @param agent 子 Agent 定义
      */
     public Candidate(AgentRoute route, AgentDef agent) {
-        this(route, agent, null, null);
+        this(route, agent, null, null, null);
     }
 
     /**
@@ -45,7 +48,19 @@ public record Candidate(AgentRoute route, AgentDef agent, MaRunSpec maTarget, Wo
      * @param maTarget 目标方案执行来源
      */
     public Candidate(AgentRoute route, AgentDef agent, MaRunSpec maTarget) {
-        this(route, agent, maTarget, null);
+        this(route, agent, maTarget, null, null);
+    }
+
+    /**
+     * 兼容四参构造：不显式打闸门标记，判定按名称 / 简介兜底。
+     *
+     * @param route          子路由行
+     * @param agent          子 Agent 定义
+     * @param maTarget       目标方案执行来源
+     * @param workflowTarget 目标工作流执行来源
+     */
+    public Candidate(AgentRoute route, AgentDef agent, MaRunSpec maTarget, WorkflowRunSpec workflowTarget) {
+        this(route, agent, maTarget, workflowTarget, null);
     }
 
     /**

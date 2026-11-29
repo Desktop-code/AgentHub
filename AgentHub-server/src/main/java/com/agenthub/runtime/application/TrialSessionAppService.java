@@ -286,21 +286,19 @@ public class TrialSessionAppService {
              * 不封口的话刷新时仍会把最后一张 RUNNING 快照画成运行中、并重新进入续订。
              * 快照里已出现的过程与工作流进度保留，只把进行态改成中断终态。
              *
-             * 只对工作台正式对话封口：管理端运行 / 多智能体运行共用同一套取消与快照，
-             * 本刀不改变那些入口的现有回放口径；它们仍走原来的「中断写 error」收口。
+             * 工作台对话与 MA 调试 / 方案运行页共用同一套取消：用户点停止后页面行为必须一致，
+             * 否则同一个中断在一处显示已结束、另一处刷新后又转起来。
              */
-            if (EntryChannel.WORKBENCH.name().equals(session.getEntryChannel())) {
-                // 先把 trace / 步骤收成 CANCELLED：明细里残留的 RUNNING 会让用户以为还在执行。
-                // 执行线程稍后收口时 finishIfRunning 不会把已取消的 trace 再改回其它终态。
-                try {
-                    obs.cancel(id);
-                } catch (RuntimeException ex) {
-                    // 埋点是旁路：收不回也不能把一次已经生效的停止改成失败
-                    log.warn("停止时取消 trace 失败 sessionId={} type={}",
-                            id, ex.getClass().getSimpleName());
-                }
-                live.sealCancelled(id);
+            // 先把 trace / 步骤收成 CANCELLED：明细里残留的 RUNNING 会让用户以为还在执行。
+            // 执行线程稍后收口时 finishIfRunning 不会把已取消的 trace 再改回其它终态。
+            try {
+                obs.cancel(id);
+            } catch (RuntimeException ex) {
+                // 埋点是旁路：收不回也不能把一次已经生效的停止改成失败
+                log.warn("停止时取消 trace 失败 sessionId={} type={}",
+                        id, ex.getClass().getSimpleName());
             }
+            live.sealCancelled(id);
             operLogWriter.write("runtime", "cancel", "agent_run_session", String.valueOf(id),
                     "中断运行 " + id + (stoppedRuns > 0 ? "，已取消工作流 " + stoppedRuns + " 个" : ""));
             return lifecycle.respOf(id);
@@ -317,14 +315,12 @@ public class TrialSessionAppService {
                     id, ex.getClass().getSimpleName(), ex.getMessage());
         }
         /*
-         * 请求线程已不在时也要把工作台这一轮的内存快照封成终态：
+         * 请求线程已不在时也要把这一轮的内存快照封成终态：
          * 执行线程可能已经不登记 ReAct，但快照里最后一张工作流卡仍是 RUNNING；
          * 刷新后会先按运行中出站。trace / 步骤由 TrialSessionCloser.cancel 统一收口，
-         * 这里只补工作台快照，保持其它入口口径不变。
+         * 这里补快照，工作台与 MA 调试 / 方案运行页同一口径。
          */
-        if (EntryChannel.WORKBENCH.name().equals(session.getEntryChannel())) {
-            live.sealCancelled(id);
-        }
+        live.sealCancelled(id);
         // 取消即放弃待批准计划，避免之后还能批到一个已作废的会话上
         pendingPlans.drop(id);
         // 兜底清理可能残留的子计划待批与批准槽（根取消后不得再有线程等在那里）

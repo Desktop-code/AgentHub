@@ -30,6 +30,13 @@ public class MaCandidateEntity {
     private String intentDesc;
     private Integer sortNo;
     private Integer enabled;
+    /**
+     * 是否显式标记为闸门：1=是，0=未打标。
+     *
+     * <p>库列 {@code is_gate} 为 {@code tinyint(4) NOT NULL DEFAULT 0}：老数据一律 0，
+     * 判定层对 0 走名称 / 简介关键词兜底，不打标也不会改变既有方案的行为。
+     */
+    private Integer isGate;
     private LocalDateTime createTime;
     private LocalDateTime updateTime;
 }

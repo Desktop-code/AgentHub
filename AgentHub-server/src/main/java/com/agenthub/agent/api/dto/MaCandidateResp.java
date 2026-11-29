@@ -57,4 +57,6 @@ public class MaCandidateResp {
     private boolean intentDescMissing;
     private Integer sortNo;
     private Integer enabled;
+    /** 1=显式闸门成员（交付后按序上场验收），0=未打标、按名称 / 简介关键词兜底 */
+    private Integer isGate;
 }

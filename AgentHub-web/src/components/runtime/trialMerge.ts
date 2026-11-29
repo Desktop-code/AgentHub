@@ -71,6 +71,8 @@ function adoptTurnIdentity(fresh: ChatTurn, previous: ChatTurn): ChatTurn {
     startTime: previous.startTime || fresh.startTime,
     // 这些字段只有流式路径知道（历史回放拿不到），缺失时沿用本地
     entryParticipantId: fresh.entryParticipantId || previous.entryParticipantId,
+    // 入口名与 id 同一帧：回放没写时沿用流式那一份，协调人标题不会在收尾时掉回空白
+    entryParticipantName: fresh.entryParticipantName || previous.entryParticipantName,
     continuation: fresh.continuation ?? previous.continuation,
     planPending: fresh.planPending ?? previous.planPending,
     planId: fresh.planId || previous.planId

@@ -12,6 +12,8 @@ import com.agenthub.runtime.domain.model.TrialTurn;
 import com.agenthub.runtime.domain.service.CauseDigest;
 import com.agenthub.runtime.domain.service.ChoiceCaptureHolder;
 import com.agenthub.runtime.domain.service.FactKeyCanonicalizer;
+import com.agenthub.runtime.domain.service.GateResultCaptureHolder;
+import com.agenthub.runtime.domain.service.MemberConclusionCaptureHolder;
 import com.agenthub.runtime.domain.service.LimitHitReasons;
 import com.agenthub.runtime.domain.service.ModelCallErrors;
 import com.agenthub.runtime.domain.service.RequiredToolArgs;
@@ -230,6 +232,21 @@ public class ReActTrialExecutor {
         if (plan.isChoiceEnabled()) {
             toolkit = ChoiceAgentTool.install(toolkit, ChoiceCaptureHolder.current());
         }
+        /*
+         * 闸门结论工具：只在串行链运行检查角色时开启。与选项工具同样放在所有业务包装之后，
+         * 不占工具配额、不进熔断、不出现在时间线。采集槽由串行链在线程上开好，
+         * 工具实例持有同一引用；取不到槽时不安装，后续按「没给结构化结果」停等。
+         */
+        if (plan.isGateResultEnabled()) {
+            toolkit = GateResultAgentTool.install(toolkit, GateResultCaptureHolder.current());
+        }
+        /*
+         * 设计 / 实现的一句话结论：只在串行计划点名这些成员时安装。
+         * 与闸门工具一样放在业务包装之后，不占配额、不进时间线。单 Agent 不装。
+         */
+        if (plan.isMemberConclusionEnabled()) {
+            toolkit = MemberConclusionAgentTool.install(toolkit, MemberConclusionCaptureHolder.current());
+        }
         Model model = new LimitingModel(
                 models.open(MeterScope.console(plan.getAgentId(), plan.getModelInstanceId(), sessionId, userId)),
                 budget);
@@ -244,6 +261,14 @@ public class ReActTrialExecutor {
         if (scratch != null) {
             // 平台前缀与锁定段已在上方校验过；共享草稿段只追加在工具目录之后，不改受保护前缀
             prompt = prompt + MaScratchTool.promptSection();
+        }
+        if (plan.isGateResultEnabled()) {
+            // 闸门说明只追加在本成员本轮末尾，不改受保护前缀；单 Agent / 工作流不会走到这里
+            prompt = prompt + GateResultAgentTool.promptSection();
+        }
+        if (plan.isMemberConclusionEnabled()) {
+            // 结论字段说明只追加给设计 / 实现；单 Agent 与询问成员看不到这段
+            prompt = prompt + MemberConclusionAgentTool.promptSection();
         }
         // RAG 检索工具只能从上下文取 Agent：@Tool 方法签名里没有 agentId。
         // 必须在 finally 清掉，否则线程池会把上一个 Agent 的身份带到下一次试跑（跨库串数据）。
@@ -467,6 +492,45 @@ public class ReActTrialExecutor {
                         TrialProgress progress) {
         StreamedAnswer answer = oneShotStreamed(scope, "trial-router", prompt, userText, limits,
                 "父模型判定超时", "路由判定失败", thinkingOnly(progress));
+        return answer.text();
+    }
+
+    /**
+     * 方案主「主及时纠错」的一次结构化判断：单轮、不挂工具，思考可收给调用方。
+     *
+     * <p>与 {@link #judge} 的差别只在出口：判定模型的正文是机器 JSON，调用方不应把它
+     * 流进对话；这里把 {@code progress} 原样交给单轮采集器，由调用方传入一个只收
+     * {@code reasoning} 的出口。思考仍来自模型真实的 ThinkingBlock，不补假文案。
+     *
+     * @param scope    方案主模型 / 会话
+     * @param prompt   判定系统提示（含 JSON 契约）
+     * @param userText 任务 + 交卷正文（已截断）
+     * @param limits   本次判定上限（1 次 LLM、不挂工具）
+     * @param progress 只收思考的出口；可空
+     * @return 模型原文；超时或失败时抛 {@link TrialFailure}
+     */
+    public String evaluate(MeterScope scope, String prompt, String userText, EffectiveLimits limits,
+                           TrialProgress progress) {
+        StreamedAnswer answer = oneShotStreamed(scope, "trial-ma-main-correction", prompt, userText, limits,
+                "方案主判定超时", "方案主判定失败", progress);
+        return answer.text();
+    }
+
+    /**
+     * 等待卡「停 / 答」判定：单轮、不挂工具，正文是机器 JSON，不流进对话。
+     *
+     * <p>与 {@link #evaluate} 同一条单轮出站能力，只换内部用途标记；不新增模型槽位。
+     * 失败 / 超时由调用方按「继续」降级，不能打断主链。
+     *
+     * @param scope    方案模型 / 会话
+     * @param prompt   判定系统提示（含 JSON 契约）
+     * @param userText 当前问题 + 可选项 + 用户原话
+     * @param limits   本次判定上限（1 次 LLM、不挂工具）
+     * @return 模型原文；超时或失败时抛 {@link TrialFailure}
+     */
+    public String evaluateWaitStop(MeterScope scope, String prompt, String userText, EffectiveLimits limits) {
+        StreamedAnswer answer = oneShotStreamed(scope, "trial-ma-wait-stop", prompt, userText, limits,
+                "等待卡回复判定超时", "等待卡回复判定失败", null);
         return answer.text();
     }
 

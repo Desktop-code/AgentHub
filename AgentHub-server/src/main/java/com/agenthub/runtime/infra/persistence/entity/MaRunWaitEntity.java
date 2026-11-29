@@ -73,6 +73,21 @@ public class MaRunWaitEntity {
     private String judgeReasoning;
     /** 多意图决策块机器 JSON（与普通轮同口径） */
     private String decisionBlock;
+    /** 方案本轮计划 id；空表示这次停等来自未开启计划的旧运行 */
+    private String maPlanId;
+    /** 方案本轮计划版本；续跑沿用同一张计划卡 */
+    private Integer maPlanVersion;
+    /** 本轮「主及时纠错」生效值；续跑锁定，0＝关闭 */
+    private Integer maMainCorrection;
+    /**
+     * 本轮各成员已被主及时纠错交回的次数 JSON（与闸门回修分开计数）。
+     * 同列用 {@code miss::} 前缀夹带缺结论重试次数，避免再加列。
+     */
+    private String mainReworksJson;
+    /** 本轮各闸门已发生的回修轮次 JSON；续跑恢复打回上限，老行缺列视为空表 */
+    private String gateReworksJson;
+    /** 本轮已锁定的闸门声明 JSON；续跑按快照恢复，不从当前候选重算 */
+    private String planGatesJson;
     /** WAITING / DONE / CANCELLED */
     private String state;
     private LocalDateTime createTime;

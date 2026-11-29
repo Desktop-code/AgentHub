@@ -56,4 +56,11 @@ public final class ChoiceCapture {
     public AgentChoice choice() {
         return choice;
     }
+
+    /**
+     * 清掉残留选项：闸门补课 / 复检开始前调用，避免把上一轮的选项误判成本轮发问。
+     */
+    public void clear() {
+        this.choice = null;
+    }
 }

@@ -9,6 +9,10 @@ import type {
   TrialAgent,
   TrialEvent,
   TrialMessageResult,
+  TrialPlanCursor,
+  TrialPlanGate,
+  TrialPlanJoin,
+  TrialPlanMember,
   TrialPlanView,
   TrialPreprocessView,
   TrialSession
@@ -143,6 +147,12 @@ export interface TrialPlanChunk {
   state: string
   summary?: string
   steps?: { seq: number; title: string; detail: string }[]
+  /** 业务方案本轮计划：与 PLAN 事件正文同名字段 */
+  version?: number
+  members?: TrialPlanMember[]
+  gates?: TrialPlanGate[]
+  join?: TrialPlanJoin
+  cursor?: TrialPlanCursor
 }
 
 export interface TrialStepChunk {
@@ -151,6 +161,10 @@ export interface TrialStepChunk {
   state: string
   text?: string
   line?: string
+  planId?: string
+  memberKey?: string
+  round?: number
+  dispatchId?: string
 }
 
 /**
@@ -230,6 +244,8 @@ export interface TrialParticipantChunk {
   state?: string
   /** 终态说明（已脱敏）；done 且正文已流出时为空 */
   note?: string
+  /** 收口后的一句话结论；没有这个字段时不写 */
+  conclusion?: string
 }
 
 /**

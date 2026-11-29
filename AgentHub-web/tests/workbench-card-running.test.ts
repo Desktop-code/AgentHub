@@ -186,19 +186,19 @@ test('卡片已收口且无其它信号 → 恢复发送', () => {
   assert.deepEqual(composerButtons(activity), { stop: false, send: true })
 })
 
-test('真在等用户回复（cardRunning 为假）→ 停止与发送同现，答复照常能发', () => {
+test('真在等用户回复（cardRunning 为假）→ 只留发送，这一轮已经停下', () => {
   const activity = { sending: false, waitingReply: true, resuming: false, cardRunning: false }
-  assert.equal(runStoppable(activity), true)
   assert.equal(runBlocksSending(activity), false, '等待回复时那句就是答复，必须能发出去')
-  assert.deepEqual(composerButtons(activity), { stop: true, send: true })
+  assert.deepEqual(composerButtons(activity), { stop: false, send: true },
+    '执行中只留暂停，等待回复是已经停下的一拍，只留发送；两颗按钮永不并排')
 })
 
-test('卡片在跑 + 同时也在等回复 → 仍以「等待回复」为准（发送保留）', () => {
+test('卡片在跑 + 同时也在等回复 → 只留发送（最内层子专家在等，没有可中断的本轮）', () => {
   // waitingReply 为真时 cardRunning 通常也是假（workflowStillWaitingForReply 已排除），
   // 但嵌套方案里可能出现「方案在等某位子专家回答、另一个子工作流仍在跑」；
-  // 这一拍发送必须可用，不能被卡片信号拦掉。
+  // 这一拍发送必须可用，不能被卡片信号拦掉，也不能再摆一颗暂停与它并排。
   const activity = { sending: false, waitingReply: true, resuming: false, cardRunning: true }
-  assert.deepEqual(composerButtons(activity), { stop: true, send: true })
+  assert.deepEqual(composerButtons(activity), { stop: false, send: true })
 })
 
 test('等回复的同时整轮仍在流式（sender 未收尾）→ 发送仍被拦', () => {

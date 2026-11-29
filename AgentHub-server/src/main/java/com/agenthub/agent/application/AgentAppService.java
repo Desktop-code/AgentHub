@@ -656,6 +656,10 @@ public class AgentAppService {
             config.setMaCriticAgentId(req.getMaCriticAgentId());
             // 竞争选优策略：只落配置，是否生效由执行侧按模板判断
             config.setCompeteStrategy(req.getCompeteStrategy());
+            // 本轮计划开关：Agent 侧同样保存，方案根执行时按模板读取
+            config.setMaRoundPlanEnabled(req.getMaRoundPlanEnabled());
+            // 主及时纠错：单 Agent 不读该开关，仅保持配置结构一致、回显不丢
+            config.setMaTimelyCorrection(req.getMaTimelyCorrection());
         }
         return AgentRuntimeConfig.toStorageJson(config, runMode);
     }
@@ -729,6 +733,9 @@ public class AgentAppService {
         resp.setMaJudgeModelInstanceId(config.getMaJudgeModelInstanceId());
         resp.setMaJudgeModel(config.getMaJudgeModel());
         resp.setCompeteStrategy(config.competeStrategyOrDefault());
+        resp.setMaRoundPlanEnabled(config.maRoundPlanOn());
+        // 单 Agent 不执行主及时纠错，但配置结构保持一致，前端回显不报缺字段
+        resp.setMaTimelyCorrection(config.maTimelyCorrectionOn());
         return resp;
     }
 

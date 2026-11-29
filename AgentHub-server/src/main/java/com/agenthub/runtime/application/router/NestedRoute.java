@@ -1,5 +1,6 @@
 package com.agenthub.runtime.application.router;
 
+import com.agenthub.runtime.domain.model.MaMainNote;
 import com.agenthub.runtime.domain.model.ParticipantView;
 import com.agenthub.runtime.domain.model.TrialTurn;
 
@@ -18,8 +19,10 @@ import com.agenthub.runtime.domain.model.TrialTurn;
  * @param turn        该子在目标方案里的执行结果；失败 / 跳过时可空
  * @param error       失败摘要；成功为 null
  * @param participant 开跑时的身份（与 SSE begin 同一份）；未开跑为 null
+ * @param mainNote    主及时纠错的短交接 + 判定思考；写在这一跳之后、下一跳 begin 之前
  */
-public record NestedRoute(String routeLine, TrialTurn turn, String error, ParticipantView participant) {
+public record NestedRoute(String routeLine, TrialTurn turn, String error, ParticipantView participant,
+                          MaMainNote mainNote) {
 
     /**
      * 兼容构造：没有身份时只带路由行与结果。
@@ -29,6 +32,6 @@ public record NestedRoute(String routeLine, TrialTurn turn, String error, Partic
      * @param error     失败摘要
      */
     public NestedRoute(String routeLine, TrialTurn turn, String error) {
-        this(routeLine, turn, error, null);
+        this(routeLine, turn, error, null, null);
     }
 }

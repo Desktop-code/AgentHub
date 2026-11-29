@@ -46,6 +46,23 @@ class FixedSequenceContextTest {
         assertTrue(text.contains("第一步答案"), text);
     }
 
+    /**
+     * 交接契约：只传状态、成文结论与产物文件名；工具原始日志 / 思考过程不进入下一手。
+     */
+    @Test
+    void handoffCarriesConclusionArtifactsButNoRawToolLogs() {
+        String text = FixedSequenceContext.render("子问B", List.of(
+                new FixedSequenceContext.PriorStep("游戏实现", "已完成可玩版本", false,
+                        List.of("game.html", "score.json"))));
+        assertTrue(text.contains("｜完成"), text);
+        assertTrue(text.contains("结论：已完成可玩版本"), text);
+        assertTrue(text.contains("产物：game.html、score.json"), text);
+        // 证据说明必须明确排除工具原始日志，避免下游把日志当事实再复述
+        assertTrue(text.contains("工具原始日志不进入交接"), text);
+        assertFalse(text.contains("tool"), text);
+        assertFalse(text.contains("\"arguments\""), text);
+    }
+
     @Test
     void singleStepAnswerIsTruncated() {
         String longAnswer = "甲".repeat(FixedSequenceContext.SINGLE_STEP_LIMIT + 500);

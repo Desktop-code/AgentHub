@@ -1,0 +1,1355 @@
+/**
+ * 方案本轮计划的对话投影：轻量进度 / 署名消息 / 方案主短交接 / 回执归属。
+ * 所属域：runtime（前端展示）。
+ *
+ * 覆盖：进度只有名单、成员各一条署名消息、回执跟询问者、交接机械生成、
+ * 单 Agent P&E 不受影响、两页共用同一份投影。
+ *
+ * 运行（在 AgentHub-web 目录）：
+ *   node --experimental-strip-types --test tests/ma-round-conversation.test.ts
+ */
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import type { AssistantBlock, ChatTurn, TrialPlanView } from '../src/types/runtime.ts'
+import {
+  buildMaRoundConversation,
+  type MaRoundConversation
+} from '../src/components/runtime/ma/maRoundConversation.ts'
+import { buildMaEntrySegment } from '../src/components/runtime/ma/maEntrySegment.ts'
+import { buildChatRows } from '../src/components/runtime/chatRowModel.ts'
+import { answerClampOf, showsThoughtToggle, tableFoldedByDefault } from '../src/components/runtime/workbench/workbenchContentBox.ts'
+import { memberAnswerView, settledExpandAction } from '../src/components/runtime/workbench/chat/memberAnswerView.ts'
+import {
+  appendParticipantBegin,
+  appendParticipantEnd,
+  appendRoute,
+  appendText,
+  assistantTurn as liveTurn,
+  turnsFromEvents
+} from '../src/components/runtime/trialMessages.ts'
+
+/** 前端工程根目录：源码契约断言读同一份仓内文件 */
+const WEB_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+
+/**
+ * 读仓内源文件文本。
+ *
+ * @param rel 相对 AgentHub-web 的路径
+ * @return 文件全文
+ */
+function readSrc(rel: string): string {
+  return readFileSync(join(WEB_ROOT, rel), 'utf8')
+}
+
+/**
+ * 造一个助手块；只填用例关心的字段。
+ *
+ * @param patch 覆盖项
+ * @return 完整助手块
+ */
+function block(patch: Partial<AssistantBlock>): AssistantBlock {
+  return { kind: 'assistant', text: '', ...patch }
+}
+
+/**
+ * 三位成员的本轮计划（已全部完成）。
+ *
+ * @param overrides 覆盖项
+ * @return 计划视图
+ */
+function threeMemberPlan(overrides: Partial<TrialPlanView> = {}): TrialPlanView {
+  return {
+    planId: 'ma-plan-740',
+    state: 'DONE',
+    version: 1,
+    summary: '计划共 3 步 · 已完成',
+    members: [
+      { key: 'game_ask_language', title: '询问实现语言', role: 'WORK' },
+      { key: 'game_play_design', title: '游戏玩法设计', role: 'WORK' },
+      { key: 'game_implement', title: '游戏实现', role: 'WORK' }
+    ],
+    steps: [
+      { seq: 1, title: '询问实现语言', detail: '确认实现语言' },
+      { seq: 2, title: '游戏玩法设计', detail: '输出玩法方案' },
+      { seq: 3, title: '游戏实现', detail: '按所选语言写代码' }
+    ],
+    cursor: { stepIndex: 3, currentKey: 'game_implement', round: 1, state: 'DONE' },
+    ...overrides
+  }
+}
+
+/**
+ * 一整轮「问 → 询问 → 点选回执 → 设计 → 实现」的助手块。
+ *
+ * @return 按事件顺序排列的块
+ */
+function roundBlocks(): AssistantBlock[] {
+  return [
+    // 方案外壳身份：短交接署这个名字，不虚构新角色
+    block({ kind: 'route', text: '路由到 游戏研发团队', participantName: '游戏研发团队', participantKind: 'scheme' }),
+    block({ kind: 'route', text: '路由后串行 1/3 · 询问实现语言（game_ask_language）', participantName: '询问实现语言' }),
+    block({ kind: 'reasoning', text: '先确认用户想用哪种语言，避免实现方向跑偏。', participantName: '询问实现语言' }),
+    block({ kind: 'assistant', text: '希望用哪种语言实现？', participantName: '询问实现语言' }),
+    block({
+      kind: 'choice',
+      text: '',
+      participantName: '询问实现语言',
+      choice: {
+        question: '希望用哪种语言实现？',
+        options: [],
+        reply: 'HTML/CSS/JavaScript 单页',
+        waiting: false
+      }
+    }),
+    block({ kind: 'route', text: '路由后串行 2/3 · 游戏玩法设计（game_play_design）', participantName: '游戏玩法设计' }),
+    block({ kind: 'reasoning', text: '把井字棋的玩法与验收标准写清楚。', participantName: '游戏玩法设计' }),
+    block({ kind: 'assistant', text: '## 验收标准\n\n- 3×3 棋盘\n- 双方轮流', participantName: '游戏玩法设计' }),
+    block({ kind: 'route', text: '路由后串行 3/3 · 游戏实现（game_implement）', participantName: '游戏实现' }),
+    block({ kind: 'reasoning', text: '按单页 HTML 输出可运行的井字棋。', participantName: '游戏实现' }),
+    block({
+      kind: 'tool',
+      text: 'workspaceWriteFile',
+      detail: '{"path":"tic-tac-toe.html"}',
+      toolName: 'workspaceWriteFile',
+      toolState: 'done',
+      participantName: '游戏实现'
+    }),
+    block({ kind: 'assistant', text: '<!DOCTYPE html>\n<html lang="zh-CN"><body>井字棋</body></html>', participantName: '游戏实现' }),
+    block({
+      kind: 'file',
+      text: 'tic-tac-toe.html',
+      participantName: '游戏实现',
+      file: { fileName: 'tic-tac-toe.html', size: 8600, downloadUrl: '/f/1' }
+    })
+  ]
+}
+
+/**
+ * 造一轮已完成的助手消息。
+ *
+ * @param blocks 块列表
+ * @return 助手轮
+ */
+function assistantTurn(blocks: AssistantBlock[]): ChatTurn {
+  return {
+    key: 'a-740',
+    role: 'assistant',
+    text: '',
+    blocks,
+    phase: 'done',
+    status: 'done',
+    startTime: 0
+  }
+}
+
+/**
+ * 构建用例里的完整投影。
+ *
+ * @param plan 计划；缺省用三位成员计划
+ * @return 对话投影
+ */
+function conversationOf(plan: TrialPlanView = threeMemberPlan()): MaRoundConversation {
+  const result = buildMaRoundConversation({ turn: assistantTurn(roundBlocks()), plan })
+  assert.ok(result, '方案计划轮次应产出对话投影')
+  return result
+}
+
+test('问题下只有一行名单进度：三步齐全、完成打勾，没有执行计划大卡', () => {
+  const conversation = conversationOf()
+  assert.deepEqual(conversation.progress.map((step) => step.title),
+    ['询问实现语言', '游戏玩法设计', '游戏实现'], '进度行直接吃计划的成员顺序')
+  assert.deepEqual(conversation.progress.map((step) => step.state), ['done', 'done', 'done'],
+    '计划完成后三步都应打勾')
+  assert.deepEqual(conversation.progress.map((step) => step.seq), [1, 2, 3])
+  assert.equal(conversation.planId, 'ma-plan-740')
+  // 对话里只有成员发言与方案主交接，不出现路由 / 命中 / 派发卡片
+  assert.deepEqual(
+    [...new Set(conversation.messages.map((message) => message.kind))].sort(),
+    ['handoff', 'member']
+  )
+})
+
+test('进度随同一 planId 原位推进：当前步高亮、后续置灰，不新增第二条计划', () => {
+  const plan = threeMemberPlan({
+    state: 'EXECUTING',
+    cursor: { stepIndex: 2, currentKey: 'game_play_design', round: 1, state: 'EXECUTING' }
+  })
+  // 光标停在第 2 步：实现者还没上场，块也只到设计者为止
+  const conversation = buildMaRoundConversation({
+    turn: assistantTurn(roundBlocks().slice(0, 8)),
+    plan
+  })
+  assert.ok(conversation)
+  assert.equal(conversation.planId, 'ma-plan-740', '同一 planId 不换身份')
+  assert.deepEqual(conversation.progress.map((step) => step.state), ['done', 'current', 'pending'],
+    '第 1 步完成、第 2 步当前、第 3 步未开始')
+  assert.deepEqual(conversation.messages.map((message) => message.title),
+    ['游戏研发团队', '询问实现语言', '游戏研发团队', '游戏玩法设计'],
+    '开场交接 → 询问者 → 中间交接 → 设计者；还没上场的实现者不出消息')
+})
+
+test('协调人没有方案身份时也不用角色词当标题，主交接块上的本名可以顶上', () => {
+  const plan = threeMemberPlan()
+  const withoutScheme = roundBlocks().filter((item) => item.participantKind !== 'scheme')
+  const missing = buildMaRoundConversation({ turn: assistantTurn(withoutScheme), plan })
+  assert.ok(missing)
+  assert.notEqual(missing.mainName, '方案主')
+  assert.equal(missing.messages.filter((message) => message.title === '方案主').length, 0)
+  const roleWord = buildMaRoundConversation({
+    turn: assistantTurn([
+      block({
+        kind: 'route',
+        text: '路由到 方案主',
+        participantKind: 'scheme',
+        participantName: '方案主'
+      }),
+      ...withoutScheme
+    ]),
+    plan
+  })
+  assert.ok(roleWord)
+  assert.notEqual(roleWord.mainName, '方案主', '角色词不能当展示名')
+
+  const named = buildMaRoundConversation({
+    turn: assistantTurn([
+      block({
+        kind: 'route',
+        text: '无严重偏离，交给游戏玩法设计',
+        participantKind: 'scheme-main',
+        participantName: '游戏研发团队'
+      }),
+      ...withoutScheme
+    ]),
+    plan
+  })
+  assert.ok(named)
+  assert.equal(named.mainName, '游戏研发团队', '主交接块上的 Agent 名就是协调人本名')
+  assert.ok(named.messages.filter((message) => message.kind === 'handoff').every(
+    (message) => message.card.roleLabel === '方案' && !(message.card.answer || '').includes('方案主')
+  ))
+})
+
+test('虚拟根试跑：方案自己就是入口时，协调人标题取入口身份上的本名', () => {
+  /*
+   * 直接运行某个业务方案（MA 调试页试跑）时，时间线只有一条 kind=gateway 的 gw-ma-9，
+   * 名字就是方案自己的名字；「路由到 方案」那条方案身份块永远不会出现。
+   * 若投影只认 scheme 块，协调人卡片就只剩「方案」标签、标题空白。
+   */
+  const plan = threeMemberPlan({ planId: 'ma-9-0-root-2' })
+  const events = [
+    { id: 1, sessionId: 9, seq: 1, eventType: 'user', contentText: '做个井字棋' },
+    { id: 2, sessionId: 9, seq: 2, eventType: 'plan', contentText: JSON.stringify(plan) },
+    {
+      id: 3,
+      sessionId: 9,
+      seq: 3,
+      eventType: 'participant',
+      contentText: JSON.stringify({ id: 'gw-ma-9', name: '游戏研发团队', kind: 'gateway', depth: 0, begin: true })
+    },
+    {
+      id: 4,
+      sessionId: 9,
+      seq: 4,
+      eventType: 'participant',
+      contentText: JSON.stringify({
+        id: 'p-ask', name: '询问实现语言', kind: 'agent', routeKey: 'game_ask_language', depth: 0, begin: true
+      })
+    },
+    { id: 5, sessionId: 9, seq: 5, eventType: 'route', contentText: '路由后串行 1/3 · 询问实现语言（game_ask_language）' },
+    { id: 6, sessionId: 9, seq: 6, eventType: 'assistant', contentText: '希望用哪种语言实现？' }
+  ]
+  const turns = turnsFromEvents(events)
+  const assistant = turns.find((turn) => turn.role === 'assistant')
+  assert.ok(assistant)
+  assert.equal(assistant.entryParticipantName, '游戏研发团队', '回放把入口名落到轮上')
+  const planView = assistant.blocks.find((item) => item.kind === 'plan')?.plan
+  assert.equal(planView?.planId, 'ma-9-0-root-2')
+
+  const conversation = buildMaRoundConversation({ turn: assistant!, plan: planView! })
+  assert.ok(conversation)
+  assert.equal(conversation.mainName, '游戏研发团队', '入口身份与计划同属一个方案，入口名就是协调人本名')
+  const opening = conversation.messages[0]
+  assert.equal(opening.kind, 'handoff')
+  assert.equal(opening.title, '游戏研发团队', '开场协调人卡片标题不是空的')
+  assert.equal(opening.card.title, '游戏研发团队', '卡片标题同一份名字')
+  assert.equal(opening.card.roleLabel, '方案', '本名旁边才是「方案」标签')
+  assert.equal(opening.card.answer, '先交给询问实现语言', '交接短句保持机械写法')
+  assert.equal(opening.card.answer.includes('方案主'), false, '短句里不写角色词')
+
+  // 刷新回放：同一份事件重新解析再投影一次，名字不变
+  const replayTurn = turnsFromEvents(events).find((turn) => turn.role === 'assistant')
+  assert.ok(replayTurn)
+  const replay = buildMaRoundConversation({ turn: replayTurn, plan: planView! })
+  assert.ok(replay)
+  assert.equal(replay.mainName, '游戏研发团队', '回放后标题仍是本名')
+})
+
+test('主页对话的入口名是智能网关：不拿它顶标题，方案身份块仍优先', () => {
+  const plan = threeMemberPlan({ planId: 'ma-9-1-game_team-2' })
+  const turn = assistantTurn(roundBlocks())
+  turn.entryParticipantId = 'gw-ma-3'
+  turn.entryParticipantName = '智能网关'
+
+  const conversation = buildMaRoundConversation({ turn, plan })
+  assert.ok(conversation)
+  assert.equal(conversation.mainName, '游戏研发团队', '入口与计划不属同一方案，仍读方案身份块')
+  // 方案投影只管进方案之后：第一句就是方案头，入口由同一行上面的独立入口段表达
+  assert.equal(conversation.messages[0].kind, 'handoff', '第一句就是方案头，入口不再塞进方案投影')
+  assert.equal(conversation.messages[0].title, '游戏研发团队')
+  assert.equal('entryFrom' in conversation.messages[0].card, false,
+    '方案头卡片不再挂「由智能网关交来」角标')
+  assert.equal(conversation.messages.some((message) => message.kind === ('entry' as never)), false,
+    '不画旧的入口 Router 卡')
+
+  // 回放缺方案身份块时也不能拿外层入口名冒充方案名（宁可留空，也不写错人）
+  const withoutScheme = assistantTurn(roundBlocks().filter((item) => item.participantKind !== 'scheme'))
+  withoutScheme.entryParticipantId = 'gw-ma-3'
+  withoutScheme.entryParticipantName = '智能网关'
+  const bare = buildMaRoundConversation({ turn: withoutScheme, plan })
+  assert.ok(bare)
+  assert.notEqual(bare.mainName, '智能网关')
+  assert.equal(bare.messages.filter((message) => message.title === '智能网关').length, 0,
+    '外层入口名不能写进方案头 / 成员署名')
+})
+
+test('直播与回放都记入口名：协调人标题刷新后不掉回空白（源码契约）', () => {
+  // 回放：turnsFromEvents 从 gateway 帧同时写 id 与 name
+  assert.match(readSrc('src/components/runtime/trialMessages.ts'),
+    /assistant\.entryParticipantName = who\.name/)
+  // 直播：对话页与 MA 调试页各自的 SSE 处理器都要在 gateway 帧补名字
+  assert.match(readSrc('src/components/runtime/workbench/useWorkbenchChat.ts'),
+    /live\.entryParticipantName = entryName/)
+  const panel = readSrc('src/components/runtime/TrialPanel.vue')
+  assert.match(panel, /live\.entryParticipantId = entryId/, '入口 id 与名字同一帧写入，投影据此确认入口就是本轮方案')
+  assert.match(panel, /live\.entryParticipantName = entryName/)
+  // 收尾合并：回放没写时沿用流式那一份，标题不在收口瞬间掉回空白
+  assert.match(readSrc('src/components/runtime/trialMerge.ts'),
+    /entryParticipantName: fresh\.entryParticipantName \|\| previous\.entryParticipantName/)
+  // 投影：只在入口身份与计划同属一个方案时兜底，且排在已有取名路径之后
+  const projection = readSrc('src/components/runtime/ma/maRoundConversation.ts')
+  assert.match(projection, /entryIsOwnScheme\(turn, plan, schemeName\)/)
+  // 只看 mainName 这一处赋值里的先后：入口兜底必须排在方案身份块 / 主交接块之后，
+  // 别的地方（判断要不要画入口层）用到同一判据不算违规
+  const schemeNameAt = projection.indexOf('const schemeName =')
+  assert.ok(schemeNameAt > 0, '找得到方案本名取名入口')
+  assert.ok(projection.indexOf('schemeMainNameOf(turn.blocks', schemeNameAt) > schemeNameAt)
+  assert.ok(projection.indexOf('entryIsOwnScheme(turn, plan, schemeName)', schemeNameAt)
+    > projection.indexOf('schemeMainNameOf(turn.blocks', schemeNameAt),
+  '第三兜底排在方案身份块 / 主交接块之后')
+  // 入口职责已从方案投影摘掉：不再接收 entryName，也不再产出 entryFrom
+  assert.equal(projection.includes('entryName'), false, '方案投影不再接收 entryName')
+  assert.equal(projection.includes('entryFrom'), false, '方案投影不再产出 entryFrom')
+})
+
+test('开场先由方案主点名第一位成员，再是本人署名消息', () => {
+  const conversation = conversationOf()
+  // 用户问题下面先是进度行，再是方案主的开场短交接（本人不写长正文）
+  assert.equal(conversation.messages[0].kind, 'handoff')
+  assert.equal(conversation.messages[0].title, '游戏研发团队', '开场署方案里的本名，不写角色词')
+  assert.equal(conversation.messages[0].card.roleLabel, '方案', '「方案」只做标签')
+  assert.equal(conversation.messages[0].card.answer, '先交给询问实现语言',
+    '开场文案按第一位成员名字机械生成')
+  assert.equal((conversation.messages[0].card.answer || '').includes('方案主'), false,
+    '标题已经是本名时，交接句里不再写方案主')
+  assert.ok(conversation.messages[0].card.answer.length < 30, '开场是短句，不是长篇派工')
+  assert.equal(conversation.messages[1].kind, 'member')
+  assert.equal(conversation.messages[1].title, '询问实现语言', '第一位成员随后自己上场')
+  assert.equal(conversation.messages[0].streaming, false, '交接不随流式跟滚')
+})
+
+test('每条消息各自记录直播态：在跑的成员流式、已收口的成员切完成', () => {
+  // 第一位刚上场：整轮还在流，只有它自己算流式
+  const livePlan = threeMemberPlan({
+    state: 'EXECUTING',
+    cursor: { stepIndex: 1, currentKey: 'game_ask_language', round: 1, state: 'EXECUTING' }
+  })
+  const liveTurn = {
+    ...assistantTurn(roundBlocks().slice(0, 4)),
+    status: 'streaming' as const,
+    phase: 'answering'
+  }
+  const live = buildMaRoundConversation({ turn: liveTurn, plan: livePlan })
+  assert.ok(live)
+  assert.equal(live.messages.find((message) => message.title === '询问实现语言')?.streaming, true,
+    '仍在跑的成员交给参与者卡流式状态（思考四行/正文四行）')
+  assert.equal(live.messages[0].streaming, false, '开场交接恒为完成态')
+
+  // 光标推进到第 2 步：询问者已收口，设计者接棒
+  const nextPlan = threeMemberPlan({
+    state: 'EXECUTING',
+    cursor: { stepIndex: 2, currentKey: 'game_play_design', round: 1, state: 'EXECUTING' }
+  })
+  const nextTurn = {
+    ...assistantTurn(roundBlocks().slice(0, 8)),
+    status: 'streaming' as const,
+    phase: 'answering'
+  }
+  const next = buildMaRoundConversation({ turn: nextTurn, plan: nextPlan })
+  assert.ok(next)
+  assert.equal(next.messages.find((message) => message.title === '询问实现语言')?.streaming, false,
+    '已收口的成员切完成态：思考折叠、正文保持四行（展开全文才看全文）')
+  assert.equal(next.messages.find((message) => message.title === '游戏玩法设计')?.streaming, true,
+    '当前这一步仍在流式')
+})
+
+test('三位成员各是一条署名消息，设计稿与代码不互相叠', () => {
+  const conversation = conversationOf()
+  const members = conversation.messages.filter((message) => message.kind === 'member')
+  assert.deepEqual(members.map((message) => message.title),
+    ['询问实现语言', '游戏玩法设计', '游戏实现'], '按计划顺序各上一条消息')
+  assert.match(members[1].card.answer, /验收标准/, '设计稿写在自己的正文里')
+  assert.match(members[2].card.answer, /<!DOCTYPE html>/, '代码写在实现者自己的正文里')
+  assert.ok(!members[1].card.answer.includes('<!DOCTYPE html>'), '设计者消息不得混进实现代码')
+  assert.ok(!members[2].card.answer.includes('验收标准'), '实现者消息不得混进设计稿')
+  assert.equal(members[2].card.files.length, 1, '文件是实现者这条消息的附件')
+  assert.equal(members[2].card.files[0].fileName, 'tic-tac-toe.html')
+  assert.equal(members[0].card.files.length, 0, '文件不会挂到询问者消息上')
+})
+
+test('选项回执绑在询问者那条消息上，不落到实现代码最底部', () => {
+  const conversation = conversationOf()
+  const ask = conversation.messages.find((message) => message.title === '询问实现语言')
+  assert.ok(ask)
+  assert.equal(ask.choice?.reply, 'HTML/CSS/JavaScript 单页', '回执跟着询问者')
+  assert.equal(ask.choice?.options.length, 0, '已答复后选项清空，不能二次点选')
+  assert.equal(ask.card.choice?.reply, 'HTML/CSS/JavaScript 单页', '卡内 ChoiceChips 读同一份回执')
+  // 实现者（最后一条）没有回执，回执不会漂到代码下面
+  const last = conversation.messages[conversation.messages.length - 1]
+  assert.equal(last.title, '游戏实现')
+  assert.equal(last.choice, undefined)
+  assert.equal(last.card.choice, undefined)
+})
+
+test('相邻成员之间有方案主署名的短交接，文案按计划机械生成', () => {
+  const conversation = conversationOf()
+  assert.equal(conversation.mainName, '游戏研发团队', '方案主名取方案身份，不虚构新角色')
+  const handoffs = conversation.messages.filter((message) => message.kind === 'handoff')
+  assert.equal(handoffs.length, 3, '开场一条 + 三位成员之间两条')
+  assert.equal(handoffs[0].card.answer, '先交给询问实现语言', '开场按第一位成员机械生成')
+  assert.equal(handoffs[1].title, '游戏研发团队')
+  assert.equal(handoffs[1].card.answer, '询问实现语言已确认（HTML/CSS/JavaScript 单页），交给游戏玩法设计',
+    '点选后续跑要带上用户选的那一项')
+  assert.equal(handoffs[2].card.answer, '游戏玩法设计已完成，交给游戏实现',
+    '没有选项的上一位按已完成生成')
+  // 交接只是短句，不是方案主的长篇「我派谁、我再汇总」
+  handoffs.forEach((message) => assert.ok(message.card.answer.length < 60))
+  // 三条交接都署同一个方案主名，并夹在成员消息之间
+  handoffs.forEach((message) => assert.equal(message.title, '游戏研发团队'))
+  assert.deepEqual(conversation.messages.map((message) => message.kind),
+    ['handoff', 'member', 'handoff', 'member', 'handoff', 'member'])
+})
+
+test('名单变长到检查：进度行、成员消息与短交接都自然带上闸门', () => {
+  /*
+   * 后端把检查角色接进第一版名单后，前端不另造投影：同一条进度行、
+   * 同一套署名消息、同一套机械短交接，只需证明四人群能自然接住。
+   */
+  const plan: TrialPlanView = {
+    planId: 'ma-plan-741',
+    state: 'DONE',
+    version: 1,
+    summary: '计划共 4 步 · 已完成',
+    members: [
+      { key: 'game_ask_language', title: '询问实现语言', role: 'WORK' },
+      { key: 'game_implement', title: '游戏实现', role: 'WORK' },
+      { key: 'game_experience_check', title: '游戏体验检查', role: 'GATE' },
+      { key: 'play_review', title: '游戏点评', role: 'WORK' }
+    ],
+    steps: [
+      { seq: 1, title: '询问实现语言', detail: '确认实现语言' },
+      { seq: 2, title: '游戏实现', detail: '按所选语言写代码' },
+      { seq: 3, title: '游戏体验检查', detail: '角色：检查 · 顺序 3/4' },
+      { seq: 4, title: '游戏点评', detail: '点评成品体验' }
+    ],
+    cursor: { stepIndex: 4, currentKey: 'play_review', round: 1, state: 'DONE' }
+  }
+  const blocks: AssistantBlock[] = [
+    block({ kind: 'route', text: '路由到 游戏研发团队', participantName: '游戏研发团队', participantKind: 'scheme' }),
+    block({ kind: 'route', text: '路由后串行 1/4 · 询问实现语言（game_ask_language）', participantName: '询问实现语言' }),
+    block({ kind: 'assistant', text: '希望用哪种语言实现？', participantName: '询问实现语言' }),
+    block({
+      kind: 'choice',
+      text: '',
+      participantName: '询问实现语言',
+      choice: {
+        question: '希望用哪种语言实现？',
+        options: [],
+        reply: 'HTML/CSS/JavaScript 单页',
+        waiting: false
+      }
+    }),
+    block({ kind: 'route', text: '路由后串行 2/4 · 游戏实现（game_implement）', participantName: '游戏实现' }),
+    block({ kind: 'assistant', text: '可玩版本已写入 tic-tac-toe.html', participantName: '游戏实现' }),
+    block({
+      kind: 'route',
+      text: '路由后串行 3/4 · 游戏体验检查（game_experience_check）',
+      participantName: '游戏体验检查'
+    }),
+    block({ kind: 'assistant', text: '验收通过：各项要求均满足', participantName: '游戏体验检查' }),
+    block({ kind: 'route', text: '路由后串行 4/4 · 游戏点评（play_review）', participantName: '游戏点评' }),
+    block({ kind: 'assistant', text: '体验不错', participantName: '游戏点评' })
+  ]
+
+  const conversation = buildMaRoundConversation({ turn: assistantTurn(blocks), plan })
+  assert.ok(conversation)
+  assert.deepEqual(conversation.progress.map((step) => step.title),
+    ['询问实现语言', '游戏实现', '游戏体验检查', '游戏点评'], '进度行直接吃计划成员顺序')
+  const members = conversation.messages.filter((message) => message.kind === 'member')
+  assert.deepEqual(members.map((message) => message.title),
+    ['询问实现语言', '游戏实现', '游戏体验检查', '游戏点评'], '检查要有自己的署名消息，不能只在进度行里')
+  assert.match(members[2].card.answer, /验收通过/, '验收意见写在检查者自己的正文里')
+  const handoffs = conversation.messages.filter((message) => message.kind === 'handoff')
+  assert.deepEqual(handoffs.map((message) => message.card.answer), [
+    '先交给询问实现语言',
+    '询问实现语言已确认（HTML/CSS/JavaScript 单页），交给游戏实现',
+    '游戏实现已完成，交给游戏体验检查',
+    '游戏体验检查已完成，交给游戏点评'
+  ], '方案主短交接按现有机械文案自然带上检查')
+})
+
+test('检查打回后同一成员二次上场：交回 / 补课 / 复检各是一条消息，进度行仍是一人一行', () => {
+  /*
+   * 后端闸门回修只多推两种机械路由行：「未通过检查，交回 X」与「修复完成，交给 Y 复检」。
+   * 前端不新增投影：同一份块按访次切成两条署名消息，中间夹方案主短交接；
+   * 进度行仍按计划成员顺序，一人一条，原位更新。
+   */
+  const plan: TrialPlanView = {
+    planId: 'ma-plan-742',
+    state: 'DONE',
+    version: 1,
+    summary: '计划共 4 步 · 已完成',
+    members: [
+      { key: 'game_ask_language', title: '询问实现语言', role: 'WORK' },
+      { key: 'game_implement', title: '游戏实现', role: 'WORK' },
+      { key: 'game_experience_check', title: '游戏体验检查', role: 'GATE' },
+      { key: 'play_review', title: '游戏点评', role: 'WORK' }
+    ],
+    steps: [
+      { seq: 1, title: '询问实现语言', detail: '确认实现语言' },
+      { seq: 2, title: '游戏实现', detail: '按所选语言写代码' },
+      { seq: 3, title: '游戏体验检查', detail: '角色：检查 · 顺序 3/4' },
+      { seq: 4, title: '游戏点评', detail: '点评成品体验' }
+    ],
+    cursor: { stepIndex: 4, currentKey: 'play_review', round: 1, state: 'DONE' }
+  }
+  const blocks: AssistantBlock[] = [
+    block({ kind: 'route', text: '路由到 游戏研发团队', participantName: '游戏研发团队', participantKind: 'scheme' }),
+    block({ kind: 'route', text: '路由后串行 1/4 · 询问实现语言（game_ask_language）', participantName: '询问实现语言' }),
+    block({ kind: 'assistant', text: '希望用哪种语言实现？', participantName: '询问实现语言' }),
+    block({
+      kind: 'choice',
+      text: '',
+      participantName: '询问实现语言',
+      choice: {
+        question: '希望用哪种语言实现？',
+        options: [],
+        reply: 'HTML/CSS/JavaScript 单页',
+        waiting: false
+      }
+    }),
+    block({ kind: 'route', text: '路由后串行 2/4 · 游戏实现（game_implement）', participantName: '游戏实现' }),
+    block({ kind: 'assistant', text: '可玩版本已写入 tic-tac-toe.html', participantName: '游戏实现' }),
+    block({
+      kind: 'route',
+      text: '路由后串行 3/4 · 游戏体验检查（game_experience_check）',
+      participantName: '游戏体验检查'
+    }),
+    block({ kind: 'assistant', text: '不通过：缺少平局判定', participantName: '游戏体验检查' }),
+    // 检查不通过：方案主把实现者交回；实现者只补缺口，不重写整份
+    block({ kind: 'route', text: '未通过检查，交回游戏实现', participantName: '游戏实现' }),
+    block({ kind: 'reasoning', text: '只补平局判定，已通过的棋盘与轮流逻辑不动。', participantName: '游戏实现' }),
+    block({ kind: 'assistant', text: '已补上平局判定', participantName: '游戏实现' }),
+    // 修复完成：检查再次上场复检，不是直接往下走
+    block({ kind: 'route', text: '修复完成，交给游戏体验检查复检', participantName: '游戏体验检查' }),
+    block({ kind: 'assistant', text: '复检通过：平局判定已补齐', participantName: '游戏体验检查' }),
+    block({ kind: 'route', text: '路由后串行 4/4 · 游戏点评（play_review）', participantName: '游戏点评' }),
+    block({ kind: 'assistant', text: '体验不错', participantName: '游戏点评' })
+  ]
+
+  const conversation = buildMaRoundConversation({ turn: assistantTurn(blocks), plan })
+  assert.ok(conversation)
+  assert.deepEqual(conversation.progress.map((step) => step.title),
+    ['询问实现语言', '游戏实现', '游戏体验检查', '游戏点评'], '回修不新增步骤，仍是一位成员一行')
+  assert.deepEqual(conversation.progress.map((step) => step.state), ['done', 'done', 'done', 'done'])
+
+  const members = conversation.messages.filter((message) => message.kind === 'member')
+  assert.deepEqual(members.map((message) => message.title),
+    ['询问实现语言', '游戏实现', '游戏体验检查', '游戏实现', '游戏体验检查', '游戏点评'],
+    '实现者与检查者各第二次上场，顺序是「实现 → 检查 → 补课 → 复检 → 点评」')
+  assert.match(members[2].card.answer, /不通过/, '第一次检查意见留在自己的消息里')
+  assert.match(members[3].card.answer, /已补上平局判定/, '补课只写缺口，不重写整份实现')
+  assert.match(members[4].card.answer, /复检通过/, '复检意见是第二次上场的新消息')
+
+  const secondImpl = members[3]
+  const secondCheck = members[4]
+  assert.equal(secondImpl.key, 'ma-member:ma-plan-742:2:v2', '同一 planId 下按访次区分消息')
+  assert.equal(secondCheck.key, 'ma-member:ma-plan-742:3:v2')
+  assert.notEqual(secondImpl.key, members[1].key, '补课消息不覆盖首次实现消息')
+  assert.notEqual(secondCheck.key, members[2].key, '复检消息不覆盖首次检查消息')
+  assert.equal(secondImpl.card.key, 'ma-plan:ma-plan-742:2:v2', '卡片 key 同样按访次稳定')
+  assert.equal(secondImpl.card.title, '游戏实现')
+  assert.ok(secondImpl.card.steps.some((step) => step.type === 'reasoning'), '补课仍按原样式带思考')
+
+  // 交回 / 复检的短交接与现有方案主交接同一套，只是文案不同
+  const handoffs = conversation.messages.filter((message) => message.kind === 'handoff')
+  assert.deepEqual(conversation.messages.map((message) => message.kind),
+    ['handoff', 'member', 'handoff', 'member', 'handoff', 'member',
+      'handoff', 'member', 'handoff', 'member', 'handoff', 'member'])
+  assert.equal(handoffs[3].card.answer, '未通过检查，交回游戏实现', '交回文案原样复用后端机械句')
+  assert.equal(handoffs[3].title, '游戏研发团队')
+  assert.equal(handoffs[4].card.answer, '修复完成，交给游戏体验检查复检')
+  assert.equal(handoffs[5].card.answer, '游戏体验检查已完成，交给游戏点评', '复检通过后按名单继续')
+
+  // 刷新回放：同一份块两次投影，访次切分、消息 key 与进度完全一致
+  const replay = buildMaRoundConversation({ turn: assistantTurn(blocks), plan })
+  assert.ok(replay)
+  assert.deepEqual(replay.messages.map((message) => message.key),
+    conversation.messages.map((message) => message.key))
+  assert.deepEqual(replay.progress, conversation.progress)
+})
+
+test('消息四块与单 Agent 同源：思考进 steps、工具气泡在卡上、正文与附件分开', () => {
+  const conversation = conversationOf()
+  const design = conversation.messages.find((message) => message.title === '游戏玩法设计')
+  assert.ok(design)
+  assert.ok(design.card.steps.some((step) => step.type === 'reasoning'), '思考过程挂在卡上')
+  const impl = conversation.messages.find((message) => message.title === '游戏实现')
+  assert.ok(impl)
+  assert.ok(impl.card.steps.some((step) => step.type === 'tool_call' || step.type === 'tool_result'),
+    '工具调用是卡上的胶囊，不塞进正文')
+  assert.equal(impl.card.files.length, 1, '附件产物在该条消息最后')
+  assert.equal(impl.card.kind, 'actor')
+  assert.equal(impl.card.isFinal, false,
+    '成员正文按单 Agent 非综答口径：约四行 + 展开全文，不标终局')
+})
+
+test('成员正文含表也不标终局：仍按四行折叠，展开全文才看全表', () => {
+  const plan = threeMemberPlan()
+  const blocks: AssistantBlock[] = [
+    block({ kind: 'route', text: '路由到 游戏研发团队', participantName: '游戏研发团队', participantKind: 'scheme' }),
+    block({ kind: 'route', text: '路由后串行 1/3 · 询问实现语言（game_ask_language）', participantName: '询问实现语言' }),
+    block({ kind: 'assistant', text: '希望用哪种语言实现？', participantName: '询问实现语言' }),
+    // 玩法设计这类长正文常带验收表：不能因为含表就绕开四行、整段铺开
+    block({
+      kind: 'assistant',
+      text: [
+        '##一、游戏定义**名称**：井字棋',
+        '',
+        '|编号 |验收项 |通过条件 |',
+        '|---|---|---|',
+        '| A1 |先手 |新局首个落子必须是 X |'
+      ].join('\n'),
+      participantName: '游戏玩法设计'
+    })
+  ]
+  const conversation = buildMaRoundConversation({ turn: assistantTurn(blocks), plan })
+  assert.ok(conversation)
+  const design = conversation.messages.find((message) => message.title === '游戏玩法设计')
+  assert.ok(design)
+  assert.equal(design.card.isFinal, false, '含表成员也不标终局')
+  assert.equal(answerClampOf(design.card.answer), 'table', '正文确实含表')
+  assert.equal(tableFoldedByDefault(design.card, false), true, '含表也先收四行，靠展开全文看全表')
+})
+
+test('刷新回放稳定：同一份块两次投影的 key / 顺序 / 回执位置一致', () => {
+  const first = conversationOf()
+  const second = conversationOf()
+  assert.deepEqual(second.messages.map((message) => message.key), first.messages.map((message) => message.key))
+  assert.deepEqual(second.progress, first.progress)
+  assert.equal(second.messages.find((message) => message.title === '询问实现语言')?.choice?.reply,
+    'HTML/CSS/JavaScript 单页')
+})
+
+test('单 Agent P&E 没有成员名单：不产出方案对话投影，仍走原来的计划卡', () => {
+  const plan: TrialPlanView = {
+    planId: 'pe-1',
+    state: 'DONE',
+    steps: [{ seq: 1, title: '查询订单', detail: '' }]
+  }
+  const result = buildMaRoundConversation({ turn: assistantTurn(roundBlocks()), plan })
+  assert.equal(result, undefined, '只有步骤、没有成员名单的计划不归本投影管')
+
+  /*
+   * 计划还没到、但方案身份帧已到：这一段还没有第一位成员，也就没有开场交接句。
+   * 不能先画一张只有头像和「方案」标签的空方案主卡；进度与成员等计划帧再原位补。
+   */
+  const early = buildMaRoundConversation({ turn: assistantTurn(roundBlocks()) })
+  assert.ok(early, '方案身份帧一到仍建立方案段，等计划补齐内容')
+  assert.equal(early.progress.length, 0)
+  assert.equal(early.messages.length, 0, '没有交接文案就不出空白方案主卡')
+  assert.match(early.planId, /^ma-live:/, '计划未到时用轮 key 兜底，计划帧到达不重建')
+
+  // 既没有计划、也没有任何方案身份：单 Agent / 工作流，交回原有渲染
+  assert.equal(buildMaRoundConversation({ turn: assistantTurn([block({ kind: 'assistant', text: '好的' })]) }),
+    undefined, '两样都没有就不管')
+})
+
+test('停等回执之后还没有计划帧：不出空白方案主卡，短交接句投影保持不变', () => {
+  /*
+   * 手测现场：询问成员给出「您的选择」之后，续作轮先带方案身份到达、计划帧还没跟上。
+   * 旧实现会给这种轮次补一条 answer 为空的方案主交接，渲染出来正是「只有头像 +
+   * 「方案」标签、正文空白」的卡。现在必须整条不出；计划一到再由短交接句带出方案头。
+   */
+  const resumed = {
+    ...assistantTurn([
+      block({ kind: 'route', text: '路由到 游戏研发团队', participantName: '游戏研发团队', participantKind: 'scheme' }),
+      block({ kind: 'reasoning', text: '用户已选 HTML/CSS/JavaScript 单页，继续分工。', participantName: '游戏研发团队' })
+    ]),
+    key: 'a-741',
+    continuation: true,
+    entryParticipantId: 'gw-ma-740',
+    entryParticipantName: '智能网关'
+  }
+  const conversation = buildMaRoundConversation({ turn: resumed })
+  assert.ok(conversation, '有方案身份仍进方案段，等计划到达')
+  assert.equal(conversation.messages.length, 0, '没有交接文案就不出空白方案主卡')
+
+  // 计划到达后开场仍只写既有短句，不被这次修复改写
+  const withPlan = buildMaRoundConversation({ turn: assistantTurn(roundBlocks()), plan: threeMemberPlan() })
+  const opening = withPlan?.messages[0]
+  assert.equal(opening?.kind, 'handoff')
+  assert.equal(opening?.card.answer, '先交给询问实现语言', '有交接文案时短交接句照旧')
+})
+
+test('主及时纠错：判定思考挂在方案主短交接下，不建访次、不改进度行', () => {
+  /*
+   * 后端把方案主的「短句 + 判定思考」用一个独立参与者类型（scheme-main）推出。
+   * 前端不新增投影：短句仍是方案主交接，思考只挂在这条短句下面；
+   * 既不能把「交回 X」误认成闸门打回而另起访次，也不能让机械交接与主交接同处出现两条。
+   */
+  const plan = threeMemberPlan()
+  const mainRoute = (text: string, id: string) => block({
+    kind: 'route', text, participantName: '游戏研发团队', participantKind: 'scheme-main', participantId: id
+  })
+  const mainThink = (text: string, id: string) => block({
+    kind: 'reasoning', text, participantName: '游戏研发团队', participantKind: 'scheme-main', participantId: id
+  })
+  const blocks: AssistantBlock[] = [
+    block({ kind: 'route', text: '路由到 游戏研发团队', participantName: '游戏研发团队', participantKind: 'scheme' }),
+    block({ kind: 'route', text: '路由后串行 1/3 · 询问实现语言（game_ask_language）', participantName: '询问实现语言' }),
+    block({ kind: 'assistant', text: '希望用哪种语言实现？', participantName: '询问实现语言' }),
+    block({
+      kind: 'choice',
+      text: '',
+      participantName: '询问实现语言',
+      choice: { question: '希望用哪种语言实现？', options: [], reply: 'HTML/CSS/JavaScript 单页', waiting: false }
+    }),
+    block({ kind: 'route', text: '路由后串行 2/3 · 游戏玩法设计（game_play_design）', participantName: '游戏玩法设计' }),
+    block({ kind: 'assistant', text: '## 验收标准\n\n- 3×3 棋盘', participantName: '游戏玩法设计' }),
+    // 设计者交卷后主判断没有偏离：一句短交接交给下一位，思考挂在短句下面
+    mainRoute('无严重偏离，交给游戏实现', 'p-0-root-main-game_play_design-1'),
+    mainThink('设计稿针对井字棋，验收项齐全。', 'p-0-root-main-game_play_design-1'),
+    block({ kind: 'route', text: '路由后串行 3/3 · 游戏实现（game_implement）', participantName: '游戏实现' }),
+    block({ kind: 'assistant', text: '做了一套俄罗斯方块', participantName: '游戏实现' }),
+    // 实现交卷后主判断严重偏离：交回刚刚交卷的同一位成员，不换人
+    mainRoute('存在严重偏离，交回游戏实现', 'p-0-root-main-game_implement-1'),
+    mainThink('交付物是另一款游戏，与井字棋无关。', 'p-0-root-main-game_implement-1'),
+    block({ kind: 'route', text: '存在严重偏离，交回游戏实现', participantName: '游戏实现' }),
+    block({ kind: 'reasoning', text: '只补井字棋本体，保留已经写好的页面骨架。', participantName: '游戏实现' }),
+    block({ kind: 'assistant', text: '已改成井字棋：3×3 棋盘、轮流落子、胜负与平局', participantName: '游戏实现' })
+  ]
+
+  const conversation = buildMaRoundConversation({ turn: assistantTurn(blocks), plan })
+  assert.ok(conversation)
+  assert.deepEqual(conversation.progress.map((step) => step.title),
+    ['询问实现语言', '游戏玩法设计', '游戏实现'], '主纠错不新增步骤，仍是一位成员一行')
+  assert.deepEqual(conversation.progress.map((step) => step.state), ['done', 'done', 'done'])
+
+  const members = conversation.messages.filter((message) => message.kind === 'member')
+  assert.deepEqual(members.map((message) => message.title),
+    ['询问实现语言', '游戏玩法设计', '游戏实现', '游戏实现'],
+    '交回的是刚交卷的同一成员，按访次另起一条消息')
+  assert.equal(members[2].key, 'ma-member:ma-plan-740:3', '首次实现仍是原访次')
+  assert.equal(members[3].key, 'ma-member:ma-plan-740:3:v2', '交回按访次区分，不覆盖首次实现')
+
+  const handoffs = conversation.messages.filter((message) => message.kind === 'handoff')
+  assert.deepEqual(handoffs.map((message) => message.card.answer), [
+    '先交给询问实现语言',
+    '询问实现语言已确认（HTML/CSS/JavaScript 单页），交给游戏玩法设计',
+    '无严重偏离，交给游戏实现',
+    '存在严重偏离，交回游戏实现'
+  ], '主交接直接用后端短句；同一处不再补机械交接')
+  const aligned = handoffs[2]
+  assert.equal(aligned.title, '游戏研发团队', '短交接仍署方案主名')
+  assert.ok(aligned.card.steps.some((step) => step.type === 'reasoning'
+    && step.text.includes('验收项齐全')), '判定思考挂在这条短句下面')
+  assert.ok(aligned.card.answer.length < 30, '正文仍是短句，不是审稿长文')
+  const deviated = handoffs[3]
+  assert.ok(deviated.card.steps.some((step) => step.type === 'reasoning'
+    && step.text.includes('另一款游戏')), '交回那次判断的思考同样挂在短句下')
+  assert.ok(!handoffs.some((message) => message.card.answer.includes('游戏实现已完成')),
+    '主交接已署过话的地方不再出现第二条机械交接')
+
+  // 刷新回放：同一份块两次投影，短交接与思考都在原位，顺序与 key 一致
+  const replay = buildMaRoundConversation({ turn: assistantTurn(blocks), plan })
+  assert.ok(replay)
+  assert.deepEqual(replay.messages.map((message) => message.key),
+    conversation.messages.map((message) => message.key))
+  assert.deepEqual(replay.progress, conversation.progress)
+})
+
+test('主及时纠错：直播与落库回放走同一身份，刷新后判定思考仍挂在同一条短句下', () => {
+  /*
+   * 直播走 appendRoute / appendText，回放走 turnsFromEvents；两条路都要把
+   * scheme-main 的 kind 与 id 贴到「短句 + 思考」这一对上。
+   * 只补身份，不新建块、不改投影：缺身份时思考会掉到成员归属里，刷新后再也挂不回来。
+   */
+  const plan = threeMemberPlan()
+  const routeLine = '存在严重偏离，交回游戏实现'
+  const thinkLine = '交付物是另一款游戏，与井字棋无关。'
+
+  // 直播：身份帧 + 短句 + 判定思考，全部由同一套 append* 写入
+  const live = liveTurn()
+  appendRoute(live, '路由到 游戏研发团队', 'p-scheme', '游戏研发团队', true, {
+    participantKind: 'scheme',
+    participantDepth: 0
+  })
+  appendRoute(live, '路由后串行 3/3 · 游戏实现（game_implement）', 'p-impl', '游戏实现', true, {
+    participantKind: 'agent',
+    participantDepth: 1
+  })
+  appendText(live, 'assistant', '做了一套俄罗斯方块', 'p-impl', '游戏实现')
+  appendRoute(live, routeLine, 'p-main-1', '游戏研发团队', undefined, { participantKind: 'scheme-main' })
+  appendText(live, 'reasoning', thinkLine, 'p-main-1', '游戏研发团队', undefined, {
+    participantKind: 'scheme-main'
+  })
+  const liveConversation = buildMaRoundConversation({ turn: live, plan })
+  assert.ok(liveConversation)
+
+  // 回放：同一条时间线落库后再投影（participant 帧只带 id / name / kind）
+  const stored = turnsFromEvents([
+    { id: 1, sessionId: 9, seq: 1, eventType: 'user', contentText: '做一局井字棋' },
+    {
+      id: 2,
+      sessionId: 9,
+      seq: 2,
+      eventType: 'participant',
+      contentText: JSON.stringify({ id: 'p-scheme', name: '游戏研发团队', kind: 'scheme', begin: true, depth: 0 })
+    },
+    { id: 3, sessionId: 9, seq: 3, eventType: 'route', contentText: '路由到 游戏研发团队' },
+    {
+      id: 4,
+      sessionId: 9,
+      seq: 4,
+      eventType: 'participant',
+      contentText: JSON.stringify({ id: 'p-impl', name: '游戏实现', kind: 'agent', begin: true, depth: 1 })
+    },
+    { id: 5, sessionId: 9, seq: 5, eventType: 'route', contentText: '路由后串行 3/3 · 游戏实现（game_implement）' },
+    { id: 6, sessionId: 9, seq: 6, eventType: 'assistant', contentText: '做了一套俄罗斯方块' },
+    {
+      id: 7,
+      sessionId: 9,
+      seq: 7,
+      eventType: 'participant',
+      contentText: JSON.stringify({ id: 'p-main-1', name: '游戏研发团队', kind: 'scheme-main', begin: true })
+    },
+    { id: 8, sessionId: 9, seq: 8, eventType: 'route', contentText: routeLine },
+    { id: 9, sessionId: 9, seq: 9, eventType: 'reasoning', contentText: thinkLine }
+  ])
+  const storedTurn = stored.find((turn) => turn.role === 'assistant')
+  assert.ok(storedTurn)
+  const replayConversation = buildMaRoundConversation({ turn: storedTurn, plan })
+  assert.ok(replayConversation)
+
+  // 两次投影的署名与 key 必须一致：刷新不该改变消息归属
+  assert.deepEqual(replayConversation.messages.map((message) => message.key),
+    liveConversation.messages.map((message) => message.key))
+  assert.deepEqual(replayConversation.progress, liveConversation.progress)
+
+  // 短句都还是那一条，思考挂在它下面，没有被挤成第二条路由
+  for (const conversation of [liveConversation, replayConversation]) {
+    const handoffs = conversation.messages.filter((message) => message.kind === 'handoff')
+    const deviated = handoffs[handoffs.length - 1]
+    assert.equal(deviated?.card.answer, routeLine, '主纠错短句仍是最后一条交接')
+    assert.equal(deviated?.title, '游戏研发团队', '短句仍署方案主名')
+    assert.ok(deviated?.card.steps.some((step) => step.type === 'reasoning' && step.text === thinkLine),
+      '判定思考挂在这条短句下面，点开能看到全文')
+    assert.ok(!handoffs.some((message) => message.card.answer === '路由到 游戏研发团队'),
+      '方案主不补占位路由，宿主的「路由到 方案名」不会重复出现')
+  }
+})
+
+test('对话页与 MA 中栏共用同一份投影（源码契约）', () => {
+  const flow = readSrc('src/components/runtime/ma/MaRunFlow.vue')
+  // 与对话页同一份投影；方案运行页额外说明「这一轮一定是方案轮」，让虚拟根不等计划帧先出头
+  assert.match(flow,
+    /buildMaRoundConversation\(\{[\s\S]*?turn: group\.assistant,[\s\S]*?plan: group\.plan,[\s\S]*?expectScheme: props\.schemeRun === true[\s\S]*?\}\)/)
+  assert.match(flow, /<MaRoundTurn[\s\S]*?:conversation="schemeRoundOf\(group\)!"/)
+  // 方案轮只走方案段；非方案分支（单 Agent / 工作流）不再多挂一张计划卡
+  assert.match(flow, /class="ma-turn__round/, '方案对话分支仍在')
+  assert.equal(flow.includes('ma-turn__plan'), false, '中栏不再渲染计划卡区块')
+
+  const chat = readSrc('src/components/runtime/ChatPanel.vue')
+  // 行模型收口成一条纯函数：对话页只按各段结果画，不在这里各写一遍判定
+  assert.match(chat, /buildChatRows\(props\.turns\)/)
+  assert.match(chat, /v-if="row\.entrySegment"[\s\S]*?<MaRoundTurn/)
+  assert.match(chat, /v-if="row\.schemeRound"[\s\S]*?<MaRoundTurn/)
+  const rowModel = readSrc('src/components/runtime/chatRowModel.ts')
+  assert.match(rowModel, /buildMaRoundConversation\(\{ turn, plan: flow\?\.plan \}\)/)
+  assert.match(rowModel, /buildMaEntrySegment\(\{ turn, plan: flow\?\.plan \}\)/)
+  assert.equal(rowModel.includes('entryName'), false, '行模型不再把入口展示名传进方案投影')
+  // 方案轮判定不再等光标：方案身份帧一到就进方案段，计划到了再补方案头与名单
+  assert.match(readSrc('src/components/runtime/ma/maRoundConversation.ts'),
+    /plan && \(plan\.cursor \|\| \(plan\.members \|\| \[\]\)\.length > 0\)/,
+    '有成员名单就认方案轮，不等光标')
+  // 用户轮必须无条件成行：任何条件都不能把用户这句话藏掉
+  assert.match(rowModel, /if \(turn\.role !== 'assistant'\) \{\s*rows\.push\(\{ turn \}\)\s*continue\s*\}/,
+    '用户轮先成行，投影异常只降级助手轮')
+  // 段的顺序：入口段在方案段之上，方案段要先于单 Agent 计划流分支
+  assert.ok(chat.indexOf('v-if="row.entrySegment"') < chat.indexOf('v-if="row.schemeRound"'),
+    '入口段先于方案段出现')
+  assert.ok(chat.indexOf('v-if="row.schemeRound"') < chat.indexOf('v-else-if="row.flow'),
+    '方案对话分支要先于单 Agent 计划流分支')
+
+  const round = readSrc('src/components/runtime/ma/MaRoundTurn.vue')
+  assert.match(round, /<WorkbenchActorCard/, '四块复用单 Agent 同一个组件')
+  assert.ok(!round.includes('<PlanCard'), '方案对话里不再渲染执行计划大卡')
+  assert.ok(!round.includes('RouterTimeline'), '方案对话里不再渲染路由卡')
+  // 思考 / 正文沿用单 Agent 同一套折叠与四行限高；MA 不再打开「收口后完整展开」
+  assert.ok(!round.includes('long-body-collapse'),
+    'MA 成员正文不再走「收口后完整展开」，回到四行 + 展开全文')
+  assert.match(round, /:turn="turnOf\(message\)"/, '状态按消息切，不另造投影')
+  assert.match(round, /:deep\(\.md\.answer \.md-table\)/, 'MA 正文表格按卡片宽度换行，不撑出横向滚动条')
+
+  const card = readSrc('src/components/runtime/workbench/chat/WorkbenchActorCard.vue')
+  assert.ok(!card.includes('longBodyCollapse'), '共享卡片不保留 MA 专用的自动展开开关')
+  assert.match(card, /<FoldSection[\s\S]*?actorThinkingText\(card\)/, '思考仍走共享折叠区')
+  assert.match(card, /:action="bodyExpandActionOf\(\)"/, '展开 / 收起仍用共享结果框按钮')
+  // 四行口径集中一处：不再有「MA 终稿默认完整展开」的分支，单 Agent / 工作流与 MA 同一条路径
+  assert.match(card, /const limited = bodyTextLimited\(props\.turn, props\.card\)/,
+    '正文限高只看共享的中间过程口径')
+  assert.match(card, /max-width: min\(640px, calc\(100% - 48px\)\)/,
+    '窄栏把左侧缩进算进可用宽度，避免右侧被裁 / 横向滚动')
+
+  const chatShell = readSrc('src/components/runtime/ChatPanel.vue')
+  assert.ok(!chatShell.includes('long-body-collapse'), '单 Agent 与工作流不传终稿自动展开开关')
+  // 一句话只在共享卡片上按有没有结论字段分支：没有字段时仍走原来的正文
+  assert.match(card, /memberAnswerView/, '收口后的一句话走共享卡片里的类型分支')
+  assert.match(card, /is-settled-line/, '结论单独留在上面，展开不整段换成正文')
+  assert.match(card, /is-prose-wrap/, '展开全文的换行只加在结论下面的正文')
+
+  const conversationSrc = readSrc('src/components/runtime/ma/maRoundConversation.ts')
+  assert.ok(!conversationSrc.includes("|| '方案主'"), '协调人标题不再回落到角色词')
+  // 过渡条件是给方案投影让路的补丁：拆成按段组合后必须删掉，改为方案段自身准入
+  assert.ok(!chatShell.includes('schemeGap'), '对话页不再用 schemeGap 擦掉旧卡填空拍')
+  assert.ok(!flow.includes('hideLegacyRunCards'), '调试页不再用 hideLegacyRunCards 藏旧卡')
+  assert.ok(!readSrc('src/components/runtime/ma/maRunView.ts').includes('hideLegacyRunCards'),
+    '过渡条件不再留在视图模型里')
+  // 方案段准入仍只认名单 / 方案身份 / 带 planId 的步骤，单 Agent 与工作流不被吞
+  assert.match(conversationSrc, /kind === 'scheme' \|\| kind === 'scheme-main'/)
+  assert.match(conversationSrc, /block\.step && block\.step\.planId/)
+})
+
+test('收口后默认一句话，询问和流式仍是正文', () => {
+  const plan = threeMemberPlan()
+  const blocks = roundBlocks()
+  const design = blocks.find((item) => item.kind === 'assistant' && item.participantName === '游戏玩法设计')
+  assert.ok(design)
+  design.conclusion = '已写好 3×3 与轮流落子的玩法'
+  const implement = blocks.find((item) => item.kind === 'assistant' && item.participantName === '游戏实现')
+  assert.ok(implement)
+  implement.conclusion = '已写出可运行的井字棋页面'
+
+  const conversation = buildMaRoundConversation({ turn: assistantTurn(blocks), plan })
+  assert.ok(conversation)
+  const members = conversation.messages.filter((message) => message.kind === 'member')
+  const ask = members.find((message) => message.title === '询问实现语言')
+  const designCard = members.find((message) => message.title === '游戏玩法设计')
+  const implCard = members.find((message) => message.title === '游戏实现')
+  assert.ok(ask && designCard && implCard)
+  assert.equal(ask.card.conclusion, undefined, '询问不挂结论字段')
+  assert.equal(designCard.card.conclusion, '已写好 3×3 与轮流落子的玩法')
+  assert.equal(implCard.card.conclusion, '已写出可运行的井字棋页面')
+  assert.match(implCard.card.answer || '', /DOCTYPE html/, '全文仍留在正文里')
+
+  const settled = memberAnswerView({
+    answer: implCard.card.answer,
+    conclusion: implCard.card.conclusion,
+    pending: false,
+    expanded: false
+  })
+  assert.equal(settled.mode, 'sentence')
+  assert.equal(settled.text, '已写出可运行的井字棋页面')
+  const opened = memberAnswerView({
+    answer: implCard.card.answer,
+    conclusion: implCard.card.conclusion,
+    pending: false,
+    expanded: true
+  })
+  assert.equal(opened.mode, 'full')
+  assert.equal(opened.sentence, '已写出可运行的井字棋页面', '展开后结论那句还在')
+  assert.equal(opened.text, opened.sentence, '展开不把结论整段换成正文')
+  assert.match(opened.body, /DOCTYPE html/)
+  const streaming = memberAnswerView({
+    answer: '正在写页面',
+    conclusion: '已写出可运行的井字棋页面',
+    pending: true,
+    expanded: false
+  })
+  assert.equal(streaming.mode, 'body', '流式过程仍出正文')
+  assert.equal(streaming.sentence, '', '流式过程不出结论，避免上下两段')
+  assert.equal(streaming.text, '正在写页面')
+  const asking = memberAnswerView({
+    answer: '希望用哪种语言实现？',
+    conclusion: '不该出现的一句',
+    pending: false,
+    choice: { options: [{ id: 'html', label: 'HTML' }], reply: '' },
+    expanded: false
+  })
+  assert.equal(asking.mode, 'body', '未答的询问不收成一句话')
+  const chosen = memberAnswerView({
+    answer: '希望用哪种语言实现？',
+    pending: false,
+    choice: { options: [{ id: 'html', label: 'HTML' }], reply: 'HTML/CSS/JavaScript 单页' },
+    expanded: false
+  })
+  assert.equal(chosen.mode, 'body', '询问点完后没有结论字段，仍不是一句话')
+  const single = memberAnswerView({
+    answer: '单 Agent 的完整正文，不要收成一句。',
+    pending: false,
+    expanded: false
+  })
+  assert.equal(single.mode, 'body', '没有结论字段时单 Agent 仍输出完整正文')
+  const clipped = memberAnswerView({
+    answer: '正文第一句是总结。\n\n后面是完整稿。',
+    conclusion: '',
+    pending: false,
+    expanded: false
+  })
+  assert.equal(clipped.mode, 'body')
+  assert.match(clipped.text, /后面是完整稿/, '缺字段时不从正文截一句')
+})
+
+test('回放摘要里的结论不会被丢掉，默认只露这一句', () => {
+  const body = '## 实现要点\n\n先画棋盘，再轮流落子。\n\n1. 落子\n2. 判胜负\n\n后面是完整源码'
+  const turns = turnsFromEvents([
+    { id: 1, sessionId: 9, seq: 1, eventType: 'user', contentText: '做一局井字棋' },
+    {
+      id: 2,
+      sessionId: 9,
+      seq: 2,
+      eventType: 'participant',
+      contentText: JSON.stringify({ id: 'p-impl', name: '游戏实现', kind: 'agent', begin: true, depth: 1 })
+    },
+    {
+      id: 3,
+      sessionId: 9,
+      seq: 3,
+      eventType: 'assistant',
+      summary: JSON.stringify({ memberConclusion: '已写出可运行的井字棋页面' }),
+      contentText: body
+    }
+  ])
+  const assistant = turns.find((turn) => turn.role === 'assistant')
+  assert.ok(assistant)
+  const conversation = buildMaRoundConversation({ turn: assistant, plan: threeMemberPlan() })
+  assert.ok(conversation)
+  const impl = conversation.messages.find((message) => message.kind === 'member' && message.title === '游戏实现')
+  assert.ok(impl)
+  assert.equal(impl.card.conclusion, '已写出可运行的井字棋页面')
+  assert.match(impl.card.answer || '', /实现要点/)
+  const settled = memberAnswerView({
+    answer: impl.card.answer,
+    conclusion: impl.card.conclusion,
+    pending: false,
+    expanded: false
+  })
+  assert.equal(settled.mode, 'sentence')
+  assert.equal(settled.text, '已写出可运行的井字棋页面')
+  assert.equal(settled.text.includes('1. 落子'), false, '默认区不再露出正文列表')
+  assert.equal(settledExpandAction({
+    answer: impl.card.answer,
+    conclusion: impl.card.conclusion,
+    pending: false,
+    expanded: false
+  }), 'expand')
+  const opened = memberAnswerView({
+    answer: impl.card.answer,
+    conclusion: impl.card.conclusion,
+    pending: false,
+    expanded: true
+  })
+  assert.equal(opened.mode, 'full')
+  assert.equal(opened.sentence, '已写出可运行的井字棋页面', '回放展开后平台句还在')
+  assert.match(opened.body, /完整源码/)
+  assert.equal(settledExpandAction({
+    answer: impl.card.answer,
+    conclusion: impl.card.conclusion,
+    pending: false,
+    expanded: true
+  }), 'collapse')
+})
+
+test('有结论但正文为空时不出展开全文', () => {
+  assert.equal(settledExpandAction({
+    answer: '   ',
+    conclusion: '上面就是可直接开工的规则稿',
+    pending: false,
+    expanded: false
+  }), 'none')
+  const view = memberAnswerView({
+    answer: '',
+    conclusion: '上面就是可直接开工的规则稿',
+    pending: false,
+    expanded: true
+  })
+  assert.equal(view.mode, 'sentence', '正文是空的，展开也不会改去切正文')
+  assert.equal(view.body, '', '空正文不在结论下面再开一段')
+  assert.equal(view.text, '上面就是可直接开工的规则稿')
+})
+
+test('检查默认行是平台拼的通过／不通过，不认走查结论', () => {
+  const detail = '走查结论：不通过\n\n`src/game/board.ts` ~~不能运行~~ 没有发现平局分支'
+  const turns = turnsFromEvents([
+    { id: 1, sessionId: 9, seq: 1, eventType: 'user', contentText: '做一局井字棋' },
+    {
+      id: 2,
+      sessionId: 9,
+      seq: 2,
+      eventType: 'participant',
+      contentText: JSON.stringify({
+        id: 'p-check',
+        name: '游戏体验检查',
+        kind: 'agent',
+        begin: true,
+        depth: 1
+      })
+    },
+    {
+      id: 3,
+      sessionId: 9,
+      seq: 3,
+      eventType: 'assistant',
+      summary: JSON.stringify({ memberConclusion: '不通过：缺少平局判定' }),
+      contentText: detail
+    }
+  ])
+  const assistant = turns.find((turn) => turn.role === 'assistant')
+  assert.ok(assistant)
+  const plan = threeMemberPlan({
+    members: [
+      { key: 'game_ask_language', title: '询问实现语言', role: 'WORK' },
+      { key: 'game_implement', title: '游戏实现', role: 'WORK' },
+      { key: 'game_experience_check', title: '游戏体验检查', role: 'GATE' }
+    ],
+    cursor: { stepIndex: 3, currentKey: 'game_experience_check', round: 1, state: 'DONE' }
+  })
+  const conversation = buildMaRoundConversation({ turn: assistant!, plan })
+  assert.ok(conversation)
+  const check = conversation.messages.find((message) => message.title === '游戏体验检查')
+  assert.ok(check)
+  const settled = memberAnswerView({
+    answer: check.card.answer,
+    conclusion: check.card.conclusion,
+    pending: false,
+    expanded: false
+  })
+  assert.equal(settled.text, '不通过：缺少平局判定')
+  assert.equal(settled.text.includes('走查结论'), false)
+  assert.equal(settled.text.includes('不能运行'), false, '默认区不再露出正文碎片')
+  const opened = memberAnswerView({
+    answer: check.card.answer,
+    conclusion: check.card.conclusion,
+    pending: false,
+    expanded: true
+  })
+  assert.equal(opened.sentence, '不通过：缺少平局判定', '展开后平台句还在，不用正文里的走查结论顶掉')
+  assert.match(opened.body, /走查结论：不通过/)
+  const passed = memberAnswerView({
+    answer: '走查结论：通过\n\n棋盘、轮流和胜负都对得上。',
+    conclusion: '通过：棋盘与胜负判定齐全',
+    pending: false,
+    expanded: true
+  })
+  assert.equal(passed.sentence, '通过：棋盘与胜负判定齐全')
+  assert.match(passed.body, /走查结论：通过/)
+  assert.equal(passed.text, passed.sentence)
+})
+
+test('补课的第二次终态不盖掉第一次的结论', () => {
+  const turn = liveTurn('live-impl', 'streaming')
+  appendParticipantBegin(turn, { id: 'impl', name: '游戏实现', kind: 'agent', begin: true })
+  appendText(turn, 'assistant', '## 实现要点\n\n1. 落子', 'impl', '游戏实现')
+  appendParticipantEnd(turn, {
+    id: 'impl',
+    name: '游戏实现',
+    state: 'done',
+    conclusion: '已写出可运行的井字棋页面'
+  })
+  appendRoute(turn, '未通过检查，交回游戏实现', 'impl', '游戏实现')
+  appendText(turn, 'assistant', '补上平局判定。\n\n1. 平局时提示再来', 'impl', '游戏实现')
+  appendParticipantEnd(turn, {
+    id: 'impl',
+    name: '游戏实现',
+    state: 'done',
+    conclusion: '已补上平局判定'
+  })
+
+  const assistants = turn.blocks.filter((block) => block.kind === 'assistant')
+  assert.equal(assistants[0]?.conclusion, '已写出可运行的井字棋页面')
+  assert.equal(assistants[1]?.conclusion, '已补上平局判定')
+  const firstRoute = turn.blocks.find((block) => block.kind === 'route' && (block.text || '').includes('路由到'))
+  assert.equal(firstRoute?.conclusion, '已写出可运行的井字棋页面', '第一次的 route 结论不能被补课盖掉')
+
+  const conversation = buildMaRoundConversation({ turn, plan: threeMemberPlan() })
+  assert.ok(conversation)
+  const visits = conversation.messages.filter((message) => message.title === '游戏实现')
+  assert.equal(visits.length, 2)
+  assert.equal(visits[0].card.conclusion, '已写出可运行的井字棋页面')
+  assert.equal(visits[1].card.conclusion, '已补上平局判定')
+  const makeup = memberAnswerView({
+    answer: visits[1].card.answer,
+    conclusion: visits[1].card.conclusion,
+    pending: false,
+    expanded: false
+  })
+  assert.equal(makeup.mode, 'sentence')
+  assert.equal(makeup.text, '已补上平局判定')
+  assert.equal(makeup.text.includes('1. 平局'), false)
+})
+
+test('需用户确认时不被通过／不通过盖住', () => {
+  const asking = memberAnswerView({
+    answer: '再来一局是重开还是撤销？',
+    conclusion: '不通过：不该出现',
+    pending: false,
+    choice: { options: [{ id: 'restart', label: '重开一局' }], reply: '' },
+    expanded: false
+  })
+  assert.equal(asking.mode, 'body')
+  assert.match(asking.text, /再来一局/)
+  assert.equal(asking.text.includes('不通过：'), false)
+})
+
+test('从智能网关发出：入口卡独立成段，正文就是「交给{方案名}」，不产出思考折叠', () => {
+  /*
+   * 手点在对话页：用户直接发一句、没有指定方案，智能网关先判一次，再把话交给方案。
+   * 入口段只负责那一句分发；方案头同一行在它下面，不再挂「由智能网关交来」。
+   */
+  const plan = threeMemberPlan({ planId: 'ma-9-1-game_team-2' })
+  const turn = assistantTurn(roundBlocks())
+  turn.entryParticipantId = 'gw-ma-3'
+  turn.entryParticipantName = '智能网关'
+
+  const segment = buildMaEntrySegment({ turn, plan })
+  assert.ok(segment, '网关发出且有分发句时应出入口段')
+  assert.equal(segment.card.title, '智能网关', '卡片署名用入口身份名')
+  assert.deepEqual(segment.card.lines, ['交给游戏研发团队'], '正文只有这一句分发')
+  assert.equal(segment.card.steps.length, 0, '入口段不产出思考折叠区')
+  assert.equal(segment.card.answer, '', '入口段不再另起一段长回答')
+
+  const conversation = buildMaRoundConversation({ turn, plan })
+  assert.ok(conversation)
+  const first = conversation.messages[0]
+  assert.equal(first.kind, 'handoff', '方案段第一句仍是方案头')
+  assert.equal(first.title, '游戏研发团队', '方案头写自己的本名')
+  assert.equal('entryFrom' in first.card, false, '方案头不再带「由智能网关交来」')
+  assert.equal(first.card.answer, '先交给询问实现语言', '方案头只留自己的点名交接')
+  assert.equal(conversation.messages[1].kind, 'member', '方案头之后就直接是第一位成员')
+
+  // 刷新回放：同一份块再投影，入口段 key 稳定、正文不空
+  const replay = buildMaEntrySegment({ turn, plan })
+  assert.ok(replay)
+  assert.equal(replay.key, segment.key, '入口段 key 按轮 key 稳定')
+  assert.deepEqual(replay.card.lines, ['交给游戏研发团队'])
+})
+
+test('入口段只在网关发出时出现：方案自入口 / 直进方案 / 无分发句都没有', () => {
+  const plan = threeMemberPlan({ planId: 'ma-9-1-game_team-2' })
+
+  // 方案自己就是入口（MA 调试 / 虚拟根试跑 / 指定方案直进）：不硬补入口段
+  const ownScheme = assistantTurn(roundBlocks())
+  ownScheme.entryParticipantId = 'gw-ma-9'
+  ownScheme.entryParticipantName = '游戏研发团队'
+  assert.equal(buildMaEntrySegment({ turn: ownScheme, plan }), undefined,
+    '入口身份与计划同属一个方案时不出入口段')
+
+  // 没有网关身份帧（指定方案直进 / 旧会话）：同样不出入口段
+  const direct = assistantTurn(roundBlocks())
+  assert.equal(buildMaEntrySegment({ turn: direct, plan }), undefined, '没有 gw-* 身份不出入口段')
+
+  // 有网关身份、但分发句还没到：不先画一张空入口卡
+  const waiting = assistantTurn([
+    block({ kind: 'reasoning', text: '用户要做井字棋。', participantId: 'gw-ma-3', participantName: '智能网关' })
+  ])
+  waiting.entryParticipantId = 'gw-ma-3'
+  waiting.entryParticipantName = '智能网关'
+  assert.equal(buildMaEntrySegment({ turn: waiting, plan }), undefined,
+    '分发句未到时返回 undefined，不画空卡')
+
+  // 续作轮沿用原运行上下文，没有新的入口判定
+  const continuation = assistantTurn(roundBlocks())
+  continuation.continuation = true
+  continuation.entryParticipantId = 'gw-ma-3'
+  continuation.entryParticipantName = '智能网关'
+  assert.equal(buildMaEntrySegment({ turn: continuation, plan }), undefined, '续作轮不出入口段')
+})
+
+test('行模型按段组合：用户行 → 入口段 → 方案段，单 Agent / 工作流不受影响', () => {
+  const plan = threeMemberPlan({ planId: 'ma-9-1-game_team-2' })
+  const gateway = assistantTurn(roundBlocks())
+  gateway.entryParticipantId = 'gw-ma-3'
+  gateway.entryParticipantName = '智能网关'
+  const ask: ChatTurn = { key: 'u-1', role: 'user', text: '做个井字棋', blocks: [], phase: 'done', status: 'done', startTime: 0 }
+
+  const rows = buildChatRows([ask, gateway])
+  assert.equal(rows.length, 2, '用户轮永远有行')
+  assert.equal(rows[0].turn.role, 'user')
+  assert.ok(rows[1].entrySegment, '助手行带独立入口段')
+  assert.ok(rows[1].schemeRound, '同一助手行同时带方案段')
+  assert.deepEqual(rows[1].entrySegment!.card.lines, ['交给游戏研发团队'])
+
+  // 只有入口身份、分发句还没到：入口段与方案段都不出（用户气泡已在上一行）
+  const waiting = assistantTurn([
+    block({ kind: 'reasoning', text: '用户要做井字棋。', participantId: 'gw-ma-3', participantName: '智能网关' })
+  ])
+  waiting.entryParticipantId = 'gw-ma-3'
+  waiting.entryParticipantName = '智能网关'
+  const waitingRow = buildChatRows([waiting])[0]
+  assert.equal(waitingRow.entrySegment, undefined, '分发句未到时不画空入口卡')
+  assert.equal(waitingRow.schemeRound, undefined, '方案身份未到时不硬造方案段')
+
+  // 方案身份帧先到、计划名单还没到时：入口段先出；方案段建立但不出空白方案主卡，成员随后补
+  const early = assistantTurn([
+    block({ kind: 'route', text: '路由到 游戏研发团队', participantName: '游戏研发团队', participantKind: 'scheme' })
+  ])
+  early.entryParticipantId = 'gw-ma-3'
+  early.entryParticipantName = '智能网关'
+  const earlyRow = buildChatRows([early])[0]
+  assert.ok(earlyRow.entrySegment, '分发句一到，入口段先出')
+  assert.ok(earlyRow.schemeRound, '方案身份帧一到，方案段建立，计划到达后原位补')
+  assert.equal(earlyRow.schemeRound!.messages.length, 0, '没有交接文案时不出空白方案主卡')
+
+  // 纯单 Agent（无方案身份、无 gw 身份）：入口段与方案段都不出，计划流照旧
+  const single = assistantTurn([
+    block({
+      kind: 'plan',
+      text: '',
+      plan: threeMemberPlan({
+        planId: 'plan-1',
+        members: [],
+        steps: [{ seq: 1, title: '查天气', detail: '' }]
+      })
+    }),
+    block({ kind: 'step', text: '', step: { seq: 1, title: '查天气', state: 'DONE', text: '' } })
+  ])
+  const singleRow = buildChatRows([single])[0]
+  assert.equal(singleRow.entrySegment, undefined, '单 Agent 没有入口段')
+  assert.equal(singleRow.schemeRound, undefined, '单 Agent 不被吞进方案段')
+  assert.ok(singleRow.flow, '单 Agent 计划流仍按原样成段')
+})
+
+test('思考行的显示口径：有推理一直在；工具已到却没有推理时不留空框', () => {
+  // 有推理：收口后也一直在（点开就是全文）
+  assert.equal(showsThoughtToggle(true, false, false, false, true), true)
+  assert.equal(showsThoughtToggle(true, false, false, true, true), true)
+  // 还在第一拍（什么都没出来）：先摆上这一行
+  assert.equal(showsThoughtToggle(false, true, true, false, false), true)
+  // 工具已到、推理还没到：不出空框（打回 / 复检后的第二次上场最容易踩这个时间差）
+  assert.equal(showsThoughtToggle(false, true, true, true, false), false)
+  // 已经收口且全程没有推理：不留空行
+  assert.equal(showsThoughtToggle(false, false, false, true, true), false)
+})

@@ -34,17 +34,22 @@ import java.util.Set;
  * @param gateway       入口参与者身份；嵌套方案为空（首轮直播已经推过）
  * @param judgeReasoning 判路由 / 分流模型的推理；首轮停等要落库
  * @param decisionBlock 多意图决策块（机器 JSON）；与普通轮落库同口径
+ * @param planId        方案本轮计划 id；空表示这次停等没有计划卡（旧方案）
+ * @param planVersion   方案本轮计划版本；续跑沿用同一张卡
  */
 public record MaPauseScope(Long maDefId, String schemeName, String template, int depth, String parentKey,
                            String userText, String modelUser, List<MaPauseMember> skipped,
                            List<MaPauseMember> seedDone, Set<String> writtenKeys,
-                           ParticipantView gateway, String judgeReasoning, String decisionBlock) {
+                           ParticipantView gateway, String judgeReasoning, String decisionBlock,
+                           String planId, int planVersion) {
 
     /** 防御性归一：null → 空容器，调用方不必逐处判空。 */
     public MaPauseScope {
         skipped = skipped == null ? new ArrayList<>() : new ArrayList<>(skipped);
         seedDone = seedDone == null ? new ArrayList<>() : new ArrayList<>(seedDone);
         writtenKeys = writtenKeys == null ? new LinkedHashSet<>() : new LinkedHashSet<>(writtenKeys);
+        planId = planId == null || planId.isBlank() ? null : planId.trim();
+        planVersion = Math.max(1, planVersion);
     }
 
     /**
@@ -61,13 +66,16 @@ public record MaPauseScope(Long maDefId, String schemeName, String template, int
      * @param gateway     入口身份；嵌套时为空（入口块由续跑时反查补写）
      * @param judgeReasoning 入口判定推理；可空
      * @param decisionBlock 决策块机器 JSON；可空
+     * @param planId        方案本轮计划 id；未开启计划为空
+     * @param planVersion   方案本轮计划版本；未开启计划为 1
      * @return 首次停等边界
      */
     public static MaPauseScope root(Long maDefId, String schemeName, String template, int depth, String parentKey,
                                     String userText, String modelUser, List<MaPauseMember> skipped,
-                                    ParticipantView gateway, String judgeReasoning, String decisionBlock) {
+                                    ParticipantView gateway, String judgeReasoning, String decisionBlock,
+                                    String planId, int planVersion) {
         return new MaPauseScope(maDefId, schemeName, template, depth, parentKey, userText, modelUser,
-                skipped, List.of(), Set.of(), gateway, judgeReasoning, decisionBlock);
+                skipped, List.of(), Set.of(), gateway, judgeReasoning, decisionBlock, planId, planVersion);
     }
 
     /**
@@ -80,6 +88,30 @@ public record MaPauseScope(Long maDefId, String schemeName, String template, int
         return new MaPauseScope(state.getMaDefId(), state.getSchemeName(), state.getTemplate(),
                 state.getDepth(), state.getParentKey(), state.getUserText(), state.getModelUser(),
                 state.getSkipped(), state.getDone(), state.getWrittenKeys(), state.getGateway(),
-                state.getJudgeReasoning(), state.getDecisionBlock());
+                state.getJudgeReasoning(), state.getDecisionBlock(), state.getMaPlanId(),
+                state.getMaPlanVersion());
+    }
+
+    /**
+     * 续跑 scope：把「已被用户答复的询问者」并入已完成成员。
+     *
+     * <p>用于「这位只负责询问、答复后交给下一位」的续跑：询问者本人不再重跑，
+     * 但续跑若又有人提问，新快照的 done 必须含它，否则计划成员与 STEP 编号会缩水，
+     * 刷新后计划卡从 3 步变成 2 步。
+     *
+     * @param state    从库里读出的停等快照
+     * @param answered 已被答复、不再重跑的询问者；可空
+     * @return 续跑停等边界
+     */
+    public static MaPauseScope resumeWithAnswered(MaPauseSnapshot state, MaPauseMember answered) {
+        List<MaPauseMember> seedDone = new ArrayList<>(state.getDone());
+        if (answered != null) {
+            seedDone.add(answered);
+        }
+        return new MaPauseScope(state.getMaDefId(), state.getSchemeName(), state.getTemplate(),
+                state.getDepth(), state.getParentKey(), state.getUserText(), state.getModelUser(),
+                state.getSkipped(), seedDone, state.getWrittenKeys(), state.getGateway(),
+                state.getJudgeReasoning(), state.getDecisionBlock(), state.getMaPlanId(),
+                state.getMaPlanVersion());
     }
 }

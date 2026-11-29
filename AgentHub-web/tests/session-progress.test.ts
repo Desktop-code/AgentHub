@@ -116,10 +116,10 @@ describe('运行中途刷新仍是停止按钮', () => {
     assert.equal(canStopRun(activity, false, false, false), false, '草稿没有可中断对象')
   })
 
-  it('工作流停在等待回复 → 停止与发送同时出现（发送即那句答复）', () => {
+  it('工作流停在等待回复 → 只留发送（这一轮已经停下，答复就是这一句）', () => {
     const activity = { sending: false, waitingReply: true, resuming: false }
-    assert.equal(canStopRun(activity, false, false, true), true)
-    assert.deepEqual(composerButtons(activity), { stop: true, send: true })
+    assert.deepEqual(composerButtons(activity), { stop: false, send: true },
+      '停止与发送不能并排：等待回复时只给发送')
   })
 
   it('工作流点选已答复、正在续跑 → 停止在、发送不露（下一句不能当答复发进去）', () => {

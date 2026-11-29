@@ -18,6 +18,22 @@ public final class InternalToolNames {
      */
     public static final String CHOICE = "agenthub_choice";
 
+    /**
+     * 闸门角色（检查 / 验收 / 评审 / 测试）的结构化结论工具。
+     *
+     * <p>参数为 verdict（PASS / FAIL / NEED_USER）、unmet[]、reason；平台直接读取，
+     * 不靠方案主再调模型解析检查正文。只回答「过没过、缺什么」，不做路由。
+     */
+    public static final String GATE_RESULT = "agenthub_gate_result";
+
+    /**
+     * 设计 / 实现成员的一句话结论。
+     *
+     * <p>参数只有 {@code conclusion}。与正文分开校验；没调这个工具不能从正文补一句。
+     * 询问和需用户确认不走它，改走 {@link #CHOICE}。
+     */
+    public static final String MEMBER_CONCLUSION = "agenthub_member_conclusion";
+
     private InternalToolNames() {
     }
 
@@ -28,6 +44,11 @@ public final class InternalToolNames {
      * @return true 表示应静音
      */
     public static boolean isQuiet(String name) {
-        return name != null && CHOICE.equals(name.trim());
+        if (name == null) {
+            return false;
+        }
+        String trimmed = name.trim();
+        return CHOICE.equals(trimmed) || GATE_RESULT.equals(trimmed)
+                || MEMBER_CONCLUSION.equals(trimmed);
     }
 }

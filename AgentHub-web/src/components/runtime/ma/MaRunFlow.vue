@@ -40,33 +40,122 @@
           连接已断开，等待本轮结束
         </p>
 
-        <!-- 2) 模型思考：直接铺协作卡（路由 → 子 Agent），不再单独加「运行」标题行 -->
-        <div v-if="group.cards.length" class="ma-run" @click="emit('select', group.key)">
-          <div class="ma-run__cards">
-            <MaRunCard v-for="card in group.cards" :key="card.key" :card="card" />
-          </div>
+        <!--
+          方案本轮计划：名单进度挂在方案头上 + 每位成员自己的署名消息 + 方案主短交接。
+          与对话页走同一份投影（buildMaRoundConversation），不再出「执行计划」大卡，
+          也不在对话里画路由 / 命中 / 派发卡片；选项随询问者那条消息原位收口。
+        -->
+        <div
+          v-if="schemeRoundOf(group)"
+          class="ma-turn__round chat is-workbench"
+          @click="emit('select', group.key)"
+        >
+          <MaRoundTurn
+            :turn="group.assistant!"
+            :conversation="schemeRoundOf(group)!"
+            :choice-enabled="!choiceDisabled(group)"
+            @choose="onRoundChoose(group, $event)"
+            @other="focusComposer"
+          />
         </div>
 
-        <!-- 3) 模型回答：正文直接用 Markdown 给到用户，与对话页同一套渲染 -->
-        <div v-if="group.answer" class="ma-turn__answer" @click="emit('select', group.key)">
-          <div
-            class="md answer"
-            :class="{ 'is-table-scroll': answerClampOf(group.answer) === 'table' }"
-            v-html="markdown(group)"
-          />
-          <span v-if="group.status === 'running'" class="ma-turn__caret">|</span>
-        </div>
+        <!--
+          非方案计划的轮次（单专家 / 工作流 / 已结束的旧会话）保持原有协作卡 + 汇总回答。
+          方案段准入只看 {@link schemeRoundOf}（方案成员名单 / 方案身份 / 带 planId 的步骤）：
+          命中就只画方案段，未命中（单专家 / 纯工作流）照旧画协作卡，
+          不再用「进行中就藏旧卡」这类过渡条件去填空拍。
+
+          方案运行页（schemeRun）例外：本页每一轮都是方案自己为根，计划帧晚于入口帧、
+          判路由思考先到，旧分支一旦参与就会先闪一下「路由 / 运行中」。
+          因此这里整段不渲染旧卡，空白也不抢先画错东西。
+        -->
+        <template v-else-if="!schemeRun">
+          <!-- 2) 模型思考：直接铺协作卡（路由 → 子 Agent），不再单独加「运行」标题行 -->
+          <div v-if="group.cards.length" class="ma-run" @click="emit('select', group.key)">
+            <div class="ma-run__cards">
+              <!--
+                多成员计划：每位成员的正文跟在**自己的卡**下面，读者一眼看出是谁写的；
+                没有拆出正文的轮次（单专家 / 旧会话）仍走下方统一「模型回答」，行为不变。
+              -->
+              <div v-for="card in group.cards" :key="card.key" class="ma-run__item">
+                <MaRunCard :card="card" />
+                <div
+                  v-if="card.answer"
+                  class="md answer ma-run__member-answer"
+                  :class="{ 'is-table-scroll': answerClampOf(card.answer) === 'table' }"
+                  v-html="cardMarkdown(group, card)"
+                />
+              </div>
+            </div>
+          </div>
+
+          <!-- 3) 模型回答：正文直接用 Markdown 给到用户，与对话页同一套渲染 -->
+          <div v-if="group.answer" class="ma-turn__answer" @click="emit('select', group.key)">
+            <div
+              class="md answer"
+              :class="{ 'is-table-scroll': answerClampOf(group.answer) === 'table' }"
+              v-html="markdown(group)"
+            />
+            <span v-if="group.status === 'running'" class="ma-turn__caret">|</span>
+          </div>
+
+          <!--
+            停等选项：与主页 / 工作流共用 ChoiceChips，不另做一套点选交互。
+            只有最后一轮、仍在等待、且没有在发送时可点；已答复时画回执而不是按钮。
+            方案本轮计划的选项已挂在询问者消息里，不会落到这里。
+          -->
+          <div v-if="group.choice" class="ma-turn__choice chat is-workbench" @click.stop>
+            <ChoiceChips
+              :question="group.choice.question"
+              :options="group.choice.options"
+              :reply="group.choice.reply"
+              :waiting="group.choice.waiting === true"
+              :disabled="choiceDisabled(group)"
+              @choose="onChoose(group, $event)"
+              @other="focusComposer"
+            />
+          </div>
+        </template>
+
+        <!--
+          方案运行页没有成员消息可投影（旧方案 / 计划开关关闭 / 名单还没开跑）：
+          正文与选项仍在方案头下面给全，绝不回落到旧的路由 / 运行中协作卡。
+          已有成员消息时不走这里：正文与选项已挂在各自署名消息上，避免重复。
+        -->
+        <template v-if="schemeRun && !hasMemberMessages(group)">
+          <div v-if="group.answer" class="ma-turn__answer" @click="emit('select', group.key)">
+            <div
+              class="md answer"
+              :class="{ 'is-table-scroll': answerClampOf(group.answer) === 'table' }"
+              v-html="markdown(group)"
+            />
+            <span v-if="group.status === 'running'" class="ma-turn__caret">|</span>
+          </div>
+          <div v-if="group.choice" class="ma-turn__choice chat is-workbench" @click.stop>
+            <ChoiceChips
+              :question="group.choice.question"
+              :options="group.choice.options"
+              :reply="group.choice.reply"
+              :waiting="group.choice.waiting === true"
+              :disabled="choiceDisabled(group)"
+              @choose="onChoose(group, $event)"
+              @other="focusComposer"
+            />
+          </div>
+        </template>
+
         <p
-          v-for="(err, index) in errorsOf(group)"
+          v-for="(err, index) in errorsToShow(group)"
           :key="`e-${index}`"
           class="ma-turn__error"
           @click="emit('select', group.key)"
         >
           {{ err }}
         </p>
-        <!-- 还在跑且还没有正文：只给一句状态，不编造内容 -->
+
+        <!-- 还在跑且还没有正文：只给一句状态，不编造内容；方案页不铺旧提示 -->
         <p
-          v-if="group.status === 'running' && !group.answer && !errorsOf(group).length"
+          v-if="group.status === 'running' && !schemeRun && !schemeRoundOf(group) && !hasVisibleContent(group) && !errorsOf(group).length"
           class="ma-turn__pending"
         >
           思考中…
@@ -76,6 +165,7 @@
 
     <!-- 输入条复用 ChatPanel 待发列表：附件、拖入、粘贴、麦克风与首页同一份代码 -->
     <ChatPanel
+      ref="composerRef"
       class="ma-flow__composer-panel"
       skin="workbench"
       composer-only
@@ -106,14 +196,22 @@
  * <p>约束：
  * - 卡片内容由 maRunView 归纳，本组件不读 spans 明细，思考链与工具正文留在右栏；
  * - 思考段只显示执行过程（含运行中状态），汇总算在路由卡上，不单出结论卡；
+ * - 多成员计划轮次里，每位成员的正文挂在**自己的卡**下面（谁写的看得出来），
+ *   其余轮次仍合并成下方「模型回答」；
  * - 回答段与 Agent 管理页对话同一套 Markdown 渲染，正文直接给用户；
  * - 新内容到达时只在「用户仍在看最后一轮」的情况下自动滚到底，避免打断回看；
  * - 输入条复用 ChatPanel，不另起第三套待发列表。
  */
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import type { MaRunGroup } from '@/components/runtime/ma/maRunView'
+import {
+  buildMaRoundConversation,
+  type MaRoundConversation
+} from '@/components/runtime/ma/maRoundConversation'
+import MaRoundTurn from '@/components/runtime/ma/MaRoundTurn.vue'
 import MaRunCard from '@/components/runtime/ma/MaRunCard.vue'
 import ChatPanel from '@/components/runtime/ChatPanel.vue'
+import ChoiceChips from '@/components/runtime/workbench/chat/ChoiceChips.vue'
 import UserAttachmentStrip from '@/components/runtime/UserAttachmentStrip.vue'
 import { type OutgoingFile, type UserAttachmentView } from '@/components/runtime/userMessageImages'
 import { renderMarkdownMemo } from '@/utils/simpleMarkdown'
@@ -139,6 +237,14 @@ const props = defineProps<{
   blockedHint?: string
   /** 是否已与后端断开、只能等落库 */
   detached?: boolean
+  /**
+   * 本页是否以方案自己为根（MA 运行页的虚拟根入口）。
+   *
+   * <p>为真时每一轮都按方案段投影：计划帧到达前不画旧的路由 / 子 Agent 协作卡，
+   * 避免开跑、点选续跑、刷新回放时先闪旧卡再切新样式。
+   * 绑根 Agent 运行页（没有本轮名单）仍为假，保持原有协作卡。
+   */
+  schemeRun?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -148,9 +254,13 @@ const emit = defineEmits<{
   send: [content: string, images?: string[], files?: OutgoingFile[], order?: Array<'image' | 'file'>]
   /** 运行中点停止；处理仍由父组件（会话取消接口）负责 */
   stop: []
+  /** 用户点了停等选项：回传所属助手轮 key、option id 与文案，父组件按「同一轮续跑」发送 */
+  'choice-selected': [turnKey: string, optionId: string, label: string]
 }>()
 
 const scroller = ref<HTMLElement>()
+/** 中栏输入条：点「其它」时把焦点送回输入框，与主页同一交互 */
+const composerRef = ref<InstanceType<typeof ChatPanel>>()
 
 /** 最后一轮 key：决定新内容到达时是否自动跟随滚动 */
 const lastKey = computed(() => props.groups[props.groups.length - 1]?.key ?? '')
@@ -169,6 +279,134 @@ function errorsOf(group: MaRunGroup): string[] {
 }
 
 /**
+ * 方案本轮计划的对话投影：按 group.key 缓存，模板与滚动签名共用同一份。
+ *
+ * <p>命中口径与对话页同一条纯函数：计划带成员 / 光标、或块上已有方案身份即算。
+ * 方案运行页额外传 {@code expectScheme}：虚拟根没有方案身份块，计划帧又要等判路由，
+ * 只按块判准入会让开跑后的这段路落到旧协作卡；放宽准入后入口帧一到就出方案头，
+ * 计划到了再原位补名单。单专家 / 工作流 / 旧会话仍返回 undefined。
+ */
+const schemeRounds = computed(() => {
+  const map = new Map<string, MaRoundConversation>()
+  for (const group of props.groups) {
+    if (!group.assistant) {
+      continue
+    }
+    const round = buildMaRoundConversation({
+      turn: group.assistant,
+      plan: group.plan,
+      expectScheme: props.schemeRun === true
+    })
+    if (round) {
+      map.set(group.key, round)
+    }
+  }
+  return map
+})
+
+/**
+ * 取本轮方案计划的对话投影。
+ *
+ * @param group 运行轮次
+ * @return 投影；不是方案计划轮次时 undefined
+ */
+function schemeRoundOf(group: MaRunGroup): MaRoundConversation | undefined {
+  return schemeRounds.value.get(group.key)
+}
+
+/**
+ * 本轮投影里是否已经有成员署名消息（方案头占位不算）。
+ *
+ * <p>方案运行页据此判断「正文 / 选项是否已挂进成员卡」：没有成员消息时
+ * 仍要把整轮正文与选项补在方案头下面，不能因为走方案段就吞掉内容。
+ *
+ * @param group 运行轮次
+ * @return true 表示已有成员消息
+ */
+function hasMemberMessages(group: MaRunGroup): boolean {
+  return schemeRoundOf(group)?.messages.some((message) => message.kind === 'member') === true
+}
+
+/**
+ * 本轮是否已有任何可读内容（成员正文 / 汇总回答 / 计划成员消息）。
+ *
+ * <p>「思考中…」只在真的一片空白时出现，不能盖在已经流出的成员消息上。
+ *
+ * @param group 运行轮次
+ * @return true 表示已经有内容
+ */
+function hasVisibleContent(group: MaRunGroup): boolean {
+  if ((group.answer || '').trim()) {
+    return true
+  }
+  if (schemeRoundOf(group)?.messages.length) {
+    return true
+  }
+  return group.cards.some((card) => !!(card.answer || '').trim())
+}
+
+/**
+ * 本轮要单列的失败说明。
+ *
+ * <p>方案轮次的失败已经挂进对应成员 / 方案主的署名消息，这里不再重复画一遍；
+ * 只剩进度、没有任何消息时才退回原来的整轮失败行，避免失败被吞掉。
+ *
+ * @param group 运行轮次
+ * @return 要显示的失败说明
+ */
+function errorsToShow(group: MaRunGroup): string[] {
+  // 只有真正有成员署名消息时才把失败收进成员卡；方案头占位不算，否则失败会被吞掉
+  if (hasMemberMessages(group)) {
+    return []
+  }
+  return errorsOf(group)
+}
+
+/**
+ * 本轮选项是否禁止点击：只在最后一轮、仍在等待、且不在发送 / 断线时开放。
+ *
+ * @param group 运行轮次
+ * @return true 表示置灰
+ */
+function choiceDisabled(group: MaRunGroup): boolean {
+  if (props.sending || props.detached) {
+    return true
+  }
+  if (group.key !== lastKey.value) {
+    return true
+  }
+  return group.choice?.waiting !== true
+}
+
+/**
+ * 点选项：把所属助手轮、后端 option id 与文案交回父组件，由它走与主页相同的「回复续跑」。
+ *
+ * <p>带上轮次 key 的原因：试跑页要在等待中的那一轮原位续跑，不能再新开一张用户气泡 +
+ * 助手轮（那样计划卡会出现第二张）。
+ *
+ * @param group  选项所在的运行轮次
+ * @param option 被点中的选项
+ */
+function onChoose(group: MaRunGroup, option: { id: string; label: string }) {
+  emit('choice-selected', group.assistant?.key || '', option.id, option.label)
+}
+
+/**
+ * 方案本轮计划里的选项：与其它轮次走同一个续跑出口，不另开协议。
+ *
+ * @param group  选项所在的运行轮次
+ * @param option 被点中的选项（成员卡直接回传原始 option）
+ */
+function onRoundChoose(group: MaRunGroup, option: { id: string; label: string }) {
+  onChoose(group, option)
+}
+
+/** 点「其它 / 自填」：只聚焦输入框，不提交任何文案。 */
+function focusComposer() {
+  composerRef.value?.focusComposer()
+}
+
+/**
  * 回答正文渲染：流式时用流式渲染（未闭合的代码块也能看），结束后用普通渲染。
  *
  * <p>带位置键缓存：汇总改流式后正文每帧都在变，同内容重复解析会把中栏拖卡；
@@ -179,6 +417,21 @@ function errorsOf(group: MaRunGroup): string[] {
  */
 function markdown(group: MaRunGroup): string {
   return renderMarkdownMemo(`ma-answer-${group.key}`, group.answer, group.status === 'running')
+}
+
+/**
+ * 单张成员卡的正文渲染：与整段回答同一套渲染，缓存键按轮次 + 卡片隔离。
+ *
+ * @param group 运行轮次
+ * @param card  该成员卡
+ * @return HTML 字符串
+ */
+function cardMarkdown(group: MaRunGroup, card: { key: string; answer?: string }): string {
+  return renderMarkdownMemo(
+    `ma-member-${group.key}-${card.key}`,
+    card.answer || '',
+    group.status === 'running'
+  )
 }
 
 /** 滚到底部 */
@@ -195,10 +448,19 @@ function scrollToBottom() {
  */
 const scrollSignature = computed(() =>
   props.groups
-    .map(
-      (group) =>
-        `${group.key}:${group.cards.length}:${group.cards.map((card) => card.status).join(',')}:${group.status}:${group.answer.length}`
-    )
+    .map((group) => {
+      const round = schemeRoundOf(group)
+      /*
+       * 方案轮次的实际视觉内容在成员消息里（正文 / 文件 / 选项），
+       * 只把进度状态与各条消息长度卷进签名，流式增量才能继续跟到底。
+       */
+      const roundSignature = round
+        ? `${round.progress.map((step) => step.state).join('')}/${round.messages
+            .map((message) => `${message.card.answer.length}:${message.card.files.length}:${message.choice?.reply || ''}:${message.choice?.options.length ?? 0}`)
+            .join(',')}`
+        : ''
+      return `${group.key}:${group.plan ? `${group.plan.planId}:${group.plan.state}:${group.plan.cursor?.stepIndex ?? 0}` : ''}:${group.cards.length}:${group.cards.map((card) => `${card.status}/${(card.answer || '').length}`).join(',')}:${group.status}:${group.answer.length}:${roundSignature}`
+    })
     .join('|')
 )
 
@@ -352,6 +614,20 @@ function onSend(
   text-align: right;
 }
 
+/*
+ * 方案本轮计划：问题下方直接是名单进度与成员消息，与用户气泡拉开一点距离。
+ * 不再包一层大卡，也不在这里改选项交互。
+ */
+.ma-turn__round {
+  margin-top: 12px;
+  cursor: pointer;
+}
+
+/* 停等选项：与主页同一套芯片，只补一点与上方内容的间距 */
+.ma-turn__choice {
+  margin-top: 4px;
+}
+
 /* 2) 模型思考：无外框、无左侧缩进，与提问拉开距离；块内只有路由 / 子 Agent 卡 */
 .ma-run {
   margin-top: 12px;
@@ -363,6 +639,20 @@ function onSend(
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+/* 一张卡 + 它自己的正文：同一成员的正文紧跟卡片，与下一位拉开 8px */
+.ma-run__item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+/* 成员正文：与「模型回答」同一套 .md 口径，只收掉顶部外边距并给左侧对齐缩进 */
+.ma-run__member-answer {
+  margin: 0 0 0 16px;
+  cursor: pointer;
 }
 
 /* 3) 模型回答：左对齐正文，与对话页 answer 区一致，不加气泡底色 */

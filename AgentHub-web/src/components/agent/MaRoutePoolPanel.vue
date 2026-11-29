@@ -105,6 +105,26 @@
           <el-switch v-model="row.enabled" :active-value="1" :inactive-value="0" :disabled="!canEdit" />
         </template>
       </el-table-column>
+      <!--
+        闸门：一个开关就够（就是「这是闸门」），不再拆检查 / 验收 / 评审 / 测试四套标记。
+        关闭表示「未打标」，服务端仍按名称 / 简介关键词兜底，老方案不迁移也照旧上场。
+
+        只在普通方案展示：对话入口只负责判定与分发，不检查打回，入口运行也不读这个标记。
+        列隐藏不清值——行上的 isGate 仍随详情回填并原样提交，库里旧值不会被抹掉。
+      -->
+      <el-table-column v-if="!isEntry" label="闸门" width="80" align="center">
+        <template #default="{ row }">
+          <el-tooltip placement="top" :content="gateHint">
+            <el-switch
+              v-model="row.isGate"
+              :active-value="1"
+              :inactive-value="0"
+              :disabled="!canEdit"
+              aria-label="标记为闸门"
+            />
+          </el-tooltip>
+        </template>
+      </el-table-column>
       <el-table-column label="移除" width="72" align="center">
         <template #default="{ $index }">
           <el-button link type="danger" :disabled="!canEdit" @click="onRemove($index)">移除</el-button>
@@ -187,6 +207,11 @@ const poolHint = computed(() =>
     ? '对话入口的路由池可加单兵 Agent、其它方案、已发布工作流。名称可改，编码、备注在基础信息里只读。简介只读，来自目标自己的说明。去重：同一专家既裸加入、又被某套入池方案包含时，保存保留方案、去掉裸专家。'
     : '路由池可加单兵 Agent、其它方案、已发布工作流。简介只读，来自目标自己的说明，供判路由引用。去重与运行相同：同一专家既裸加入、又被入池方案包含时，保存保留方案、去掉裸专家。执行顺序只在「路由后串行」里可改。'
 )
+
+/**
+ * 「闸门」开关的悬浮说明：显式标记与关键词兜底的关系。
+ */
+const gateHint = '打开＝显式闸门：交付之后按序上场验收，名称不含「检查 / 验收」也会进场；关闭＝未打标，仍按名称 / 简介里的关键词兜底。询问型与交付者不会被当成闸门。'
 
 /**
  * 分组添加：三条命令对应三类目标，不在表里再手填意图。

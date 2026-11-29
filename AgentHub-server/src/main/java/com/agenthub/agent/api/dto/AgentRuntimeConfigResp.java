@@ -84,4 +84,10 @@ public class AgentRuntimeConfigResp {
 
     /** 竞争选优（模板=COMPETE）的选优策略：JUDGE_PICK（默认）/ FIRST_SUCCESS */
     private String competeStrategy;
+
+    /** 业务方案是否生成本轮计划；旧方案 / 未配置恒为 false */
+    private Boolean maRoundPlanEnabled;
+
+    /** 业务方案是否打开主及时纠错；旧方案 / 未配置恒为 false */
+    private Boolean maTimelyCorrection;
 }

@@ -33,6 +33,11 @@ public record ParticipantView(String id, String name, String kind, String routeK
     public static final String KIND_WORKFLOW = "workflow";
     /** 真汇总：汇总模型自己的推理与结论，排在所有子专家之后 */
     public static final String KIND_CONCLUSION = "conclusion";
+    /**
+     * 方案主的短交接（主及时纠错专用）：只承接一句交接文案与判定思考，
+     * 不展开工具、不参与路由结果。前端按这一类型把它渲染成交接消息，而不是成员卡。
+     */
+    public static final String KIND_SCHEME_MAIN = "scheme-main";
 
     /** 归一化：空串与非法层级不应把展示层打崩。 */
     public ParticipantView {
@@ -64,6 +69,21 @@ public record ParticipantView(String id, String name, String kind, String routeK
      */
     public static ParticipantView scheme(String id, String name, String routeKey, int depth) {
         return new ParticipantView(id, name, KIND_SCHEME, routeKey, depth);
+    }
+
+    /**
+     * 方案主短交接参与者（主及时纠错专用）。
+     *
+     * <p>与 {@link #scheme} 分开一个类型：方案外壳本身已有自己的块，短交接只是主的一句署名，
+     * 前端据此把交接文案与判定思考渲染成交接消息，不混进方案卡或成员卡。
+     *
+     * @param id    稳定标识（同一计划内唯一；每条交接一条，避免与前一条的思考串块）
+     * @param name  方案展示名
+     * @param depth 当前嵌套层级
+     * @return 短交接身份
+     */
+    public static ParticipantView schemeMain(String id, String name, int depth) {
+        return new ParticipantView(id, name, KIND_SCHEME_MAIN, "", depth);
     }
 
     /**

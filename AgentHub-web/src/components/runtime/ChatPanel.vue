@@ -1,13 +1,14 @@
 <template>
   <!--
     正文加载中沿用 Element Plus 的 v-loading（与左栏历史列表同一套），不另做骨架：
-    只在「当前没有任何消息可展示」时铺遮罩，已有会话之间切换不会多闪一层；
-    加载期间不渲染空态。
+    只在「时间线里一条轮次都没有」时铺遮罩，加载期间不渲染空态。
+    本轮已经发出（sending）时不铺遮罩；只要已有用户行或助手段（含入口卡）就完全不铺：
+    遮罩会连刚发出的问题气泡、已经出现的入口段一起盖住，看起来就是「先空白再整块弹出」。
   -->
   <div
     class="chat"
     :class="{ 'is-workbench': isWorkbench, 'is-composer-only': composerOnly }"
-    v-loading="threadLoading && !rows.length"
+    v-loading="threadLoading && !sending && !turns.length"
   >
     <div v-if="!composerOnly" ref="scroller" class="messages" @scroll.passive="onScroll">
       <!--
@@ -54,8 +55,51 @@
           <UserTurnRow :turn="row.turn" :attachments="attachmentsOfTurn(row.turn)" />
         </template>
 
-        <!-- 计划执行模式：顺序钉死（计划思考 → 计划卡 → 按步执行 → 终答） -->
-        <div v-else-if="row.flow" class="speak-row is-assistant">
+        <!--
+          助手轮按段组合，不再是「一条轮次四选一」：
+          入口段（有网关身份且分发句已到）→ 方案段（有方案身份 / 计划名单）→ 单 Agent P&E → 原有多路由。
+          各段独立判断，入口段在方案身份到达前就能出，方案段晚到时原位往上补。
+        -->
+        <template v-else>
+        <!--
+          助手轮的段容器：入口段与方案段上下排、互不挤压；单 Agent / 工作流也放在这里，
+          保证「一条轮次多段」不会在横排 flex 里并排成两列。
+        -->
+        <div class="row-stack">
+        <!--
+          入口分发段：只从智能网关发出且不是方案自入口时出现，正文就是「交给{方案名}」。
+          它不依赖计划 / 名单 / 方案头，分发句一到立刻出；没有思考折叠、没有旧路由卡。
+        -->
+        <div v-if="row.entrySegment" class="ma-round-row">
+          <MaRoundTurn
+            :turn="row.turn"
+            :conversation="entryConversationOf(row.entrySegment)"
+            :choice-enabled="false"
+            :page-active="pageActive"
+          />
+        </div>
+
+        <!--
+          方案本轮计划：不进单 Agent P&E 的「计划卡 + 逐步执行 + 一段总答」模板，
+          改走与 MA 调试页中栏同一份投影：轻量进度 + 署名成员消息 + 方案主短交接。
+        -->
+        <div v-if="row.schemeRound" class="ma-round-row">
+          <MaRoundTurn
+            :turn="row.turn"
+            :conversation="row.schemeRound"
+            :choice-enabled="choiceClickable(row.turn)"
+            :page-active="pageActive"
+            @choose="onChoice(row.turn, $event)"
+            @other="onChoiceOther(row.turn)"
+          />
+        </div>
+
+        <!--
+          计划执行模式（单 Agent P&E）：顺序钉死（计划思考 → 计划卡 → 按步执行 → 终答）。
+          已经有入口段时这一轮由入口段接管，等方案段到了再往下接；
+          单 Agent / 工作流没有入口段，条件恒真，行为与本刀前一致。
+        -->
+        <div v-else-if="row.flow && !row.entrySegment" class="speak-row is-assistant">
           <div
             class="msg-avatar is-assistant"
             :style="assistantAvatarStyle(row.turn)"
@@ -84,19 +128,9 @@
             </template>
           </div>
           <!-- 计划流同样不在卡片头挂展示名：名称只出现在终答气泡上方，避免和计划卡抢身份 -->
-          <!-- Router 试跑的编排调度卡：在用户气泡之后、思考与终答之前，数据只读不落库 -->
-          <RouterTimeline
-            v-if="showRouterCard(row.turn)"
-            :trace-data="routerTrace?.model ?? null"
-            :status="routerCardStatus(row.turn)"
-            :error="routerTrace?.error ?? ''"
-            :loading="routerTrace?.loading === true"
-            :trace-id="routerTrace?.traceId ?? ''"
-            @refresh="emit('refresh-router')"
-            @open-gantt="emit('open-gantt')"
-          />
           <!-- 1. 计划阶段的思考（可折叠）。出计划本身也有推理，不能只给执行阶段留思考位 -->
-          <div v-if="row.flow.planPhase.length" class="think-block">
+          <!-- 方案本轮计划的规划推理在计划卡之后展示，这里只服务单 Agent P&E 的「先想再做」 -->
+          <div v-if="row.flow.planPhase.length && !isSchemePlan(row.flow.plan)" class="think-block">
             <button
               type="button"
               class="think-toggle"
@@ -112,31 +146,50 @@
             </div>
           </div>
 
-          <!-- 2. 执行计划卡：待批准 / 执行中 / 已完成 -->
-          <div v-if="row.flow.plan" class="plan-block">
-            <div class="plan-head">
-              <div class="section-label answer-label">执行计划</div>
-              <el-tag size="small" effect="plain" :type="planTagType(row.flow.plan.state)">
-                {{ planStateText(row.flow.plan.state) }}
-              </el-tag>
+          <!-- 2. 执行计划卡：待批准 / 执行中 / 已完成。与方案运行页共用 PlanCard，不各画一套 -->
+          <PlanCard
+            v-if="row.flow.plan"
+            :plan="row.flow.plan"
+            :running="!row.turn.planPending && approving && row.flow.plan.state === 'EXECUTING'"
+          >
+            <template v-if="canApprove && row.turn.planPending" #actions>
+              <div class="plan-actions">
+                <el-button type="primary" size="small" :loading="approving" @click="onApprove(row.turn)">批准执行</el-button>
+                <el-button size="small" :disabled="approving" @click="onReject(row.turn)">取消</el-button>
+              </div>
+            </template>
+          </PlanCard>
+
+          <!-- Router 试跑的编排调度卡：方案本轮计划之后、执行过程与终答之前，数据只读不落库 -->
+          <RouterTimeline
+            v-if="showRouterCard(row.turn)"
+            :trace-data="routerTrace?.model ?? null"
+            :status="routerCardStatus(row.turn)"
+            :error="routerTrace?.error ?? ''"
+            :loading="routerTrace?.loading === true"
+            :trace-id="routerTrace?.traceId ?? ''"
+            @refresh="emit('refresh-router')"
+            @open-gantt="emit('open-gantt')"
+          />
+
+          <!--
+            方案本轮计划的执行过程：子 Agent 的 route / 思考 / 工具按实际发生顺序展示在计划卡之后。
+            它不是 P&E 的「第 N 步」块，因此不复用 turnSections.execution。
+          -->
+          <div v-if="isSchemePlan(row.flow.plan) && row.flow.planPhase.length" class="think-block">
+            <button
+              type="button"
+              class="think-toggle"
+              :aria-expanded="isOpen(row.turn, PHASE_KEY, true)"
+              :aria-label="isOpen(row.turn, PHASE_KEY, true) ? '收起执行过程' : '展开执行过程'"
+              @click.stop.prevent="toggle(row.turn, PHASE_KEY, true)"
+            >
+              <span class="section-label">执行过程</span>
+              <span class="chevron" :class="{ open: isOpen(row.turn, PHASE_KEY, true) }" aria-hidden="true" />
+            </button>
+            <div v-show="isOpen(row.turn, PHASE_KEY, true)" class="think-panel">
+              <ProcessTimeline :steps="row.flow.planPhase" :streaming="row.turn.status === 'streaming'" />
             </div>
-            <ol class="plan-steps">
-              <li v-for="step in row.flow.plan.steps" :key="step.seq" class="plan-step">
-                <span class="plan-seq">{{ step.seq }}</span>
-                <span class="plan-text">
-                  <span class="plan-title">{{ step.title }}</span>
-                  <span v-if="step.detail" class="plan-detail">{{ step.detail }}</span>
-                </span>
-              </li>
-            </ol>
-            <div v-if="canApprove && row.turn.planPending" class="plan-actions">
-              <el-button type="primary" size="small" :loading="approving" @click="onApprove(row.turn)">批准执行</el-button>
-              <el-button size="small" :disabled="approving" @click="onReject(row.turn)">取消</el-button>
-            </div>
-            <!-- 批准后接口要跑完整轮才返回：这段时间必须有进行态，不能只剩一个转圈的按钮 -->
-            <p v-else-if="approving && row.flow.plan.state === 'EXECUTING'" class="plan-running">
-              已批准，正在按计划逐步执行…
-            </p>
           </div>
 
           <!-- 3. 按步执行：每步含自己的思考（可折叠）与结果，顺序即执行顺序 -->
@@ -233,8 +286,12 @@
         </article>
         </div>
 
-        <!-- 非计划流程（REACT / ROUTER）：保持原有「思考过程 + 块顺序」渲染 -->
-        <div v-else class="speak-row is-assistant">
+        <!--
+          非计划流程（REACT / ROUTER）：保持原有「思考过程 + 块顺序」渲染。
+          已有入口段时不再并排画旧的网关 / 路由卡：分发句由入口卡表达，
+          否则同一句会以「交给 X」和「路由到 X」出现两遍。
+        -->
+        <div v-else-if="!row.entrySegment" class="speak-row is-assistant">
           <!-- 工作台有聊天块时，行首大 avatar 让位：身份改挂在每一块自己的头像 + 名称上，
                否则 36px 头像会贴在块列表左侧，看起来像「外包作答 Agent」 -->
           <div
@@ -442,6 +499,8 @@
           </p>
         </article>
         </div>
+        </div>
+        </template>
       </div>
     </div>
 
@@ -486,10 +545,12 @@
 /**
  * 运行 / 工作台对话区。所属域：runtime。只展示传入的时间线，不自己请求接口。
  *
- * 两种渲染分支：
+ * 助手轮按段组合（各段独立判断、互不遮蔽）：
+ * - 入口段：从智能网关发出且分发句已到时，先出一张「交给{方案名}」入口卡；
+ * - 方案段：有方案身份 / 计划名单时走 {@code MaRoundTurn} 的方案投影；
  * - 计划执行模式（含 plan / step 块）：顺序钉死为
  *   计划思考（可折叠）→ 计划卡 → 按步执行（每步含可折叠思考与结果）→ 终答。
- *   终答与草稿一律排在计划卡之后，绝不抢到前面。
+ *   终答与草稿一律排在计划卡之后，绝不抢到前面；
  * - REACT / ROUTER：沿用「思考过程（按子 Agent 分块）+ 块顺序」渲染。
  *
  * 工作台皮肤额外：输入框 @ 指定线路（提及片与 query 分离）、输入区徽标显示线路状态；
@@ -501,7 +562,8 @@ import { computed, nextTick, onErrorCaptured, onMounted, onUpdated, reactive, re
 import type {
   AssistantBlock,
   ChatTurn,
-  RouterTraceView
+  RouterTraceView,
+  TrialPlanView
 } from '@/types/runtime'
 import type { WorkbenchRouteOption } from '@/types/workbench'
 import { ElMessage } from 'element-plus'
@@ -513,18 +575,22 @@ import {
   foldInterimAnswers,
   isPlanFlow,
   lanesForDebugSkin,
-  planStateText,
   processLanes,
   splitPreprocessItems,
   stepStateText,
   turnSections
 } from '@/components/runtime/trialMessages'
+import { buildChatRows, type ChatRow } from '@/components/runtime/chatRowModel'
+import type { MaRoundConversation } from '@/components/runtime/ma/maRoundConversation'
+import type { MaEntrySegment } from '@/components/runtime/ma/maEntrySegment'
+import MaRoundTurn from '@/components/runtime/ma/MaRoundTurn.vue'
 import {
   attachmentsOfTurn,
   type OutgoingFile,
   type UserAttachmentView
 } from '@/components/runtime/userMessageImages'
 import PreprocessResultBox from '@/components/runtime/PreprocessResultBox.vue'
+import PlanCard from '@/components/runtime/PlanCard.vue'
 import type { TurnSections } from '@/components/runtime/trialMessages'
 import ProcessTimeline from '@/components/runtime/ProcessTimeline.vue'
 import { buildParticipantFeed, feedWaitsForEntry, isFinishedStatusShell, showLooseAssistant, visitParticipantCards } from '@/components/runtime/workbench/workbenchParticipantFeed'
@@ -857,21 +923,31 @@ function onStepHead(item: ChatTurn, seq: number, stepCount: number) {
   toggle(item, stepKey(seq), true)
 }
 
-/** 计划状态对应的标签色。失败用 danger，待批准用 warning 提示需要人工介入 */
-function planTagType(state?: string): 'primary' | 'success' | 'info' | 'warning' | 'danger' {
-  if (state === 'PENDING') {
-    return 'warning'
+/**
+ * 是否是「方案本轮计划」（plan.cursor 为方案执行坐标），而不是单 Agent P&E 的步骤外壳。
+ * 两者复用同一张计划卡，但执行过程来源不同：方案看子 Agent 汇报，P&E 看 STEP 块。
+ * @param plan 计划卡视图；本轮没有计划时为空
+ */
+function isSchemePlan(plan?: TrialPlanView): boolean {
+  return !!plan?.cursor
+}
+
+/**
+ * 把入口段投影成「一次性对话」形状，复用 {@link MaRoundTurn} 渲染。
+ *
+ * <p>入口段只有一张卡、没有成员、没有进度，所以进度数组为空、choices 不挂：
+ * 它不产生思考折叠、不产生旧路由卡，也不参与成员结论下展。
+ *
+ * @param segment 入口段投影
+ * @return 只含一张卡牌的方案对话视图
+ */
+function entryConversationOf(segment: MaEntrySegment): MaRoundConversation {
+  return {
+    planId: segment.key,
+    mainName: segment.title,
+    progress: [],
+    messages: [{ key: segment.key, kind: 'handoff', title: segment.title, streaming: false, card: segment.card }]
   }
-  if (state === 'DONE') {
-    return 'success'
-  }
-  if (state === 'EXECUTING') {
-    return 'primary'
-  }
-  if (state === 'REJECTED') {
-    return 'info'
-  }
-  return 'danger'
 }
 
 const scroller = ref<HTMLElement>()
@@ -1613,17 +1689,13 @@ const foldOverride = reactive<Record<string, boolean>>({})
 const resultOpen = reactive<Record<string, boolean>>({})
 
 /**
- * 渲染行：每条对话配上它的计划分段视图（非计划流程为 undefined）。
+ * 渲染行：每条对话配上它的计划分段视图 / 方案对话投影。
  *
- * 用 computed 而不是模板里反复调函数：一次渲染周期内每轮只算一遍，
- * 也避免在模板里对可能为空的返回值做非空断言。
+ * <p>判定收在 {@link buildChatRows} 这条纯函数里（同一份逻辑有单测）。
+ * 用户轮无条件出行；助手轮的入口段 / 方案段 / 单 Agent P&E / 原有多路由各自独立判定，
+ * 入口段只看网关身份与分发行，方案段只认方案队长名单 / 方案身份 / 带 planId 的步骤。
  */
-const rows = computed<{ turn: ChatTurn; flow?: TurnSections }[]>(() =>
-  props.turns.map((turn) => ({
-    turn,
-    flow: turn.role === 'assistant' && isPlanFlow(turn) ? turnSections(turn.blocks) : undefined
-  }))
-)
+const rows = computed<ChatRow[]>(() => buildChatRows(props.turns))
 
 /** 当前流式中的助手轮；用于顶部粘性状态条。结束后为 null。 */
 const liveTurn = computed(() => {
@@ -1992,6 +2064,14 @@ function sendQuick(prompt: string) {
   composerRef.value?.sendPrompt(prompt)
 }
 
+/**
+ * 对外暴露的输入条能力：中栏「其它 / 自填」需要把焦点还给输入框。
+ * 只做聚焦，不改正文、不代替用户发送。
+ */
+defineExpose({
+  focusComposer: () => composerRef.value?.focus()
+})
+
 </script>
 
 <style scoped src="../../styles/chat-markdown.css"></style>
@@ -2094,6 +2174,27 @@ function sendQuick(prompt: string) {
 
 .row.assistant {
   justify-content: flex-start;
+}
+
+/*
+ * 方案本轮计划的对话行：占满对话宽度，内部进度行与成员消息按 640px 正文口径排；
+ * 不再套行首大头像（每位成员的消息自带头像）。
+ */
+.ma-round-row {
+  width: 100%;
+  min-width: 0;
+}
+
+/*
+ * 助手轮的段容器：入口段在上、方案段在下（菜单按段组合）。
+ * 外层 .row 仍是横排 flex，这里竖排，避免两段各占 100% 时被并排挤成两列。
+ */
+.row-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
 }
 
 .speak-row {
@@ -2531,79 +2632,13 @@ function sendQuick(prompt: string) {
   border-bottom: 2px solid var(--ah-primary, #635bff);
 }
 
-/* 计划卡：白底细框，与「最终回答」区分；步骤用序号圆点，读起来像清单 */
-.plan-block {
-  margin-top: 12px;
-  padding: 10px 12px;
-  border: 1px solid #e6e8ef;
-  border-radius: 10px;
-  background: #fafbff;
-}
-
-.plan-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.plan-steps {
-  margin: 8px 0 0;
-  padding: 0;
-  list-style: none;
-}
-
-.plan-step {
-  display: flex;
-  gap: 8px;
-  padding: 5px 0;
-  font-size: 13px;
-  line-height: 1.5;
-}
-
-.plan-seq {
-  flex: none;
-  width: 20px;
-  height: 20px;
-  color: var(--ah-primary, #635bff);
-  font-size: 12px;
-  font-weight: 650;
-  line-height: 20px;
-  text-align: center;
-  background: rgba(99, 91, 255, 0.1);
-  border-radius: 50%;
-}
-
-.plan-text {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-}
-
-.plan-title {
-  color: var(--ah-text, #1f2430);
-}
-
-.plan-detail {
-  margin-top: 2px;
-  color: var(--ah-text-secondary, #8b90a0);
-  font-size: 12px;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
+/* 计划动作按钮：卡片本体由 PlanCard 渲染，按钮由各页按权限插槽下发 */
 .plan-actions {
   display: flex;
   gap: 8px;
   margin-top: 10px;
   padding-top: 10px;
   border-top: 1px solid #ebedf3;
-}
-
-.plan-running {
-  margin: 8px 0 0;
-  color: var(--ah-primary, #635bff);
-  font-size: 12px;
 }
 
 /* 按步执行：左侧色条区分状态，标题行整行可点（该步有思考时） */

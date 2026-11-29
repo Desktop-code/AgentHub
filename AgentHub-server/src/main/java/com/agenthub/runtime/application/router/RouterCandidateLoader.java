@@ -160,7 +160,8 @@ public class RouterCandidateLoader {
             // MA 目标：装载时就定好执行来源，缺失只能跳过，不能再下探第二层
             if (item.isMaTarget()) {
                 AgentDef shell = maShell(spec, item);
-                Candidate candidate = new Candidate(route, shell, spec.maTarget(item.getMaDefId()).orElse(null));
+                Candidate candidate = new Candidate(route, shell, spec.maTarget(item.getMaDefId()).orElse(null),
+                        null, gateOf(item));
                 // 装载时没把超限的下一跳放进目标表；这里给出熔断文案，不要写成「已停用」
                 if (MaNestedContext.depth() >= AgentRuntimeConfig.MAX_MA_NEST_DEPTH) {
                     blocked.add(new BlockedCandidate(candidate, MaCandidate.TARGET_MA,
@@ -202,7 +203,7 @@ public class RouterCandidateLoader {
             if (item.isWorkflowTarget()) {
                 WorkflowRunSpec target = spec.workflowTarget(item.getWorkflowDefId()).orElse(null);
                 AgentDef shell = workflowShell(item, target);
-                Candidate candidate = new Candidate(route, shell, null, target);
+                Candidate candidate = new Candidate(route, shell, null, target, gateOf(item));
                 if (target == null) {
                     blocked.add(new BlockedCandidate(candidate, MaCandidate.TARGET_WORKFLOW,
                             "目标工作流「" + childLabel(shell) + "」未发布、已删除或已被移出路由池"));
@@ -217,7 +218,7 @@ public class RouterCandidateLoader {
             if (found.isEmpty()) {
                 continue;
             }
-            Candidate candidate = new Candidate(route, found.get());
+            Candidate candidate = new Candidate(route, found.get(), null, null, gateOf(item));
             String runMode = found.get().getRunMode();
             if (!runtime.allowsChildRunMode(runMode)) {
                 blocked.add(new BlockedCandidate(candidate, runMode == null ? "" : runMode,
@@ -229,6 +230,19 @@ public class RouterCandidateLoader {
             }
         }
         return new Candidates(usable, blocked);
+    }
+
+    /**
+     * 候选行上的显式闸门标记：{@code is_gate=1} 才算打标。
+     *
+     * <p>0 / 空都是「未打标」：判定层据此回落到名称 / 简介关键词，
+     * 老方案不迁移也能照旧把「检查 / 验收」认成闸门。
+     *
+     * @param item 方案候选行
+     * @return true 表示显式标记为闸门
+     */
+    private static Boolean gateOf(MaCandidate item) {
+        return item.getIsGate() != null && item.getIsGate() == 1;
     }
 
     /**

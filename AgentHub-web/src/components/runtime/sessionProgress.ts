@@ -131,19 +131,26 @@ export function runBlocksSending(activity: RunActivity): boolean {
  *
  * <p>MA 运行、工作台对话、管理端运行共用这一条，不再各写一套「什么时候显示停止」：
  * <ul>
- *   <li>运行还在进行（在途流 / 刷新后续跑）→ 只有停止，没有发送；</li>
- *   <li>工作流停在等待回复 → 停止与发送同时出现（发送即那句答复）；</li>
+ *   <li>运行还在进行（在途流 / 刷新后续跑 / 卡片仍在跑）→ 只有停止，没有发送；</li>
+ *   <li>工作流 / 方案停在「等待用户回复」→ 这一轮已经停下，只有发送（那句就是答复）；</li>
  *   <li>已经跑完 → 只有发送。</li>
  * </ul>
  *
- * @param activity 本轮三个运行信号
- * @return 两个按钮各自的显隐
+ * <p><b>两个按钮永不并排</b>：执行中只留暂停，停了或跑完才是发送。
+ * 等待回复这一拍看似「还能停」，但既不在跑就没有可中断的动作，
+ * 再摆一颗暂停只会和发送挤在一起，误导用户以为这一轮还在执行。
+ *
+ * @param activity 本轮四个运行信号
+ * @return 两个按钮各自的显隐，最多一个为真
  */
 export function composerButtons(activity: RunActivity): { stop: boolean; send: boolean } {
-  return {
-    stop: runStoppable(activity),
-    send: !runBlocksSending(activity)
+  const inFlight = activity.sending === true || activity.resuming === true
+  // 等待用户回复且没有在途流：只给发送，答复就是这一句
+  if (activity.waitingReply === true && !inFlight) {
+    return { stop: false, send: true }
   }
+  const stop = runStoppable(activity)
+  return { stop, send: !stop }
 }
 
 /**

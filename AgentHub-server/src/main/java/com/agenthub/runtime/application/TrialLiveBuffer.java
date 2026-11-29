@@ -11,6 +11,7 @@ import com.agenthub.runtime.domain.model.PreprocessView;
 import com.agenthub.runtime.domain.model.StepView;
 import com.agenthub.runtime.domain.model.WorkflowRunView;
 import com.agenthub.runtime.domain.service.GeneratedFileMarker;
+import com.agenthub.runtime.domain.service.ClosingSentence;
 import com.agenthub.runtime.domain.service.ParticipantJson;
 import com.agenthub.runtime.domain.service.PlanJson;
 import com.agenthub.runtime.domain.service.PreprocessJson;
@@ -576,7 +577,7 @@ public class TrialLiveBuffer {
          */
         @Override
         public void endParticipant(ParticipantView participant, String state, String note) {
-            String payload = ParticipantJson.payload(participant, state, note);
+            String payload = ParticipantJson.payload(participant, state, note, ClosingSentence.current());
             if (payload == null) {
                 return;
             }

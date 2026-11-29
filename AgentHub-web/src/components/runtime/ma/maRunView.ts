@@ -11,22 +11,23 @@
  * - 不修改 RouterTrialExecutor 的任何执行 / 选优语义，只做展示归纳。
  */
 import type { ObsSpan } from '@/types/obs'
-import type { AssistantBlock, ChatTurn } from '@/types/runtime'
+import type { AssistantBlock, ChatTurn, TrialChoiceView, TrialPlanView } from '@/types/runtime'
 import type { TimelineCardStatus } from '@/components/runtime/routerTimeline'
 import {
   attachPreprocessToCard,
   orderPreprocessItems,
   processLanes,
+  turnSections,
   type PreprocessPresentation
-} from '@/components/runtime/trialMessages'
-import { looksLikeRouteMachineJson } from '@/components/runtime/workbench/workbenchMessageMeta'
+} from '../trialMessages.ts'
+import { looksLikeRouteMachineJson } from '../workbench/workbenchMessageMeta.ts'
 import {
   LANE_TEMPLATE_COMPETE,
   LANE_TEMPLATE_FIXED_PARALLEL,
   LANE_TEMPLATE_ROUTER_PARALLEL,
   type OrchestrationLaneModel,
   type OrchestrationLaneRow
-} from '@/utils/orchestrationLane'
+} from '../../../utils/orchestrationLane.ts'
 
 /** 一轮运行对应的追踪数据；spans 为空表示还没采到或没有追踪权限 */
 export interface MaTurnTrace {
@@ -70,8 +71,18 @@ export interface MaRunCard {
   status: TimelineCardStatus
   /** 摘要：路由卡＝命中/派发名单；子 Agent 卡恒为空 */
   summary: string
-  /** 该卡总耗时（毫秒）；0 表示拿不到时间 */
+  /**
+   * 该卡总耗时（毫秒）；0 表示拿不到时间
+   */
   durationMs: number
+  /**
+   * 这一位自己的正文（仅多成员计划的轮次）。
+   *
+   * <p>为什么挂在卡上：一轮计划里多位成员依次上场，把他们的正文拼成一段「模型回答」，
+   * 读者分不清是谁写的（询问者的提问下面会接一整篇设计稿）。多成员计划按参与者身份
+   * 拆回各自的卡；单专家 / 旧轮次仍走统一正文，口径不变。
+   */
+  answer?: string
   /** 左侧 4px 色条颜色；与右栏图例、日志节点颜色一致 */
   color: string
   /**
@@ -91,14 +102,40 @@ export interface MaRunGroup {
   question: string
   userTurn?: ChatTurn
   assistant?: ChatTurn
+  /**
+   * 本轮计划卡（单 Agent P&E / 业务方案本轮计划）。
+   * 与对话页同一套投影：由 {@link turnSections} 从同一批块里切出，不另算一份；
+   * 中栏按「用户发言 → 计划卡 → 路由卡」顺序渲染，右栏明细也读它。
+   */
+  plan?: TrialPlanView
+  /**
+   * 本轮等待用户拍板的选项（方案停等）。
+   *
+   * <p>与对话页共用同一批 choice 块，只是从 turnSections 之外单独取一份：
+   * 计划卡 / 路由卡仍按原顺序渲染，chips 固定放在本轮内容最下方。
+   */
+  choice?: TrialChoiceView
   /** 本轮 obs trace；可能为空（权限缺失 / 还没采到 / 历史旧轮） */
   trace?: MaTurnTrace
+  /**
+   * 本轮的全部 trace：首条在前，停等点选续跑追加在后。
+   *
+   * <p>为什么一轮会有多条：方案停等后点选项会**再开一条** trace 续跑，标题是本条回复
+   * 而不是原问，按标题只能对上首条；中栏要看到「设计 / 实现」上场，就必须把续跑那条
+   * 也并回同一轮（见 {@link attachTraces} 第 4 步）。
+   */
+  traces?: MaTurnTrace[]
   cards: MaRunCard[]
   /** 本轮整体状态 */
   status: 'running' | 'done' | 'error'
   /** 本轮总耗时（毫秒） */
   durationMs: number
-  /** 助手终答全文；中栏「模型回答」直接渲染它，不在思考段铺开 */
+  /**
+   * 助手终答全文；中栏「模型回答」直接渲染它，不在思考段铺开。
+   *
+   * <p>多成员计划的轮次会按参与者把正文拆回各自的卡（{@link MaRunCard#answer}），
+   * 此时这里只剩无法归属的正文；空串表示正文都在卡上。
+   */
   answer: string
   /** 本轮 Agent 名 → 唯一角色色；中栏色条、右栏图例与日志共用这一份 */
   colors: Record<string, string>
@@ -459,6 +496,104 @@ function isParallelLike(model: OrchestrationLaneModel): boolean {
 }
 
 /**
+ * 解析 span attrs；坏 JSON 退回空表，展示层不能因一条脏数据整轮不画。
+ *
+ * @param span obs 步骤
+ * @return 扁平 attrs
+ */
+function attrsOf(span: ObsSpan): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(span.attrsJson || '{}')
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {}
+  } catch {
+    return {}
+  }
+}
+
+/**
+ * 本轮计划锁定的成员展示名。
+ *
+ * <p>计划一旦生成，中栏子 Agent 卡就只能来自这份名单：外壳 / 编排根 / 中途重路由
+ * 拉进来的新人都不会因为 obs 里多了一个 AGENT 就多出一张卡。
+ *
+ * @param group 本轮运行
+ * @return 成员名集合；没有计划时为空集
+ */
+function plannedMemberTitles(group: MaRunGroup): Set<string> {
+  const names = new Set<string>()
+  for (const member of group.plan?.members || []) {
+    const title = (member.title || '').trim()
+    if (title) {
+      names.add(title)
+    }
+  }
+  return names
+}
+
+/**
+ * 本轮里被标成「方案」的参与者名。
+ *
+ * <p>主页对话挂入口网关时，中栏会先看到「路由到 游戏研发团队」这一行；
+ * 它是被路由进来的方案外壳，不是本次派发的子 Agent。回放块的 participantKind
+ * 会带上 scheme，据此把它从名单 / 子卡里剔掉。
+ *
+ * @param group 本轮运行
+ * @return 方案外壳名集合
+ */
+function schemeNamesOf(group: MaRunGroup): Set<string> {
+  const names = new Set<string>()
+  for (const block of group.assistant?.blocks || []) {
+    if ((block.participantKind || '') !== 'scheme') {
+      continue
+    }
+    const name = (block.participantName || '').trim()
+    if (name) {
+      names.add(name)
+    }
+  }
+  return names
+}
+
+/**
+ * 这一张子卡是不是方案外壳 / 方案编排根，而不是本次派发的真专家。
+ *
+ * @param row        泳道子行
+ * @param schemeNames 方案参与者名
+ * @return true 表示应从中栏子卡里剔除
+ */
+function isSchemeCard(row: OrchestrationLaneRow, schemeNames: Set<string>): boolean {
+  const title = (row.title || '').trim()
+  if (title && schemeNames.has(title)) {
+    return true
+  }
+  return row.spans.some((span) => {
+    const attrs = attrsOf(span)
+    return attrs['obs.role'] === 'scheme' || attrs['ma.root'] === 'SCHEME'
+  })
+}
+
+/**
+ * 本轮真正要展示的子 Agent 行：只保留计划锁定的成员，并剔掉方案外壳 / 编排根。
+ *
+ * <p>没有计划卡的历史轮次（工作流 / 未开计划的旧会话）保持原口径，只剔明确标成
+ * scheme 的外壳行；工作流外壳没有 scheme 标记，行为不变。
+ *
+ * @param model 泳道模型
+ * @param group 本轮运行
+ * @return 可出子卡的行
+ */
+function childRowsForCards(model: OrchestrationLaneModel, group: MaRunGroup): OrchestrationLaneRow[] {
+  const planned = plannedMemberTitles(group)
+  const schemes = schemeNamesOf(group)
+  return model.rows.filter((row) => {
+    if (row.kind !== 'child' || isSchemeCard(row, schemes)) {
+      return false
+    }
+    return !planned.size || planned.has((row.title || '').trim())
+  })
+}
+
+/**
  * 路由卡摘要：只说明命中 / 派发到哪些 Agent。
  *
  * <p>竞选用「候选」，并行用「派发」，普通路由用「命中」；
@@ -469,9 +604,23 @@ function isParallelLike(model: OrchestrationLaneModel): boolean {
  * @param children 子 Agent 行
  * @return 一句名单说明；不包含判路由 LLM 的任何正文
  */
-function routerSummary(model: OrchestrationLaneModel, row: OrchestrationLaneRow, children: OrchestrationLaneRow[]): string {
+function routerSummary(model: OrchestrationLaneModel, row: OrchestrationLaneRow, children: OrchestrationLaneRow[],
+                       group: MaRunGroup): string {
   const names = children.map((child) => child.title).filter(Boolean)
-  const scope = names.length ? names : model.routeKeys
+  /*
+   * 计划轮次的外层 ROUTE 是「路由到方案外壳」，它的 routeKeys 里只有方案 key；
+   * 这不是本次派工的专家名单。子卡还没起时改用计划锁定的成员名，
+   * 避免在「派发 N 个」里再看到外壳名 / 外壳 key。
+   */
+  let fallback = model.routeKeys
+  if (!names.length && group.plan?.members?.length) {
+    const plannedKeys = new Set(group.plan.members.map((member) => (member.key || '').trim()).filter(Boolean))
+    const routeHitsPlan = model.routeKeys.some((key) => plannedKeys.has((key || '').trim()))
+    if (!routeHitsPlan) {
+      fallback = group.plan.members.map((member) => (member.title || '').trim()).filter(Boolean)
+    }
+  }
+  const scope = names.length ? names : fallback
   if (model.template === LANE_TEMPLATE_COMPETE) {
     const count = scope.length || model.childCount
     return scope.length ? `候选 ${count} 个同题并行：${scope.join('、')}` : `候选 ${count} 个同题并行`
@@ -486,12 +635,23 @@ function routerSummary(model: OrchestrationLaneModel, row: OrchestrationLaneRow,
   return model.childCount ? `派发 ${model.childCount} 个子 Agent` : rowSummary(row)
 }
 
-/** 结论卡状态：助手失败优先；否则按汇总行状态，进行中轮次保持进行态 */
+/**
+ * 结论卡状态：助手失败优先；否则按汇总行状态，路由那一段还在跑时保持进行态。
+ *
+ * <p>为什么按**本轮首条 trace** 而不是按助手轮判进行：方案停等续跑复用同一张助手轮
+ * （点选项不新开轮），也就在同一轮里再开一条 trace。此时首条 trace 早已收尾、路由与
+ * 汇总都跑完了，若还拿「助手仍在流式」当进行态，已经显示「完成 5.8s」的路由卡会被
+ * 翻回「运行中 / 进行中 5.8s」——看起来像又判了一次路由。
+ */
 function resultStatus(aggregate: OrchestrationLaneRow, group: MaRunGroup): TimelineCardStatus {
   if (group.assistant?.status === 'error' || aggregate.failed) {
     return 'error'
   }
-  if (aggregate.running || group.assistant?.status === 'streaming') {
+  if (aggregate.running) {
+    return 'running'
+  }
+  // 本轮还在流式、且首条 trace 还没收尾：路由这一段确实仍在跑
+  if (group.assistant?.status === 'streaming' && !traceSettled(group.trace)) {
     return 'running'
   }
   if (aggregate.spans.length && aggregate.spans.every((span) => span.status === 'CANCELLED')) {
@@ -500,11 +660,92 @@ function resultStatus(aggregate: OrchestrationLaneRow, group: MaRunGroup): Timel
   return 'success'
 }
 
-/** 有 obs 数据时：由泳道行生成中栏卡片 */
-function cardsFromModel(model: OrchestrationLaneModel, group: MaRunGroup, now: number): MaRunCard[] {
+/**
+ * 这条 trace 是否已经收尾。
+ *
+ * <p>状态缺省时看结束时间：老数据 / 接口少字段时不能把「已经跑完」误判成进行中。
+ *
+ * @param trace 本轮追踪；可空
+ * @return true 表示已收尾
+ */
+function traceSettled(trace?: MaTurnTrace): boolean {
+  if (!trace) {
+    return false
+  }
+  if (trace.endTime) {
+    return true
+  }
+  const status = (trace.status || '').trim().toUpperCase()
+  return status === 'OK' || status === 'ERROR' || status === 'CANCELLED'
+}
+
+/**
+ * 本轮的全部 trace：首条在前，停等续跑追加在后。
+ *
+ * @param group 一轮运行
+ * @return trace 列表；没有时为空数组
+ */
+function groupTraces(group: MaRunGroup): MaTurnTrace[] {
+  if (group.traces && group.traces.length) {
+    return group.traces
+  }
+  return group.trace ? [group.trace] : []
+}
+
+/**
+ * 本轮所有 trace 的子 Agent 行合并成一份卡片名单。
+ *
+ * <p>停等续跑那条 trace 里才有「设计 / 实现」的步骤：只看首条 trace 的中栏永远
+ * 只有「询问实现语言」一张卡，后面两位跑完也看不见。同名成员在前一条 trace 已经出过卡时
+ * 只留一条（完成的那份优先），避免同一位出现两张卡。
+ *
+ * @param models 本轮各 trace 的泳道模型（首条在前）
+ * @param group  本轮运行
+ * @return 去重后的子行，顺序沿用 trace 与泳道顺序
+ */
+function mergeChildren(models: OrchestrationLaneModel[], group: MaRunGroup): OrchestrationLaneRow[] {
+  const merged: OrchestrationLaneRow[] = []
+  const index = new Map<string, number>()
+  for (const model of models) {
+    for (const row of childRowsForCards(model, group)) {
+      const title = (row.title || '').trim()
+      const at = title ? index.get(title) : undefined
+      if (at == null) {
+        if (title) {
+          index.set(title, merged.length)
+        }
+        merged.push(row)
+        continue
+      }
+      // 同一位重新上场（续跑又跑了一次）：首条里还在跑、后一条已完成时换成完成那份
+      if (merged[at].running && !row.running) {
+        merged[at] = row
+      }
+    }
+  }
+  return merged
+}
+
+/**
+ * 有 obs 数据时：由泳道行生成中栏卡片。
+ *
+ * <p>路由卡取**首条** trace（判路由与汇总发生在首条里，命中名单也只该是那一份）；
+ * 子 Agent 卡合并本轮全部 trace（续跑那条才有后续成员）。
+ *
+ * @param models 本轮各 trace 的泳道模型（首条在前，至少一条）
+ * @param group  本轮运行
+ * @param now    归纳时刻
+ * @return 中栏卡片
+ */
+function cardsFromModel(models: OrchestrationLaneModel[], group: MaRunGroup, now: number): MaRunCard[] {
+  const model = models[0]
   const rows = model.rows
   const judge = rows.find((row) => row.kind === 'judge')
-  const children = rows.filter((row) => row.kind === 'child')
+  /*
+   * 子卡名单只取计划锁定的成员：外壳 / 编排根 / 中途重路由补进来的人都不算。
+   * 名单为空时退回原来的扁平口径，工作流与未开计划的旧会话行为不变。
+   */
+  const children = mergeChildren(models, group)
   // 汇总（父模型做结果合成）算路由 Agent 自己的收尾一步，并入路由卡，不单出一张「结论」卡
   const aggregate = rows.find((row) => row.kind === 'aggregate')
   const cards: MaRunCard[] = []
@@ -528,7 +769,8 @@ function cardsFromModel(model: OrchestrationLaneModel, group: MaRunGroup, now: n
       title: '路由',
       // 助手已收尾时，残留的进行态按终态兜住，避免卡片一直转圈
       status: settleCardStatus(raw, group, routeSpans),
-      summary: judge ? routerSummary(model, judge, children) : '',
+      // 命中名单只报首条 trace 判到的那一位；计划里后续成员由计划卡按序交代，不塞进「命中」
+      summary: judge ? routerSummary(model, judge, childRowsForCards(model, group), group) : '',
       durationMs: spanSetDuration(routeSpans, now, capMs),
       color: MA_ROUTER_COLOR
     })
@@ -540,7 +782,7 @@ function cardsFromModel(model: OrchestrationLaneModel, group: MaRunGroup, now: n
       kind: 'agent',
       title,
       status: settleCardStatus(rowStatus(row), group, row.spans),
-      // 子 Agent 卡不展示正文：正文统一进下方「模型回答」，过程明细进右栏
+      // 子 Agent 卡不展示过程明细，正文由多成员计划按参与者拆到各自的卡上
       summary: '',
       durationMs: spanSetDuration(row.spans, now, capMs),
       color: colors[title] ?? agentColorOf(title)
@@ -691,6 +933,36 @@ function withPreprocessCard(group: MaRunGroup, cards: MaRunCard[]): MaRunCard[] 
   ]
 }
 
+/**
+ * 兜底路径的单卡状态：参与者终态帧已经收口时按终态给，其余沿用整轮状态。
+ *
+ * @param round  整轮状态（助手流式则为进行中）
+ * @param closed 该参与者路由块上的终态；没有时为空
+ * @return 卡片展示状态
+ */
+function blockCardStatus(round: TimelineCardStatus, closed?: string): TimelineCardStatus {
+  if (closed === 'done') {
+    return 'success'
+  }
+  if (closed === 'failed') {
+    return 'error'
+  }
+  if (closed === 'aborted') {
+    return 'cancelled'
+  }
+  return round
+}
+
+/**
+ * 没有 obs 步骤时的兜底卡片：从事件块里点名子 Agent，按路由文案给名单。
+ *
+ * <p>整轮仍在流式时所有卡默认进行中；参与者终态帧到达后逐卡收口，
+ * 已经跑完的成员不会陪整轮一直转圈。
+ *
+ * @param group 本轮运行
+ * @param now   归纳时刻
+ * @return 中栏卡片
+ */
 function cardsFromBlocks(group: MaRunGroup, now: number): MaRunCard[] {
   const turn = group.assistant
   if (!turn) {
@@ -716,15 +988,35 @@ function cardsFromBlocks(group: MaRunGroup, now: number): MaRunCard[] {
    * processLanes 会把「没有归属的思考 / 工具」收进匿名「执行」泳道，
    * 固定 / 竞争模板每次重推子路由都会新开一条这种泳道，直接按泳道出卡就会刷屏。
    */
-  const agentTitles = childNamesFromBlocks(turn.blocks)
+  const planned = plannedMemberTitles(group)
+  const schemes = schemeNamesOf(group)
+  /*
+   * 计划轮次只认计划里的成员；没有计划的历史轮次只剔方案外壳。
+   * 工作流 / 单 Agent 块没有 scheme 标记，名单口径与改前一致。
+   */
+  const agentTitles = childNamesFromBlocks(turn.blocks).filter((name) => {
+    if (schemes.has(name)) {
+      return false
+    }
+    return !planned.size || planned.has(name)
+  })
   // 兜底路径也先统一分配颜色：中栏每张 Agent 卡不撞色，右栏图例才能逐条列出
   const colors = buildAgentColors(agentTitles)
+  // 参与者终态帧会把「这一步结束了」落在自己的路由块上；兜底路径据此逐卡收口，
+  // 不能因为整轮还在流式就让已经跑完的成员一直转圈
+  const closedOf = new Map<string, string>()
+  for (const block of turn.blocks) {
+    const name = (block.kind === 'route' ? block.participantName || '' : '').trim()
+    if (name && block.closed) {
+      closedOf.set(name, block.closed)
+    }
+  }
   for (const title of agentTitles) {
     cards.push({
       key: `${turn.key}:agent:${title}`,
       kind: 'agent',
       title,
-      status,
+      status: blockCardStatus(status, closedOf.get(title)),
       // 兜底路径同样只给名称 / 状态 / 耗时
       summary: '',
       durationMs,
@@ -753,10 +1045,11 @@ function cardsFromBlocks(group: MaRunGroup, now: number): MaRunCard[] {
 /**
  * 按 trace 与用户轮次对齐。
  *
- * <p>三轮匹配，越往后越保守：
+ * <p>四轮匹配，越往后越保守：
  * 1. 原问精确相等（服务端 trace.title 就是用户原问）；
  * 2. 标题互为前缀（服务端可能截断长问）；
- * 3. 数量恰好相等时才按顺序一一对应。
+ * 3. 数量恰好相等时才按顺序一一对应；
+ * 4. 方案停等续跑 trace（标题是「选项文案」而非原问）按时间并回最后一轮。
  *
  * <p>第 3 步不做「从末尾补齐」：新一轮刚发出时 trace 还没落库，
  * 末尾补齐会把上一条旧 trace（甚至上一会话）挂到这一轮上，
@@ -773,6 +1066,11 @@ function attachTraces(groups: MaRunGroup[], traces: MaTurnTrace[]): void {
     return ta - tb || a.traceId.localeCompare(b.traceId)
   })
   const used = new Set<string>()
+  const bind = (group: MaRunGroup, trace: MaTurnTrace) => {
+    group.trace = trace
+    group.traces = [trace]
+    used.add(trace.traceId)
+  }
   const normalize = (value: string) => (value || '').replace(/\s+/g, ' ').trim()
 
   // 1) 精确匹配原问
@@ -783,8 +1081,7 @@ function attachTraces(groups: MaRunGroup[], traces: MaTurnTrace[]): void {
     }
     const hit = ordered.find((trace) => !used.has(trace.traceId) && normalize(trace.title) === question)
     if (hit) {
-      group.trace = hit
-      used.add(hit.traceId)
+      bind(group, hit)
     }
   }
 
@@ -802,20 +1099,63 @@ function attachTraces(groups: MaRunGroup[], traces: MaTurnTrace[]): void {
       return !!title && (question.startsWith(title) || title.startsWith(question))
     })
     if (hit) {
-      group.trace = hit
-      used.add(hit.traceId)
+      bind(group, hit)
     }
   }
 
   // 3) 位置兜底：只有两边数量相等时才一一对应，避免把旧 trace 盖到新一轮上
   const restGroups = groups.filter((group) => !group.trace)
   const restTraces = ordered.filter((trace) => !used.has(trace.traceId))
-  if (restGroups.length !== restTraces.length) {
-    return
+  if (restGroups.length === restTraces.length) {
+    restGroups.forEach((group, index) => bind(group, restTraces[index]))
   }
-  restGroups.forEach((group, index) => {
-    group.trace = restTraces[index]
-  })
+
+  /*
+   * 4) 续跑 trace 并回被续跑的那一轮。
+   *
+   * 方案停等后点选项，服务端**另开一条** trace 从下一位成员继续；它的标题是用户这句回复
+   * （不是原问），上面三步都匹配不上，于是被丢掉——中栏因此只看到「询问实现语言」，
+   * 设计与实现跑完也看不见。这里只认串行续跑的根步骤标记（resume-sequence）并按时间
+   * 挂到最后一条已经开始的那一轮，避免把无关 / 未落轮的 trace 硬塞给上一轮。
+   */
+  for (const trace of ordered) {
+    if (used.has(trace.traceId) || !isResumeTrace(trace)) {
+      continue
+    }
+    const at = timeMs(trace.startTime)
+    if (at == null) {
+      continue
+    }
+    let host: MaRunGroup | undefined
+    let hostAt = Number.NEGATIVE_INFINITY
+    for (const group of groups) {
+      const start = group.trace ? timeMs(group.trace.startTime) : null
+      if (start == null || start > at || start < hostAt) {
+        continue
+      }
+      host = group
+      hostAt = start
+    }
+    if (!host) {
+      continue
+    }
+    host.traces = [...(host.traces ?? []), trace]
+    used.add(trace.traceId)
+  }
+}
+
+/** 串行续跑 trace 的根步骤名；与后端 {@code RouteSpan.open(..., "resume-sequence", ...)} 同字面 */
+const RESUME_ROUTE_NAME = 'resume-sequence'
+
+/**
+ * 这条 trace 是否是一次方案停等续跑。
+ *
+ * @param trace 本轮追踪
+ * @return true 表示带续跑根步骤
+ */
+function isResumeTrace(trace: MaTurnTrace): boolean {
+  return trace.spans.some((span) => span.spanType === 'ROUTE'
+    && (span.name || '').trim() === RESUME_ROUTE_NAME)
 }
 
 /**
@@ -832,11 +1172,10 @@ function isRoundRunning(group: MaRunGroup): boolean {
   if (group.assistant) {
     return group.assistant.status === 'streaming'
   }
-  // 助手轮还没回放出来（刷新后事件未到）：只能参考 trace 自身
-  if (group.trace?.status === 'RUNNING') {
-    return true
-  }
-  return !!group.trace?.model?.rows.some((row) => row.running)
+  // 助手轮还没回放出来（刷新后事件未到）：只能参考 trace 自身（含续跑那条）
+  return groupTraces(group).some(
+    (trace) => trace.status === 'RUNNING' || !!trace.model?.rows.some((row) => row.running)
+  )
 }
 
 /**
@@ -849,10 +1188,23 @@ function isRoundRunning(group: MaRunGroup): boolean {
  * @return 毫秒；拿不到返回 null
  */
 function settleAt(group: MaRunGroup): number | null {
-  const trace = group.trace
-  if (!trace) {
-    return null
+  let latest: number | null = null
+  for (const trace of groupTraces(group)) {
+    const end = traceSettleAt(trace)
+    if (end != null && (latest == null || end > latest)) {
+      latest = end
+    }
   }
+  return latest
+}
+
+/**
+ * 单条 trace 的收尾时刻（毫秒）：优先自身结束时间，其次开始 + 时长，最后取最晚步骤结束。
+ *
+ * @param trace 本轮追踪
+ * @return 毫秒；拿不到返回 null
+ */
+function traceSettleAt(trace: MaTurnTrace): number | null {
   const end = timeMs(trace.endTime)
   if (end != null) {
     return end
@@ -889,7 +1241,12 @@ function settleCardStatus(status: TimelineCardStatus, group: MaRunGroup, spans: 
   return group.assistant?.status === 'error' ? 'error' : 'success'
 }
 
-/** 本轮整体状态：助手状态优先，obs 只剩残留 RUNNING 行时不判进行中 */
+/**
+ * 本轮整体状态：助手状态优先，obs 只剩残留 RUNNING 行时不判进行中。
+ *
+ * @param group 运行轮次
+ * @return running / done / error
+ */
 function groupStatus(group: MaRunGroup): 'running' | 'done' | 'error' {
   if (isRoundRunning(group)) {
     return 'running'
@@ -904,6 +1261,18 @@ function groupStatus(group: MaRunGroup): 'running' | 'done' | 'error' {
 function groupDuration(group: MaRunGroup, now: number): number {
   // 已收尾时用收尾时刻封顶：残留 RUNNING 的根步骤不会让耗时继续增长
   const capMs = isRoundRunning(group) ? null : settleAt(group)
+  const traces = groupTraces(group)
+  /*
+   * 停等续跑在同一轮里另开了 trace：只按首条首段算，续跑那段（设计 14.8s + 实现 22.2s）
+   * 会整段不计入，本轮总耗时永远停在首段的 5.8s。多条 trace 时改取整轮包络。
+   */
+  if (traces.length > 1) {
+    const spans = traces.flatMap((trace) => trace.spans)
+    const envelope = spanSetDuration(spans, now, capMs)
+    if (envelope > 0) {
+      return envelope
+    }
+  }
   const route = group.trace?.model?.routeSpan
   if (route) {
     return spanDuration(route, now, capMs)
@@ -915,6 +1284,119 @@ function groupDuration(group: MaRunGroup, now: number): number {
     return Math.max(0, now - group.assistant.startTime)
   }
   return 0
+}
+
+/**
+ * 多成员计划的正文拆分：按参与者身份把助手正文分给对应成员。
+ *
+ * <p>为什么按身份而不是按顺序：一轮计划里成员依次上场，正文与路由行交错到达；
+ * 流式增量会被合并进同一位的块里（{@code appendText} 只合并同身份的相邻块），
+ * 因此块上的 {@code participantName} 就是权威归属；缺身份的旧数据仍留在下方总答。
+ *
+ * @param turn   本轮助手轮
+ * @param titles 计划锁定的成员展示名
+ * @return byName＝成员名 → 该成员正文；rest＝无法归属的正文（按到达顺序拼接）
+ */
+function memberAnswerSplit(turn: ChatTurn | undefined, titles: Set<string>): {
+  byName: Map<string, string>
+  rest: string
+} {
+  const byName = new Map<string, string>()
+  const rest: string[] = []
+  if (!turn) {
+    return { byName, rest: '' }
+  }
+  /** 当前归属：最后一条带身份的参与者行；其后没有身份的正文也归它 */
+  let owner = ''
+  for (const block of turn.blocks || []) {
+    if (block.kind === 'route') {
+      const name = (block.participantName || '').trim()
+      if (name) {
+        owner = name
+      }
+      continue
+    }
+    if (block.kind !== 'assistant') {
+      continue
+    }
+    const text = (block.text || '').trim()
+    if (!text) {
+      continue
+    }
+    const who = (block.participantName || '').trim() || owner
+    if (who && titles.has(who)) {
+      const before = byName.get(who) || ''
+      byName.set(who, before ? `${before}\n\n${text}` : text)
+    } else {
+      rest.push(text)
+    }
+  }
+  return { byName, rest: rest.join('\n\n').trim() }
+}
+
+/**
+ * 把多成员计划轮次的正文挂回各自的卡；没有卡可挂的正文仍留在下方总答。
+ *
+ * <p>只在「计划里 ≥2 位成员」时拆：单专家轮次与旧会话仍走一整段「模型回答」，口径不变。
+ *
+ * @param group 本轮运行（就地改 cards / answer）
+ */
+function applyMemberAnswers(group: MaRunGroup): void {
+  const members = group.plan?.members || []
+  if (members.length < 2 || !group.assistant) {
+    return
+  }
+  const titles = new Set<string>()
+  for (const member of members) {
+    const title = (member.title || '').trim()
+    if (title) {
+      titles.add(title)
+    }
+  }
+  if (!titles.size) {
+    return
+  }
+  const cards = new Map<string, MaRunCard>()
+  for (const card of group.cards) {
+    if (card.kind === 'agent') {
+      cards.set(card.title, card)
+    }
+  }
+  const split = memberAnswerSplit(group.assistant, titles)
+  if (!split.byName.size) {
+    return
+  }
+  // 拆出去的正文不再重复出现在下方；没上卡的那位（如已停用被跳过）必须留在总答里，不能丢内容
+  const kept: string[] = split.rest ? [split.rest] : []
+  for (const [name, text] of split.byName) {
+    const card = cards.get(name)
+    if (!card) {
+      kept.push(text)
+      continue
+    }
+    card.answer = text
+  }
+  group.answer = kept.join('\n\n').trim()
+}
+
+/**
+ * 取本轮最后一条选项块。
+ *
+ * <p>同一轮可能先后出现多块（多位专家依次询问），中栏只展示最后一次：
+ * 已答复的那条会变成回执，新的询问覆盖它。
+ *
+ * @param turn 助手轮
+ * @return 选项视图；没有时为空
+ */
+function lastChoiceOf(turn: ChatTurn): TrialChoiceView | undefined {
+  const blocks = turn.blocks || []
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    const block = blocks[i]
+    if (block.kind === 'choice' && block.choice) {
+      return block.choice
+    }
+  }
+  return undefined
 }
 
 /**
@@ -970,14 +1452,26 @@ export function buildMaRunGroups(turns: ChatTurn[], traces: MaTurnTrace[]): MaRu
   attachTraces(groups, traces)
   for (const group of groups) {
     group.answer = answerOf(group.assistant)
-    const model = group.trace?.model
-    group.cards = model?.hasRouterTrace ? cardsFromModel(model, group, now) : cardsFromBlocks(group, now)
+    /*
+     * 计划卡与对话页走同一套投影：直接复用 turnSections 切出的 plan，
+     * 不再从 obs 泳道另推一份，否则两页的计划步骤 / 光标会各说各话。
+     */
+    if (group.assistant) {
+      group.plan = turnSections(group.assistant.blocks).plan
+      group.choice = lastChoiceOf(group.assistant)
+    }
+    const models = groupTraces(group)
+      .map((trace) => trace.model)
+      .filter((item): item is OrchestrationLaneModel => !!item && item.hasRouterTrace)
+    group.cards = models.length ? cardsFromModel(models, group, now) : cardsFromBlocks(group, now)
     // 极端情况下模型存在但没有卡片：退回块兜底，避免整轮消失
     if (!group.cards.length) {
       group.cards = cardsFromBlocks(group, now)
     }
     // 预处理没有 obs span：挂进路由卡、位于命中摘要之前，不另起一张识别卡
     group.cards = withPreprocessCard(group, group.cards)
+    // 多成员计划：每位成员的正文挂回自己的卡，中栏才分得清是谁写的
+    applyMemberAnswers(group)
     group.status = groupStatus(group)
     group.durationMs = groupDuration(group, now)
     // 颜色以卡片为准：右栏图例与日志都读这一份，左右两栏不会出现同角色不同色

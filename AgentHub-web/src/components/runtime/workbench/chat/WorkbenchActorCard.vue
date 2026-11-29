@@ -34,6 +34,12 @@
         >{{ actorRoleBadge(card) }}</span>
       </div>
     </div>
+    <!--
+      名字下面的附属行插槽（方案头的名单进度用它）。
+      放在顶行之后、主体之前：这一段属于「这张头卡自己」，不是头卡上方另起的一块。
+      默认无内容，单 Agent / 工作流 / 成员卡的 DOM 与观感完全不变。
+    -->
+    <slot name="under-title" />
     <div class="wb-actor-main">
       <!--
         入口预处理收在网关过程里、判定句之前。直播与回放都读卡片上的同一份投影，
@@ -93,8 +99,9 @@
         <p v-if="card.terminalNote && !card.workflow" class="wb-terminal-note">{{ card.terminalNote }}</p>
         <!--
           内容框（气泡）：只放判定句、分流句、报错、正文和选项。
-          正文默认四行，框内可滚；被截断时底部常驻「展开全文」，再点收回。
-          文件不进这个框，在框下面单独一行。
+          没有结论字段时（单 Agent、询问、流式过程）正文默认四行，框内可滚。
+          收口后有结论：这一句一直留在框里，点「展开全文」只在它下面打开正文，收起只收正文。
+          工具胶囊在框外，文件在框下面单独一行，都不跟正文一起收进展开区。
         -->
         <div
           v-if="actorHasBubble()"
@@ -124,17 +131,20 @@
             >去配置对话路由</router-link>
           </p>
           <ResultTextBox
-            v-if="card.answer"
+            v-if="answerView.sentence || answerView.body"
             :action="bodyExpandActionOf()"
-            :copy-text="card.answer"
-            @copy="copyResult(card.answer)"
+            :copy-text="answerCopyText()"
+            @copy="copyResult(answerCopyText())"
             @toggle="toggleMidBoxExpand"
           >
+            <!-- 收口后的一句结论：展开正文时它仍留在上面，不整段换成正文 -->
+            <p v-if="answerView.sentence" class="md answer is-settled-line">{{ answerView.sentence }}</p>
             <div
+              v-if="answerView.body"
               :ref="answerTextRef"
               class="md answer"
               :class="bodyTextClass()"
-              v-html="markdownText(turn.key + ':' + card.key, displayAnswerText(card.answer, workbench), turn.status === 'streaming' && card.pending)"
+              v-html="markdownText(turn.key + ':' + card.key, displayAnswerText(answerView.body, workbench), turn.status === 'streaming' && card.pending && answerView.mode === 'body')"
             />
           </ResultTextBox>
           <!--
@@ -226,9 +236,11 @@ import {
   isThinkOpenByDefault,
   isUnlimitedAnswerBox,
   nextFoldValue,
+  showsThoughtToggle,
   tableFoldedByDefault
 } from '@/components/runtime/workbench/workbenchContentBox'
 import { displayAnswerText, markdownText } from '@/components/runtime/workbench/chat/chatText'
+import { memberAnswerView, settledExpandAction } from '@/components/runtime/workbench/chat/memberAnswerView'
 import { copyAnswerText } from '@/components/runtime/workbench/chat/clipboard'
 import { toolTitleByName } from '@/components/runtime/workbench/chat/toolTitles'
 import ActorAvatar from '@/components/runtime/workbench/chat/ActorAvatar.vue'
@@ -295,6 +307,25 @@ const foldOverride = reactive<Record<string, boolean>>({})
 const toolDetailOpen = reactive<Record<string, boolean>>({})
 /** 正文是否被用户展开：中间过程正文默认四行，点「展开全文」去掉限高 */
 const expanded = ref(false)
+/**
+ * 收口后结论一直留着，展开只在下面加正文。没有结论字段时 mode 恒为 body，单 Agent 仍走原来的正文。
+ */
+const answerView = computed(() => memberAnswerView({
+  answer: props.card.answer,
+  conclusion: props.card.conclusion,
+  pending: props.card.pending === true,
+  choice: props.card.choice,
+  expanded: expanded.value
+}))
+watch(
+  () => props.card.pending === true,
+  (pending, wasPending) => {
+    // 收口的这一拍回到一句话，不把流式时展开过的全文留在默认态
+    if (wasPending && !pending && (props.card.conclusion || '').trim()) {
+      expanded.value = false
+    }
+  }
+)
 /** 正文是否被四行截断的实测结论；展开后仍记「本可截断」，收起入口才不会丢 */
 const overflow = ref(false)
 
@@ -757,6 +788,10 @@ function actorBoxMidProcess(): boolean {
  * @return true 表示这段文字处在四行口径下
  */
 function bodyTextLimited(turn: ChatTurn, card: ParticipantCard): boolean {
+  // 一句话和展开后的全文都不走四行。四行只留给还在流的正文，以及没有结论字段的单 Agent
+  if (answerView.value.mode !== 'body') {
+    return false
+  }
   const text = card.answer || ''
   if (!text.trim()) {
     return false
@@ -773,18 +808,58 @@ function bodyTextLimited(turn: ChatTurn, card: ParticipantCard): boolean {
 }
 
 /**
+ * 这段正文此刻是否按四行显示。
+ *
+ * <p>流式 / 中间过程与带表的中间过程走 {@link bodyTextLimited}；在它限高时，
+ * 用户点过「展开全文」就放开。单 Agent、工作流与 MA 成员消息共用这一条口径。
+ *
+ * @return true 表示正文当前限高四行
+ */
+function bodyClampedNow(): boolean {
+  const limited = bodyTextLimited(props.turn, props.card)
+  if (!limited) {
+    return false
+  }
+  // 流式 / 中间过程：用户点过「展开全文」就放开
+  return expanded.value !== true
+}
+
+/**
  * 正文节点的限高类名。展开时去掉 is-clamped，高度立刻放开；收起时加回来。
  *
  * @return 类名表
  */
 function bodyTextClass(): Record<string, boolean> {
   const text = props.card.answer || ''
-  const limited = bodyTextLimited(props.turn, props.card) && !expanded.value
-  // 中间过程的表先走四行；展开后，以及本轮最后一份，才进框内滚动，两套类名不要叠在一起。
+  const limited = bodyClampedNow()
+  const mode = answerView.value.mode
+  // 一句话和展开全文都不按「正文里有表」去开横向滚动。表的滚动只留给没有结论字段的正文
   return {
     'is-clamped': limited,
-    'is-table-scroll': answerClampOf(text) === 'table' && !limited
+    'is-table-scroll': mode === 'body' && answerClampOf(text) === 'table' && !limited,
+    // 结论下面的正文：标题、列表、代码换行，不把整张卡撑出横向滚动条。单 Agent 的 body 不套这层
+    'is-prose-wrap': mode === 'full'
   }
+}
+
+/**
+ * 复制按钮带上的文字。
+ *
+ * <p>收起时只复制上面那句结论。展开后结论和正文都在，两段一起复制，避免只拷到其中一段。
+ * 没有结论字段时复制原来的正文。
+ *
+ * @return 可写入剪贴板的纯文本
+ */
+function answerCopyText(): string {
+  const view = answerView.value
+  if (view.mode === 'full') {
+    const body = props.card.answer || ''
+    return view.sentence ? `${view.sentence}\n\n${body}` : body
+  }
+  if (view.mode === 'sentence') {
+    return view.sentence
+  }
+  return view.body || props.card.answer || ''
 }
 
 /**
@@ -808,6 +883,17 @@ function boxContentLength(card: ParticipantCard): number {
  * @return none / expand / collapse
  */
 function bodyExpandActionOf() {
+  // 有独立结论时只看正文是否还有稿：空正文不出按钮，不靠四行去切 content_text
+  const settled = settledExpandAction({
+    answer: props.card.answer,
+    conclusion: props.card.conclusion,
+    pending: props.card.pending === true,
+    choice: props.card.choice,
+    expanded: expanded.value
+  })
+  if (settled) {
+    return settled
+  }
   return bodyExpandAction(
     bodyTextLimited(props.turn, props.card),
     expanded.value === true,
@@ -841,7 +927,8 @@ function actorHasBubble(): boolean {
   }
   const errors = Array.isArray(props.card.errors) ? props.card.errors : []
   return !!(
-    props.card.answer ||
+    answerView.value.body ||
+    answerView.value.sentence ||
     actorResultLines(props.card).length ||
     errors.length ||
     // 文件在框外单独一行，不因为有文件就再套一只空正文框
@@ -853,8 +940,9 @@ function actorHasBubble(): boolean {
 /**
  * 思考行什么时候出现。
  *
- * <p>已经有推理就一直在。还在跑、结果还没落地时也先把这一行摆上，
- * 不等整轮结束才出现。结束后如果从头到尾没有推理，就不留空行。
+ * <p>已经出现推理正文就一直在；还在跑、且这一块连工具和结果都还没有时也先把这一行摆上。
+ * 工具已经出现却没有推理时不出这一行：那一点时间差里点开只会看到空框，
+ * 补课 / 复检后的第二次上场最容易被误读成「思考内容没了」。判定口径与单 Agent 共用同一个纯函数。
  *
  * @return true 表示画出折叠行
  */
@@ -863,10 +951,13 @@ function showThoughtToggle(): boolean {
   if (props.card.workflow) {
     return false
   }
-  if (actorHasThink(props.card)) {
-    return true
-  }
-  return props.card.pending === true && props.turn.status === 'streaming' && !actorHasResult(props.card)
+  return showsThoughtToggle(
+    actorHasThink(props.card),
+    props.turn.status === 'streaming',
+    props.card.pending === true,
+    actorHasTool(props.card),
+    actorHasResult(props.card)
+  )
 }
 
 /**
@@ -1189,7 +1280,8 @@ onBeforeUnmount(() => {
   width: min(100%, 640px);
   /* 36px 头像 + 12px 间距，与名称列左缘对齐 */
   margin-left: 48px;
-  max-width: min(100%, 640px);
+  /* 左侧 48px 缩进也算进可用宽度：中栏窄于 688px 时不把右缘挤出卡片，避免横向滚动与裁字 */
+  max-width: min(640px, calc(100% - 48px));
 }
 
 .wb-actor-head {
@@ -1278,5 +1370,46 @@ onBeforeUnmount(() => {
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
+}
+
+/* 收口后的一句结论：展开正文时它仍占在上面，不跟下面的 Markdown 混成一段 */
+.chat.is-workbench .md.answer.is-settled-line {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.chat.is-workbench .md.answer.is-settled-line + .md.answer {
+  margin-top: 8px;
+}
+
+/* 展开全文：标题、列表、代码都在框内换行，不出现横向滚动条。只加在结论下面的正文，单 Agent 正文不套这层 */
+.chat.is-workbench .md.answer.is-prose-wrap {
+  overflow-x: hidden;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  max-width: 100%;
+}
+
+.chat.is-workbench .md.answer.is-prose-wrap :deep(h1:first-child),
+.chat.is-workbench .md.answer.is-prose-wrap :deep(h2:first-child),
+.chat.is-workbench .md.answer.is-prose-wrap :deep(h3:first-child),
+.chat.is-workbench .md.answer.is-prose-wrap :deep(h4:first-child),
+.chat.is-workbench .md.answer.is-prose-wrap :deep(h5:first-child),
+.chat.is-workbench .md.answer.is-prose-wrap :deep(h6:first-child) {
+  display: block;
+}
+
+.chat.is-workbench .md.answer.is-prose-wrap :deep(pre),
+.chat.is-workbench .md.answer.is-prose-wrap :deep(code),
+.chat.is-workbench .md.answer.is-prose-wrap :deep(.md-table-wrap) {
+  overflow-x: hidden;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.chat.is-workbench .md.answer.is-prose-wrap :deep(.md-table) {
+  width: 100%;
+  table-layout: fixed;
 }
 </style>

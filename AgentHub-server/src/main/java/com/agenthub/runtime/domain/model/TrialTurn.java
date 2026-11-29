@@ -36,6 +36,14 @@ public class TrialTurn {
     private List<GeneratedFile> files = new ArrayList<>();
 
     /**
+     * 收口后默认露出的一句话。正文仍在 {@link #assistantText}。
+     *
+     * <p>设计 / 实现是工具交上的结论；检查是验收结果加原因拼出的展示句。
+     * 空表示没有这个字段（单 Agent、询问、旧行都不填）。
+     */
+    private String memberConclusion;
+
+    /**
      * 合并另一轮结果里的产物（Router 多子 / 计划多步）。
      * 同一参与者写同名文件按最后一次覆盖（前端也是如此去重）；不同参与者同名各留一份。
      *

@@ -144,7 +144,8 @@ class MaNestedPauseSignalTest {
     @Test
     void pauseScopeCarriesNestedCoordinates() {
         MaPauseScope scope = MaPauseScope.root(9L, "游戏研发团队", "ROUTER_THEN_SEQUENCE", 1, "game_team",
-                "做一个2048小游戏", "做一个2048小游戏", List.of(), null, "分流推理", "[]");
+                "做一个2048小游戏", "做一个2048小游戏", List.of(), null, "分流推理", "[]",
+                null, 1);
 
         assertEquals(1, scope.depth());
         assertEquals("game_team", scope.parentKey());

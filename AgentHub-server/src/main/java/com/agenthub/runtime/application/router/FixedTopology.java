@@ -162,7 +162,9 @@ public final class FixedTopology {
                     skipped.stream().map(ChildRunner::pauseMemberOfSkipped).toList(),
                     pauseNotes == null ? null : pauseNotes.gateway,
                     pauseNotes == null ? null : pauseNotes.judgeReasoning.toString(),
-                    decisionJson)
+                    decisionJson,
+                    // 固定串行不属于业务方案本轮计划：不带计划卡，历史行为不变
+                    null, 1)
                     : null;
             List<ChildOutcome> outcomes = parallel
                     ? children.runChildren(parent, intents, modelUser, userText, userId, sessionId, deadlineNanos,

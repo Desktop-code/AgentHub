@@ -14,7 +14,7 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { buildOrchestrationLane } from '../src/utils/orchestrationLane.ts'
+import { buildOrchestrationLane, LANE_TEMPLATE_ROUTER_THEN_SEQUENCE } from '../src/utils/orchestrationLane.ts'
 import type { ObsSpan } from '../src/types/obs.ts'
 
 /**
@@ -1104,4 +1104,81 @@ test('分层：单层多专家（无外壳）保持原样，不因分层把专�
   assert.equal(model.rows.filter((row) => row.kind === 'child').length, 2)
 })
 
+test('方案外壳不算派发对象：与 ROUTE 平级的方案根 AGENT 不进子行与派发名单', () => {
+  /*
+   * 方案试跑的真实形状：方案根 AGENT 与 ROUTE 是两条根 span（埋点里方案壳没有子步），
+   * ROUTE 下挂判路由 LLM 与子专家。旧口径把根级方案壳当成入口直接目标，于是页面显示
+   * 「派发 2 个：游戏研发团队、询问实现语言」——方案自己也被算成一位专家。
+   */
+  const spans: ObsSpan[] = [
+    span({
+      id: 1,
+      seq: 1,
+      spanType: 'AGENT',
+      agentId: null,
+      agentName: '游戏研发团队',
+      startTime: '2026-11-27 10:00:00',
+      endTime: '2026-11-27 10:00:06'
+    }),
+    span({
+      id: 2,
+      seq: 2,
+      spanType: 'ROUTE',
+      name: 'router-then-sequence',
+      agentId: null,
+      agentName: null,
+      startTime: '2026-11-27 10:00:00',
+      endTime: '2026-11-27 10:00:01',
+      attrsJson: JSON.stringify({ 'ma.template': 'ROUTER_THEN_SEQUENCE' }),
+      routeDecision: decision([{ routeKey: 'game_ask_language', subQuery: '先问实现语言' }])
+    }),
+    span({
+      id: 3,
+      seq: 3,
+      parentId: 2,
+      spanType: 'LLM',
+      name: 'deepseek-flash',
+      agentId: null,
+      agentName: '游戏研发团队',
+      startTime: '2026-11-27 10:00:01',
+      endTime: '2026-11-27 10:00:02'
+    }),
+    span({
+      id: 4,
+      seq: 4,
+      parentId: 3,
+      agentId: 71,
+      agentName: '询问实现语言',
+      inputText: '先问实现语言',
+      startTime: '2026-11-27 10:00:02',
+      endTime: '2026-11-27 10:00:04'
+    })
+  ]
 
+  const model = buildOrchestrationLane(spans)
+  assert.equal(model.childCount, 1, '只应统计真正被派发的子专家')
+  const childRows = model.laneRows.filter((row) => row.kind === 'child')
+  assert.deepEqual(childRows.map((row) => row.title), ['询问实现语言'])
+  assert.ok(!childRows.some((row) => row.title === '游戏研发团队'), '方案外壳不得混进子行')
+  // route_key 下标对齐也不能被外壳挤歪
+  assert.ok(childRows[0].subtitle.includes('game_ask_language'), childRows[0].subtitle)
+  assert.ok(!model.events.some((item) => item.text.startsWith('子「游戏研发团队」')))
+})
+
+test('旧 trace 没写 ma.template：按 ROUTE 名称认出「路由后串行 / 续跑」，不回落并行', () => {
+  for (const name of ['router-then-sequence', 'resume-sequence']) {
+    const model = buildOrchestrationLane([
+      span({
+        id: 1,
+        seq: 1,
+        spanType: 'ROUTE',
+        name,
+        agentId: null,
+        agentName: null,
+        attrsJson: null,
+        routeDecision: decision([{ routeKey: 'game_ask_language', subQuery: '先问实现语言' }])
+      })
+    ])
+    assert.equal(model.template, LANE_TEMPLATE_ROUTER_THEN_SEQUENCE, `${name} 应识别为串行`)
+  }
+})

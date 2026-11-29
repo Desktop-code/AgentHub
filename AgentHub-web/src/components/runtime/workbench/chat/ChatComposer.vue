@@ -153,16 +153,12 @@
         <span class="hint">{{ hintText }}</span>
       </div>
       <!--
-        停止 / 发送是一对圆形按钮，并排靠右，不再各占一条长条。
-        显隐沿用拆前同一套判定（见下方 stopShown / sendShown）：
-        - 管理端运行（非 workbench）有在途流时显示停止，行为与拆前一致；
-        - 工作台（含 MA 运行输入条）显式传入 can-stop：运行还在进行就显示停止；
-          can-stop 由壳层按「运行态可停」给（见 sessionProgress.canStopRun），
-          刷新后仍在续跑（含工作流点选续跑这一拍）同样为真，所以停止按钮不会丢；
-        - 工作流停在「等待用户回复」时这一轮已不在流式中，但用户仍要能停掉挂起的运行，
-          因此 waiting-reply 为真时停止与发送同时出现（发送＝这就是那句回复），
-          而且两颗圆钮只是并排，发送不会因为与停止同现而消失。
-        配色不动：停止沿用 danger plain（红），发送沿用 primary（蓝），不学参考图的深灰。
+        停止 / 发送是一对圆形按钮，靠右，但**永不并排**：
+        显隐见下方 stopShown / sendShown（同一条 composerButtons 判定）：
+        - 执行中（在途流 / 刷新后续订 / 卡片仍在跑）：只有停止；
+        - 工作流 / 方案停在「等待用户回复」：这一轮已经停下，只有发送（就是那句答复）；
+        - 停了或跑完：只有发送。
+        配色不动：停止沿用 danger plain（红），发送沿用 primary（蓝）。
       -->
       <div v-if="stopShown || sendShown" class="composer-actions">
         <!-- 停止：粉底红块（沿用原 danger plain 的红），圆内方块表示「中断」 -->
@@ -367,11 +363,10 @@ const stopShown = computed(() => props.canSend && buttons.value.stop)
 /**
  * 停止按钮是否可点。
  *
- * <p>can-stop 明确为 false 时置灰（会话未就绪 / 本轮已停过），避免对同一轮重复发取消；
- * 但「等待回复」这一拍即使 can-stop 为 false 也要放行——那是另一条挂起运行，
- * 停它不是重复操作（与拆前口径一致）。
+ * <p>can-stop 明确为 false 时置灰（会话未就绪 / 本轮已停过），避免对同一轮重复发取消。
+ * 等待回复那一拍已经不再露停止按钮（只留发送，见 composerButtons），所以这里只认 can-stop。
  */
-const stopEnabled = computed(() => props.canStop !== false || props.waitingReply === true)
+const stopEnabled = computed(() => props.canStop !== false)
 
 /**
  * 是否显示发送按钮。运行还在进行（在途流 / 刷新后续跑）时一律不露发送：

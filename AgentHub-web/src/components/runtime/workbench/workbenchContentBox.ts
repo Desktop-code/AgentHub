@@ -205,6 +205,45 @@ export function isThinkOpenByDefault(
 }
 
 /**
+ * 是否画出「思考与工具执行过程」这一行。所属域：runtime（前端展示）。
+ *
+ * <p>只有两种情形出现这一行：
+ * <ol>
+ *   <li><b>真的有推理正文</b>：直播、收口、刷新回放都一直留着，点开就是全文；</li>
+ *   <li><b>仍处在第一拍</b>（还没有工具、也没有结果）：先把这一行摆上，等推理跟出来。</li>
+ * </ol>
+ *
+ * <p>为什么工具已经开始、推理却还没到时**不出**这一行：补课 / 复检 / 打回后的第二次上场，
+ * 模型常常先发工具调用、后发推理，中间这一点时间差里若照旧出折叠行，点开就是一个空框——
+ * 看起来像「思考内容没了」。等推理真正到了，第一分支再把它显示出来，内容不丢。
+ *
+ * @param hasThink    这一块是否已经有推理正文
+ * @param streaming   本轮是否仍在流式输出
+ * @param pending     这位参与者是否仍未交出结果
+ * @param hasTool     这一块是否已经出现工具调用 / 工具结果
+ * @param resultShown 这一块的真实结果是否已经出现
+ * @return true 表示画出折叠行
+ */
+export function showsThoughtToggle(
+  hasThink: boolean,
+  streaming: boolean,
+  pending: boolean,
+  hasTool: boolean,
+  resultShown: boolean
+): boolean {
+  // 有推理：一直在。标题、点开全文、收起只收思考的行为都不变
+  if (hasThink) {
+    return true
+  }
+  // 工具或结果已到：思考这一拍结束，没有推理就不留空行
+  if (hasTool || resultShown) {
+    return false
+  }
+  // 仍在跑且什么都没出来：先把这一行摆上，等推理跟出来
+  return streaming && pending
+}
+
+/**
  * 折叠区当前是否展开。所属域：runtime（前端展示）。
  *
  * <p>口径：用户点过就以覆盖值为准，否则用默认态。

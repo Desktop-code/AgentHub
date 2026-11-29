@@ -46,4 +46,36 @@ public class TrialFailure extends RuntimeException {
     public String getFinishReason() {
         return finishReason;
     }
+
+    /**
+     * 是否是用户中断。
+     *
+     * <p>中断与超时 / 模型错误是两条终态：串行编排看到它必须立即停链，
+     * 不能再把被中断的成员当成「失败继续」交给下一位。
+     *
+     * @return true 表示本轮由用户主动停止
+     */
+    public boolean isCancelled() {
+        return LimitHitReasons.CANCELLED.equals(finishReason);
+    }
+
+    /**
+     * 沿 cause 链判断一个运行时异常是否是用户中断。
+     *
+     * <p>执行器会把引擎异常包成 {@code TrialFailure("已中断","cancelled")}；
+     * 中间层可能再包一层，因此按 cause 链找同一结束原因。
+     *
+     * @param error 运行中抛出的异常；可空
+     * @return true 表示这次异常源于用户中断
+     */
+    public static boolean isCancelled(Throwable error) {
+        Throwable cause = error;
+        while (cause != null) {
+            if (cause instanceof TrialFailure failure && failure.isCancelled()) {
+                return true;
+            }
+            cause = cause.getCause();
+        }
+        return false;
+    }
 }

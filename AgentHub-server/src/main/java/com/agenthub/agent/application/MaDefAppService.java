@@ -516,6 +516,14 @@ public class MaDefAppService {
             config.setMaJudgePromptExtra(req.getMaJudgePromptExtra());
             // 竞争选优策略：只落配置，执行侧按模板=COMPETE 时读取
             config.setCompeteStrategy(req.getCompeteStrategy());
+            // 本轮计划开关：请求未带时保留库内原值，避免「只改名称」把已开的计划洗回关闭
+            if (req.getMaRoundPlanEnabled() != null) {
+                config.setMaRoundPlanEnabled(req.getMaRoundPlanEnabled());
+            }
+            // 主及时纠错：与计划开关同样「未带保留原值」，避免只改名称就把已开的开关洗回关闭
+            if (req.getMaTimelyCorrection() != null) {
+                config.setMaTimelyCorrection(req.getMaTimelyCorrection());
+            }
         }
         return config;
     }
@@ -634,6 +642,8 @@ public class MaDefAppService {
             candidate.setIntentDesc(derivedIntent);
             candidate.setSortNo(sortNo);
             candidate.setEnabled(req.getEnabled() == null ? AgentStatus.ENABLED : req.getEnabled());
+            // 显式闸门标记：缺省 0（未打标），旧前端不传时行为与改前一致
+            candidate.setIsGate(req.getIsGate() == null ? 0 : req.getIsGate());
             out.add(candidate);
         }
         MaDefPolicy.assertCandidateCount(out.size());
@@ -677,6 +687,8 @@ public class MaDefAppService {
         candidate.setIntentDesc(clipDescription(target.getDescription()));
         candidate.setSortNo(sortNo);
         candidate.setEnabled(req.getEnabled() == null ? AgentStatus.ENABLED : req.getEnabled());
+        // 显式闸门标记：与 Agent 候选同一口径，缺省 0
+        candidate.setIsGate(req.getIsGate() == null ? 0 : req.getIsGate());
         return candidate;
     }
 
@@ -719,6 +731,8 @@ public class MaDefAppService {
         candidate.setIntentDesc(clipDescription(target.getDescription()));
         candidate.setSortNo(sortNo);
         candidate.setEnabled(req.getEnabled() == null ? AgentStatus.ENABLED : req.getEnabled());
+        // 工作流目标同样可显式打闸门标记；缺省 0 保持旧行为
+        candidate.setIsGate(req.getIsGate() == null ? 0 : req.getIsGate());
         return candidate;
     }
 
@@ -896,6 +910,8 @@ public class MaDefAppService {
         resp.setRouteKey(candidate.getRouteKey());
         resp.setSortNo(candidate.getSortNo());
         resp.setEnabled(candidate.getEnabled());
+        // 1=显式闸门；老数据 / 未打标按 0 回显，页面据此展示开关状态
+        resp.setIsGate(candidate.getIsGate() == null ? 0 : candidate.getIsGate());
         return resp;
     }
 
@@ -926,6 +942,10 @@ public class MaDefAppService {
         resp.setMaJudgePromptOverride(prompt.getOverride());
         resp.setMaJudgePromptExtra(prompt.getPromptExtra());
         resp.setCompeteStrategy(config.competeStrategyOrDefault());
+        // 本轮计划开关回显：缺省按关闭，前端据此渲染唯一真实开关
+        resp.setMaRoundPlanEnabled(config.maRoundPlanOn());
+        // 主及时纠错同样缺省按关闭回显，开关与计划彼此独立
+        resp.setMaTimelyCorrection(config.maTimelyCorrectionOn());
         return resp;
     }
 
