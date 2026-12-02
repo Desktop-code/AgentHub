@@ -2,6 +2,7 @@ package com.agenthub.runtime.application;
 
 import com.agenthub.runtime.application.router.MaMainCorrection;
 import com.agenthub.runtime.application.router.NestedRoute;
+import com.agenthub.runtime.application.router.RoundPlanClosing;
 import com.agenthub.runtime.domain.model.AgentChoice;
 import com.agenthub.runtime.domain.model.EventType;
 import com.agenthub.runtime.domain.model.GeneratedFile;
@@ -204,6 +205,37 @@ final class TrialTimelineWriter {
         }
         seq = appendParticipant(sessionId, seq, ParticipantView.schemeMain(participantId, name, 0), written);
         written.add(writer.append(sessionId, seq++, EventType.ROUTE, line.trim(), null, null));
+        return seq;
+    }
+
+    /**
+     * 落本轮计划的平台收口：方案短交接身份 + 一条助手正文。
+     *
+     * <p>正文是组装器给出的 JSON（结论与产物指针），摘要是同一份纯文本。
+     * 不新造事件类型，也不把文件内容写进来。身份 id 用 {@code ma-close-} 前缀，
+     * 投影靠它认这张卡，成员卡上的 FILE 事件仍留在产出者名下。
+     *
+     * @param sessionId 会话主键
+     * @param seq       当前序号
+     * @param closings  本请求已收口的文档；空则不写
+     * @param written   已写事件
+     * @return 推进后的下一条序号
+     */
+    int appendRoundClosings(Long sessionId, int seq, List<RoundPlanClosing.Document> closings,
+                            List<RunEvent> written) {
+        if (closings == null || closings.isEmpty()) {
+            return seq;
+        }
+        for (RoundPlanClosing.Document doc : closings) {
+            if (doc == null || doc.text() == null || doc.text().isBlank() || doc.bodyJson() == null
+                    || doc.bodyJson().isBlank()) {
+                continue;
+            }
+            seq = appendParticipant(sessionId, seq,
+                    ParticipantView.schemeMain(doc.participantId(), doc.schemeName(), doc.depth()), written);
+            // 摘要给人读，正文给投影解析；两份是同一段话，不是第二份文件
+            written.add(writer.append(sessionId, seq++, EventType.ASSISTANT, doc.text(), doc.bodyJson(), null, null));
+        }
         return seq;
     }
 

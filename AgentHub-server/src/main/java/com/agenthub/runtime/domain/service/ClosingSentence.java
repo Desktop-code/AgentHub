@@ -8,7 +8,7 @@ import com.agenthub.runtime.domain.model.MemberConclusionCapture;
  * 成员收口这一刻要写进终态帧的一句话。所属域：runtime。
  *
  * <p>只在终态帧发出时读当前线程上的采集槽，不另开一轮模型，也不从正文截取。
- * 设计 / 实现读自己的结论字段；检查读验收结果拼出的展示句。都没有时返回空串。
+ * 设计 / 实现 / 点评 / 说明读自己的结论字段；检查读验收结果拼出的展示句。都没有时返回空串。
  */
 public final class ClosingSentence {
 

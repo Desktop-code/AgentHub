@@ -243,20 +243,23 @@ public final class SchemePlanRoster {
     /**
      * 继续往下走时是否必须交出一句话结论。
      *
-     * <p>只包括设计与实现。询问不写这个字段；检查用验收结果生成展示句；
-     * 点评、说明、方案主都不在这里。
+     * <p>口径：除询问与闸门之外，名单上的每一位都要交。设计与实现要说明做了什么；
+     * 点评 / 说明这类普通成员要交一句总评，否则收口汇总里只剩交付与检查，最后一位的结论会缺席。
+     * 询问只确认不交付，不写这个字段；检查 / 验收 / 评审 / 测试的结论由验收结果生成展示句，
+     * 也不再让模型另写一句。
+     *
+     * <p>缺结论属于「停在这位成员」的停等，不是闸门打回：这里只决定要不要装结论工具、
+     * 缺了要不要停，回修次数与闸门声明一概不碰。
      *
      * @param candidate 候选
      * @return true 表示缺了结论就要停在这位成员，不能先交给下一位
      */
     public static boolean requiresMemberConclusion(Candidate candidate) {
-        if (candidate == null || isAskOnly(candidate) || isGate(candidate)) {
+        if (candidate == null) {
             return false;
         }
-        if (containsAny(nameOf(candidate), List.of("设计"))) {
-            return true;
-        }
-        return delivers(candidate);
+        // 询问不交结论；闸门的结构化结论由 agenthub_gate_result 生成，不装第二个工具
+        return !isAskOnly(candidate) && !isGate(candidate);
     }
 
     /**

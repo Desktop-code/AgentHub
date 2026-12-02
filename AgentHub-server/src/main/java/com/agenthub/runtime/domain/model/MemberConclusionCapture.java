@@ -1,7 +1,7 @@
 package com.agenthub.runtime.domain.model;
 
 /**
- * 一次设计 / 实现交卷的结论采集槽。所属域：runtime。
+ * 一次成员交卷的结论采集槽。所属域：runtime。
  *
  * <p>线程封闭：由 {@code MemberConclusionCaptureHolder} 在该成员同一线程上开槽，
  * 内部工具写入后，串行链在收口时读走。只保留第一条合法结论，重复调用不覆盖。

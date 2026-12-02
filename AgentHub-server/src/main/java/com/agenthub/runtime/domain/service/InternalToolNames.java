@@ -27,10 +27,10 @@ public final class InternalToolNames {
     public static final String GATE_RESULT = "agenthub_gate_result";
 
     /**
-     * 设计 / 实现成员的一句话结论。
+     * 方案成员（设计 / 实现 / 点评 / 说明）的一句话结论。
      *
      * <p>参数只有 {@code conclusion}。与正文分开校验；没调这个工具不能从正文补一句。
-     * 询问和需用户确认不走它，改走 {@link #CHOICE}。
+     * 询问、闸门和需用户确认不走它，改走 {@link #CHOICE} / {@link #GATE_RESULT}。
      */
     public static final String MEMBER_CONCLUSION = "agenthub_member_conclusion";
 

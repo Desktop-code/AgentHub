@@ -241,7 +241,7 @@ public class ReActTrialExecutor {
             toolkit = GateResultAgentTool.install(toolkit, GateResultCaptureHolder.current());
         }
         /*
-         * 设计 / 实现的一句话结论：只在串行计划点名这些成员时安装。
+         * 成员的一句话结论：只在串行计划点名这些非闸门、非询问成员时安装。
          * 与闸门工具一样放在业务包装之后，不占配额、不进时间线。单 Agent 不装。
          */
         if (plan.isMemberConclusionEnabled()) {
@@ -267,7 +267,7 @@ public class ReActTrialExecutor {
             prompt = prompt + GateResultAgentTool.promptSection();
         }
         if (plan.isMemberConclusionEnabled()) {
-            // 结论字段说明只追加给设计 / 实现；单 Agent 与询问成员看不到这段
+            // 结论字段说明只追加给非闸门、非询问成员；单 Agent 与询问成员看不到这段
             prompt = prompt + MemberConclusionAgentTool.promptSection();
         }
         // RAG 检索工具只能从上下文取 Agent：@Tool 方法签名里没有 agentId。

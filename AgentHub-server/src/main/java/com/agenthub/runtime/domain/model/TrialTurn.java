@@ -38,7 +38,7 @@ public class TrialTurn {
     /**
      * 收口后默认露出的一句话。正文仍在 {@link #assistantText}。
      *
-     * <p>设计 / 实现是工具交上的结论；检查是验收结果加原因拼出的展示句。
+     * <p>设计 / 实现 / 点评 / 说明是工具交上的结论；检查是验收结果加原因拼出的展示句。
      * 空表示没有这个字段（单 Agent、询问、旧行都不填）。
      */
     private String memberConclusion;

@@ -31,6 +31,7 @@ import com.agenthub.runtime.application.router.MaPauseSignal;
 import com.agenthub.runtime.application.router.MaRoundOutcomeJournal;
 import com.agenthub.runtime.application.router.MaTargetRunner;
 import com.agenthub.runtime.application.router.NestedRoute;
+import com.agenthub.runtime.application.router.RoundPlanClosing;
 import com.agenthub.runtime.application.router.RouteSpan;
 import com.agenthub.runtime.application.router.RoutedIntent;
 import com.agenthub.runtime.application.router.RouterClock;
@@ -568,6 +569,19 @@ public class RouterTrialExecutor {
             String stopped = MaRoundOutcomeJournal.stopReason();
             if (stopped.isEmpty()) {
                 route.ok("串行方案续跑", null, null, "从等待成员继续", resumeRouteAttrs(runtime));
+                // 与首跑同一处组装：提前终止、再次停等、失败都走不到这里
+                if (roundPlan != null) {
+                    List<MaPauseMember> doneBefore = new ArrayList<>();
+                    if (state.getDone() != null) {
+                        doneBefore.addAll(state.getDone());
+                    }
+                    if (handOffToNext && paused != null) {
+                        doneBefore.add(paused);
+                    }
+                    RoundPlanClosing.emit(roundPlan, state.getSchemeName(),
+                            RoundPlanClosing.fromResume(roundPlan.plan().members(), byKey, doneBefore, outcomes),
+                            progress);
+                }
             } else {
                 // 补课失败导致提前终止：span 必须记 ERROR，不能把没跑完的一轮标成成功
                 route.error("串行方案续跑提前终止", new TrialFailure(stopped));

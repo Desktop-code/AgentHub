@@ -62,10 +62,10 @@ public class TrialPlan {
     private boolean gateResultEnabled;
 
     /**
-     * 本轮是否安装设计 / 实现结论工具 {@code agenthub_member_conclusion}。
+     * 本轮是否安装成员结论工具 {@code agenthub_member_conclusion}。
      *
-     * <p>只由串行链在设计或实现成员继续往下走时置 true。单 Agent（含 P&amp;E）、
-     * 工作流、询问、检查都不装，行为与旧版一致。
+     * <p>只由串行链在本轮计划里「非询问、非闸门」的成员继续往下走时置 true：设计 / 实现要说明交付了什么，
+     * 点评 / 说明要交一句总评。单 Agent（含 P&amp;E）、工作流、询问、检查都不装，行为与旧版一致。
      */
     private boolean memberConclusionEnabled;
 }

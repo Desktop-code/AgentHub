@@ -459,6 +459,90 @@ class GateReworkSequenceTest {
     }
 
     /**
+     * 点评在检查之后、没有结论字段：停在点评本人补一句，不当成闸门打回，也不许先收口。
+     */
+    @Test
+    void reviewerMissingConclusionPausesInsteadOfClosing() {
+        List<RoutedIntent> intents = rosterWithReviewer();
+        SchemeRoundPlanTracker tracker = startTracker(intents, new Capture());
+        MaRoundPlanScope.bind(tracker);
+        AtomicInteger reviewVisits = new AtomicInteger();
+        when(react.execute(any(), anyString(), anyLong(), anyLong(), any())).thenAnswer(inv -> {
+            TrialPlan plan = inv.getArgument(0);
+            if (plan.getAgentId() == 3L) {
+                checkVisits.incrementAndGet();
+                GateResultCaptureHolder.current().accept(new MaGateResult(MaGateResult.PASS, List.of(), "规则都满足"));
+                return turn("验收通过");
+            }
+            if (plan.getAgentId() == 4L) {
+                reviewVisits.incrementAndGet();
+                assertNotNull(MemberConclusionCaptureHolder.current(), "点评也要装同一个结论工具");
+                // 只写正文、不调结论工具：正文里的总评不能顶替字段
+                return turn("## 总评\n\n整体手感顺，但 AI 棋力偏弱。");
+            }
+            if (plan.getAgentId() == 2L) {
+                deliverVisits.incrementAndGet();
+                sealIfDeliverer(plan);
+                return turn("已写出可运行的井字棋页面");
+            }
+            return turn("HTML/CSS/JavaScript 单页");
+        });
+
+        MaPauseSignal signal = assertThrows(MaPauseSignal.class, () -> run(intents, tracker, true));
+
+        assertEquals(1, reviewVisits.get(), "点评必须上场一次");
+        assertEquals("play_review", signal.state().pausedKey(), "缺结论停在点评本人，不能先收口");
+        assertTrue(signal.state().getChoice().question().contains("游戏点评没有给出结论"),
+                signal.state().getChoice().question());
+        assertTrue(signal.state().getChoice().find(MemberConclusionTexts.OPTION_REFILL).isPresent());
+        assertEquals(0, tracker.reworkCount("game_experience_check"), "缺结论不是打回，检查不重新上场");
+        assertEquals(1, checkVisits.get(), "检查只跑一次");
+        assertTrue(signal.state().getGateReworks() == null || signal.state().getGateReworks().isEmpty(),
+                "点评缺结论不产生回修计数");
+    }
+
+    /**
+     * 点评交出结论：写回它自己的回合，收口汇总能按名单顺序读到；不触发任何回修。
+     */
+    @Test
+    void reviewerConclusionIsCapturedForClosing() {
+        List<RoutedIntent> intents = rosterWithReviewer();
+        SchemeRoundPlanTracker tracker = startTracker(intents, new Capture());
+        MaRoundPlanScope.bind(tracker);
+        when(react.execute(any(), anyString(), anyLong(), anyLong(), any())).thenAnswer(inv -> {
+            TrialPlan plan = inv.getArgument(0);
+            if (plan.getAgentId() == 3L) {
+                checkVisits.incrementAndGet();
+                GateResultCaptureHolder.current().accept(new MaGateResult(MaGateResult.PASS, List.of(), "规则都满足"));
+                return turn("验收通过");
+            }
+            if (plan.getAgentId() == 4L) {
+                MemberConclusionCaptureHolder.current().accept(MemberConclusion.of("整体手感顺，只是 AI 棋力偏弱"));
+                return turn("## 总评\n\n整体手感顺，但 AI 棋力偏弱。");
+            }
+            if (plan.getAgentId() == 2L) {
+                sealIfDeliverer(plan);
+                return turn("已写出可运行的井字棋页面");
+            }
+            return turn("HTML/CSS/JavaScript 单页");
+        });
+
+        List<ChildOutcome> outcomes = run(intents, tracker, true);
+        tracker.finish(outcomes);
+
+        assertEquals(4, outcomes.size(), "询问 → 实现 → 检查 → 点评，没有补课 / 复检");
+        assertEquals("整体手感顺，只是 AI 棋力偏弱", outcomes.get(3).turn().getMemberConclusion());
+        assertEquals("DONE", tracker.plan().cursor().state());
+        assertEquals(0, tracker.reworkCount("game_experience_check"));
+        // 汇总只读结构化字段：点评这一句排在检查之后
+        List<RoundPlanClosing.MemberInput> inputs = RoundPlanClosing.fromIntents(intents, outcomes);
+        String text = RoundPlanClosing.textOf(inputs);
+        assertTrue(text.indexOf("游戏体验检查：通过：规则都满足") < text.indexOf("游戏点评：整体手感顺"),
+                text);
+        assertFalse(text.contains("## 总评"), "正文不抄进汇总");
+    }
+
+    /**
      * 补课撞限：不打穿整条串行，也不再复检。
      *
      * <p>降级为该补课步的可见失败段并停止本链：前面询问 / 实现 / 检查已经跑完的结果必须留在
