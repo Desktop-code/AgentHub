@@ -624,11 +624,17 @@ public class ChildRunner {
                 }
                 boolean gateStep = gatePolicy != null && gatePolicy.isGate(intent);
                 /*
-                 * 设计 / 实现继续往下走时才要一句话结论。询问、检查、点评不装这个工具。
-                 * 单 Agent 不进本轮计划，planBound 为 false，行为不变。
+                 * 除询问与闸门外，名单上的每一位继续往下走时都要一句话结论：设计 / 实现说明交付了什么，
+                 * 点评 / 说明交一句总评，否则收口汇总里最后一位会缺席。检查的结论由闸门结果生成，不装这个工具。
+                 * 委托目标（目标方案 / 工作流）与 P&E 子在这里不装配 ReAct，工具装不进去，
+                 * 也就不要求它们交，免得在这一步误判缺结论停等。单 Agent 不进本轮计划，行为不变。
                  */
-                boolean conclusionStep = planBound && !gateStep
-                        && SchemePlanRoster.requiresMemberConclusion(intent.candidate());
+                Candidate candidate = intent.candidate();
+                boolean reactChild = candidate != null && !candidate.delegatedTarget()
+                        && !AgentRunMode.PLAN_AND_EXECUTE.name().equals(
+                        candidate.agent() == null ? null : candidate.agent().getRunMode());
+                boolean conclusionStep = planBound && !gateStep && reactChild
+                        && SchemePlanRoster.requiresMemberConclusion(candidate);
                 // 补课 / 复检不能让上一轮残留的选项影响本轮判定；闸门开始前也清一次
                 if (gateStep || step.kind() == SequenceKind.REWORK || step.kind() == SequenceKind.MAIN_FIX) {
                     clearCapturedChoice();
@@ -719,7 +725,8 @@ public class ChildRunner {
                     }
                 } else if (!pausedAtMember && conclusionStep && outcome.turn() != null && !outcome.skipped()) {
                     /*
-                     * 设计 / 实现继续往下走：结论字段空就停在当前这位，不从正文截一句，也不先交给下一位。
+                     * 非闸门成员继续往下走：结论字段空就停在当前这位，不从正文截一句，也不先交给下一位。
+                     * 点评 / 说明同样按这条停等，但它不是闸门，不消耗回修次数、也不生成闸门声明。
                      * 工具入参超长或含换行时不会被截成前半段放行，这里同样当成没给出结论。
                      * 文案与检查缺结论分开。已经用选项问了用户的，上面 pausedAtMember 会拦住这里。
                      */
@@ -1659,7 +1666,7 @@ public class ChildRunner {
      *
      * @param gateResult  true 表示安装 {@code agenthub_gate_result} 并追平台说明
      * @param reworkVisit true 表示同一位成员第二次上场：强制推一条短路由帧，供直播 / 回放切访次
-     * @param memberConclusion true 表示安装设计 / 实现结论工具；缺结论时先不把卡片收成完成
+     * @param memberConclusion true 表示安装成员结论工具（设计 / 实现 / 点评 / 说明）；缺结论时先不把卡片收成完成
      */
     public ChildOutcome runOneChild(AgentDef parent, RoutedIntent intent, String modelUser, String userText,
                                     long userId, long sessionId, long deadlineNanos, TrialProgress progress,
@@ -1811,7 +1818,7 @@ public class ChildRunner {
                     plan.setGateResultEnabled(true);
                 }
                 if (memberConclusion) {
-                    // 只给这一位设计 / 实现装结论工具；单 Agent 的 loadReact 不会走到这个标志
+                    // 只给这位非闸门成员装结论工具；单 Agent 的 loadReact 不会走到这个标志
                     plan.setMemberConclusionEnabled(true);
                 }
                 plan.setToolArgsFacts(recalled.injectedFacts());
@@ -1859,7 +1866,7 @@ public class ChildRunner {
              */
             boolean awaitingUser = leafChoice && capturedChoice() != null;
             /*
-             * 设计 / 实现还没交出结论字段：先不要收成完成。外层会挂缺结论停等。
+             * 非闸门成员还没交出结论字段：先不要收成完成。外层会挂缺结论停等。
              * 已经问了用户的，沿用原来的「留在等待态」。
              */
             boolean missingConclusion = memberConclusion && !awaitingUser && ClosingSentence.current().isBlank();

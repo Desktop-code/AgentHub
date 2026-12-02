@@ -65,6 +65,7 @@ import com.agenthub.runtime.domain.service.WorkbenchChoiceJson;
 import com.agenthub.runtime.domain.service.WorkflowRunJson;
 import com.agenthub.runtime.application.router.MaPauseSignal;
 import com.agenthub.runtime.application.router.MaRoundPlanJournal;
+import com.agenthub.runtime.application.router.RoundPlanClosing;
 import com.agenthub.runtime.application.router.MaRoundPlanTurn;
 import com.agenthub.runtime.infra.agentscope.ReActTrialExecutor;
 import com.agenthub.runtime.infra.agentscope.VisionOcrExecutor;
@@ -514,7 +515,7 @@ public class TrialRunAppService {
                     state.getChoice(), optionKey, userText)
                     || com.agenthub.runtime.application.router.MemberConclusionTexts.isRefillOption(
                     state.getChoice(), optionKey, userText)) {
-                // 检查的「重新检查」和设计 / 实现的「再补一次」都累加在当前停等成员的键上，互不串
+                // 检查的「重新检查」和名单成员的「再补一次」都累加在当前停等成员的键上，互不串
                 bumpGateMissingRetry(state);
             }
             MessageResp resp = chooseMaReply(session, state, userText, progress);
@@ -1556,6 +1557,8 @@ public class TrialRunAppService {
             return failed;
         } finally {
             PromptInjectionHolder.clear();
+            // 请求级兜底：路由分支的 finally 已经清过；这里再清一次，池线程不会把收口槽带到下一轮
+            RoundPlanClosing.clearRequest();
             // 采集槽必须清：池线程复用会把上一轮的槽带到下一轮，可能凭空多出一次整理出站
             ChoiceCaptureHolder.clear();
             // 入口素材同理：不清就会把上一轮的票面 / 抽字正文带进下一个人的会话
@@ -1650,25 +1653,34 @@ public class TrialRunAppService {
             MaRoundPlanTurn.begin(String.valueOf(seq));
             // 计划 / 步骤帧走旁路收集，整轮结束（含失败 / 停等）后按发生顺序落库
             MaRoundPlanJournal.begin();
+            // 与计划帧同一请求槽：首跑收口记在这里，停等 / 失败也要能取走，不能等 finally 清掉才想起来
+            RoundPlanClosing.beginRequest();
             RouterTrialExecutor.RoutedTurn routed;
+            List<RoundPlanClosing.Document> closings = List.of();
             try {
                 routed = router.execute(root, spec, query, modelUser, userId,
                         session.getId(), progress, workbenchHint(session, modelUser));
                 // 先落计划卡与步骤，再写各参与者分段：刷新后计划卡仍在执行卡之前
                 seq = timeline.appendPlanFrames(session.getId(), seq, MaRoundPlanJournal.drain(), written);
+                // 先取出收口，finally 清槽位时这份已经在手里；分段写完后再落，才能排在成员文件后面
+                closings = RoundPlanClosing.drain();
             } catch (MaPauseSignal pause) {
                 /*
                  * 方案停在某位子专家询问处：落等待态并把已跑成员补写成标准事件。
                  * 这不是失败——本轮以等待说明收尾，下一句回复由 maReplies 直接续跑。
+                 * 内层若已经成功收口，收口跟计划帧一起留下；外层停等本身不会新造收口。
                  */
                 seq = timeline.appendPlanFrames(session.getId(), seq, MaRoundPlanJournal.drain(), written);
+                seq = timeline.appendRoundClosings(session.getId(), seq, RoundPlanClosing.drain(), written);
                 return maReplies.pauseRun(session.getId(), pause.state(), seq, written);
             } catch (RuntimeException ex) {
                 // 失败也要把已产生的计划帧落库：时间线必须能看出停在哪一步
-                timeline.appendPlanFrames(session.getId(), seq, MaRoundPlanJournal.drain(), written);
+                seq = timeline.appendPlanFrames(session.getId(), seq, MaRoundPlanJournal.drain(), written);
+                timeline.appendRoundClosings(session.getId(), seq, RoundPlanClosing.drain(), written);
                 throw ex;
             } finally {
                 MaRoundPlanJournal.clear();
+                RoundPlanClosing.clearRequest();
                 MaRoundPlanTurn.clear();
                 LeafChoiceHolder.clear();
             }
@@ -1676,6 +1688,8 @@ public class TrialRunAppService {
             applyStickyRoute(session, routed);
             // 按子分段落库：决策块 + 每子「路由到」+ 该子 traces，禁止拼成单条时间线
             seq = timeline.appendRouterSegments(session.getId(), seq, routed, written);
+            // 收口排在成员分段之后：文件仍挂在产出者卡上，汇总只引用它们
+            seq = timeline.appendRoundClosings(session.getId(), seq, closings, written);
             seq = appendNotices(session.getId(), seq, routed.notices(), written);
             /*
              * 各参与者的终稿已经写在自己的分段里。这里只补「方案结论」之后的那一段：

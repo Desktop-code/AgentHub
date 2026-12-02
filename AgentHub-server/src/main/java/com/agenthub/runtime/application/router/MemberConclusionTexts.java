@@ -5,7 +5,9 @@ import com.agenthub.runtime.domain.model.AgentChoice;
 import java.util.List;
 
 /**
- * 设计 / 实现缺结论时的停等文案。所属域：runtime 的 application（MA 专用）。
+ * 名单成员缺结论时的停等文案。所属域：runtime 的 application（MA 专用）。
+ *
+ * <p>设计 / 实现 / 点评 / 说明都走这一张卡：缺的是成员自己的一句话结论，不是闸门的验收结果。
  *
  * <p>和检查缺结论分开写：不能套用「检查没有给出可执行的验收结论」。
  * 选项是「再补一次 / 先停在这里」；「先停」与用户说「不做了」仍走现有停等收口。

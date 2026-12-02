@@ -6,6 +6,7 @@
  *
  * 为什么单独成组件：计划执行模式与 REACT / ROUTER 两套模板都要渲染产物，
  * 复用一份才不会出现「一边能下载、另一边样式不一致」。
+ * 方案收口要同时列出多个人的文件时，可额外传入产出者；成员卡不传，外观不变。
  */
 <script setup lang="ts">
 import { ref } from 'vue'
@@ -17,6 +18,8 @@ import type { TrialFileView } from '@/types/runtime'
 const props = defineProps<{
   /** 产物视图：fileName / size / downloadUrl */
   file: TrialFileView
+  /** 写出者展示名。同一张卡上可能有多个人的文件时才传；成员自己的卡不传 */
+  producer?: string
 }>()
 
 /** 单个卡片的下载中状态：避免连点触发多次请求 */
@@ -51,6 +54,7 @@ async function onDownload() {
       <!-- 标题只显示末段文件名；完整相对路径放 title，含子目录时可悬停查看 -->
       <div class="file-name" :title="file.fileName">{{ fileNameOf(file.fileName) }}</div>
       <div class="file-size">{{ formatFileSize(file.size) }}</div>
+      <div v-if="producer" class="file-producer">{{ producer }}</div>
     </div>
     <button
       type="button"
@@ -117,6 +121,15 @@ async function onDownload() {
   margin-top: 2px;
   color: #6b7280;
   font-size: 12px;
+}
+
+.file-producer {
+  margin-top: 2px;
+  color: #4b5563;
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .file-download {

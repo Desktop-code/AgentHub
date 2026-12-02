@@ -18,6 +18,8 @@
  * - 同一成员被闸门打回后会第二次上场：按补课 / 复检的机械路由行切出新的访次，消息与卡片 key
  *   都带访次后缀，直播与回放读到同一份块就得到同一条交回链；进度行仍是一人一行，不新增步骤。
  * - 直播与回放读同一份块，刷新后顺序、署名、回执位置不变。
+ * - 本轮计划成功收口时，末尾多一张方案署名卡：正文是平台拼好的结论与检查，
+ *   下方清单只引用已有文件块的下载地址，不把文件从成员卡上挪走。
  */
 import type { AssistantBlock, ChatTurn, TrialChoiceView, TrialFileView, TrialPlanView } from '@/types/runtime'
 import type { ProcessStep } from '../trialMessages.ts'
@@ -75,6 +77,34 @@ export interface MaRoundMessage {
    * 用位置推断会把进度画到入口卡上。
    */
   head?: boolean
+  /**
+   * 收口卡下面的产物清单。只挂在方案收口那一条上。
+   *
+   * <p>每一项都指向成员卡上已经有的文件块：下载地址从那一块抄来，
+   * 不把文件放进这张卡的 {@code card.files}，避免成员卡上的文件被挪走或画成两张文件卡。
+   */
+  artifacts?: MaRoundArtifact[]
+  /**
+   * 收口正文按句拆开后的展示行。结论和检查句都在 {@code text} 里默认露出；
+   * 只有检查原因特别长时，后半段才放在 {@code more}，不把整句「通过：／不通过：」折进展开全文。
+   */
+  closingLines?: ClosingDisplayLine[]
+}
+
+/**
+ * 收口清单里的一份产物。下载地址来自同轮已有的文件块，不是新存的一份文件。
+ */
+export interface MaRoundArtifact {
+  /** 相对工作区的文件名 */
+  fileName: string
+  /** 字节数 */
+  size: number
+  /** 写出者 id，用来对上成员卡上的文件块 */
+  participantId: string
+  /** 写出者展示名 */
+  producer: string
+  /** 与成员文件卡相同的下载地址；对不上时为空，按钮不可点 */
+  downloadUrl: string
 }
 
 /** 一轮计划的对话投影 */
@@ -515,6 +545,7 @@ function handoffHasContent(message: MaRoundMessage): boolean {
     || card.steps.length > 0
     || card.errors.length > 0
     || card.files.length > 0
+    || (message.artifacts != null && message.artifacts.length > 0)
 }
 
 /**
@@ -530,6 +561,239 @@ function handoffHasContent(message: MaRoundMessage): boolean {
  * @param lookOf   形象解析（与成员同一套兜底）
  * @return 可直接并入消息列表的交接消息
  */
+/** 收口身份前缀，与后端 {@code RoundPlanClosing.PARTICIPANT_PREFIX} 同一串。 */
+const ROUND_CLOSING_PARTICIPANT = 'ma-close-'
+
+/**
+ * 检查原因默认露出的字数。再长的部分单独下展，前面的「通过：／不通过：」始终留在这一句里。
+ * 成员结论不按这个数截断。
+ */
+const CHECK_REASON_VISIBLE = 160
+
+/** 收口里的一句展示。more 只在检查原因超长时有值。 */
+export interface ClosingDisplayLine {
+  /** 默认就画出来的文字 */
+  text: string
+  /** 超长检查原因的后半段；没有则这一句已经完整 */
+  more?: string
+}
+
+/**
+ * 把平台拼好的收口正文拆成默认可见的句子。
+ *
+ * <p>不改落库 JSON，只决定这一张卡怎么摆：每一句结论、每一句检查都进 {@code text}。
+ * 检查句认「名字：通过：」或「名字：不通过：」。原因不超过 {@link CHECK_REASON_VISIBLE}
+ * 时整句都在 text 里；更长时只把原因的后半段放进 more，通过／不通过仍留在 text 开头。
+ *
+ * @param text 组装器给出的纯文本
+ * @return 按原顺序的展示行；空行丢掉
+ */
+export function closingDisplayLines(text: string): ClosingDisplayLine[] {
+  const lines: ClosingDisplayLine[] = []
+  for (const raw of (text || '').split('\n')) {
+    const line = raw.trim()
+    if (!line) {
+      continue
+    }
+    const verdictAt = verdictIndex(line)
+    if (verdictAt < 0) {
+      lines.push({ text: line })
+      continue
+    }
+    const reason = line.slice(verdictAt)
+    const head = line.slice(0, verdictAt)
+    if (reason.length <= CHECK_REASON_VISIBLE) {
+      lines.push({ text: line })
+      continue
+    }
+    lines.push({
+      text: head + reason.slice(0, CHECK_REASON_VISIBLE),
+      more: reason.slice(CHECK_REASON_VISIBLE)
+    })
+  }
+  return lines
+}
+
+/**
+ * 检查句里「通过：／不通过：」的起始下标。没有则 -1。
+ *
+ * <p>先认「不通过：」，避免被「通过：」截成半句。成员结论里没有这两个前缀，整句保留。
+ *
+ * @param line 已经去掉首尾空白的一行
+ * @return 判定前缀下标
+ */
+function verdictIndex(line: string): number {
+  const fail = line.indexOf('不通过：')
+  if (fail >= 0) {
+    return fail
+  }
+  return line.indexOf('通过：')
+}
+
+/** 从助手块上读出的一份收口；下载地址要等整轮块齐了再对。 */
+interface RoundClosing {
+  planId: string
+  text: string
+  participantName: string
+  artifacts: MaRoundArtifact[]
+}
+
+/**
+ * 认出方案收口块。
+ *
+ * <p>只认「收口身份 + roundClosing JSON」。普通成员正文、方案短交接的 route 句
+ * 都不是这张卡。解析失败就当没看见，不能把 JSON 原文塞进某位成员的正文。
+ *
+ * @param block 当前块
+ * @return 收口；不是收口时 undefined
+ */
+function readRoundClosing(block: AssistantBlock): RoundClosing | undefined {
+  if (block.kind !== 'assistant') {
+    return undefined
+  }
+  const id = (block.participantId || '').trim()
+  const kind = (block.participantKind || '').trim()
+  // 直播助手帧往往不带种类，只带 beginParticipant 记下的 id；回放两种都有
+  if (!id.startsWith(ROUND_CLOSING_PARTICIPANT) && kind !== 'scheme-main') {
+    return undefined
+  }
+  const raw = (block.text || '').trim()
+  if (!raw.startsWith('{')) {
+    return undefined
+  }
+  try {
+    const parsed = JSON.parse(raw) as {
+      roundClosing?: unknown
+      planId?: unknown
+      text?: unknown
+      artifacts?: unknown
+    }
+    if (parsed.roundClosing !== true) {
+      return undefined
+    }
+    const planId = typeof parsed.planId === 'string' ? parsed.planId.trim() : ''
+    if (!planId) {
+      return undefined
+    }
+    const text = typeof parsed.text === 'string' ? parsed.text.trim() : ''
+    return {
+      planId,
+      text,
+      participantName: (block.participantName || '').trim(),
+      artifacts: artifactsOf(parsed.artifacts)
+    }
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * 把 JSON 里的产物指针收成清单。没有文件名的项丢掉；下载地址先空着，投影时再对文件块。
+ *
+ * @param raw JSON 的 artifacts 字段
+ * @return 清单；没有时为空数组
+ */
+function artifactsOf(raw: unknown): MaRoundArtifact[] {
+  if (!Array.isArray(raw)) {
+    return []
+  }
+  const list: MaRoundArtifact[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') {
+      continue
+    }
+    const row = item as { fileName?: unknown; size?: unknown; participantId?: unknown; participantName?: unknown }
+    const fileName = typeof row.fileName === 'string' ? row.fileName.trim() : ''
+    if (!fileName) {
+      continue
+    }
+    list.push({
+      fileName,
+      size: typeof row.size === 'number' && Number.isFinite(row.size) ? row.size : 0,
+      participantId: typeof row.participantId === 'string' ? row.participantId.trim() : '',
+      producer: typeof row.participantName === 'string' ? row.participantName.trim() : '',
+      downloadUrl: ''
+    })
+  }
+  return list
+}
+
+/**
+ * 用同轮已有的文件块补下载地址。文件名和写出者都对上才算同一份，避免同名文件串到别人身上。
+ *
+ * @param turn          本轮助手消息
+ * @param fileName      文件名
+ * @param participantId 写出者 id
+ * @return 下载地址；对不上时为空串
+ */
+function downloadUrlOf(turn: ChatTurn, fileName: string, participantId: string): string {
+  for (const block of turn.blocks || []) {
+    if (block.kind !== 'file' || !block.file || block.file.fileName !== fileName) {
+      continue
+    }
+    const owner = (block.participantId || '').trim()
+    if (participantId && owner && owner !== participantId) {
+      continue
+    }
+    return block.file.downloadUrl || ''
+  }
+  return ''
+}
+
+/**
+ * 方案收口卡。署名用方案真实名称，「方案」只是标签。
+ *
+ * <p>正文按句放进卡片答案，类型用综答，避免整段被四行「展开全文」收起。
+ * 产物不进 {@code card.files}，只放在 {@code artifacts}，成员卡上的文件还在，
+ * 下面用同一套文件卡引用它们。
+ *
+ * @param planId   本轮计划 id
+ * @param mainName 方案展示名
+ * @param closing  已解析的收口
+ * @param turn     本轮助手消息（用来对下载地址）
+ * @param lookOf   形象解析
+ * @return 排在成员之后的收口消息
+ */
+function closingMessageOf(
+  planId: string,
+  mainName: string,
+  closing: RoundClosing,
+  turn: ChatTurn,
+  lookOf?: (name: string) => ExpertLookView
+): MaRoundMessage {
+  const title = (mainName || '').trim() || '方案'
+  const artifacts = closing.artifacts.map((item) => ({
+    ...item,
+    downloadUrl: downloadUrlOf(turn, item.fileName, item.participantId)
+  }))
+  // 句与句之间空一行，Markdown 才不会把相邻结论粘成一段；超长原因不放进这段，避免整句被四行收起
+  const lines = closingDisplayLines(closing.text)
+  const visible = lines.map((line) => line.text).join('\n\n')
+  return {
+    key: `ma-closing:${closing.planId || planId}`,
+    kind: 'handoff',
+    title,
+    streaming: false,
+    artifacts,
+    closingLines: lines,
+    card: {
+      key: `ma-closing-card:${closing.planId || planId}`,
+      // conclusion：正文不进四行「展开全文」。角标仍由 roleLabel「方案」决定
+      kind: 'conclusion',
+      title,
+      roleLabel: '方案',
+      lines: [],
+      steps: [],
+      answer: visible,
+      errors: [],
+      files: [],
+      look: lookOf?.(title) || fallbackLook(title),
+      pending: false,
+      isFinal: true
+    }
+  }
+}
+
 function handoffMessageOf(
   planId: string,
   mainName: string,
@@ -766,6 +1030,8 @@ export function buildMaRoundConversation(input: MaRoundConversationInput): MaRou
   const mainNotes: MainNoteEvent[] = []
   /** 正在接收思考的那条主交接；下一条交接或成员块到达时断开 */
   let pendingMain: MainNoteEvent | undefined
+  /** 本轮计划收口；同一轮只留最后一张，且必须对得上当前计划 */
+  let closing: RoundClosing | undefined
 
   /**
    * 把访次登记进事件顺序。
@@ -846,6 +1112,19 @@ export function buildMaRoundConversation(input: MaRoundConversationInput): MaRou
 
   for (const block of turn.blocks || []) {
     if (block.kind === 'plan' || block.kind === 'step') {
+      continue
+    }
+    /*
+     * 方案收口是一条助手 JSON，身份 id 以 ma-close- 开头（直播助手帧不带种类）。
+     * 对得上当前计划才留下；对不上的（别的层）直接吃掉，不能挂进成员正文。
+     * 成员卡上的文件块不在这里处理，仍按原路径进各自的卡。
+     */
+    const roundClosing = readRoundClosing(block)
+    if (roundClosing) {
+      const currentPlanId = ((plan && plan.planId) || '').trim()
+      if (!currentPlanId || roundClosing.planId === currentPlanId) {
+        closing = roundClosing
+      }
       continue
     }
     /*
@@ -1176,6 +1455,10 @@ export function buildMaRoundConversation(input: MaRoundConversationInput): MaRou
         isFinal: true
       }
     })
+  }
+  // 收口放在全部成员和短交接之后：文件仍在成员卡上，这里只列同一批产物
+  if (closing) {
+    messages.push(closingMessageOf(planId, closing.participantName || mainName, closing, turn, input.lookOf))
   }
 
   const progress: MaRoundProgressStep[] = ordered.map((bucket) => {

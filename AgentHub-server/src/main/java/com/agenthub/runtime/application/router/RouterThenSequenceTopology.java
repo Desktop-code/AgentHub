@@ -45,7 +45,8 @@ import java.util.function.Function;
  *       摘要硬顶复用 {@link com.agenthub.runtime.domain.service.FixedSequenceContext}；</li>
  *   <li>子步跑在 {@link ChildRunner#runFixedSequence} 上，因此「部分失败继续」与 P&E 单槽冒泡自动继承；</li>
  *   <li>选中人数超过 {@code maxRouteChildren} 时只跑执行顺序前 N，其余标 SKIPPED_QUOTA；</li>
- *   <li>汇总复用 CONCAT / SUMMARIZE（{@link AnswerAggregator#finishAnswer}），不另造汇总器。</li>
+ *   <li>未开本轮计划时，汇总仍复用 CONCAT / SUMMARIZE（{@link AnswerAggregator#finishAnswer}）；
+ *       打开本轮计划后，成功收口改由 {@link RoundPlanClosing} 平台组装，不再调终答模型。</li>
  * </ul>
  *
  * <p>obs：ROUTE 名为 {@code router-then-sequence}，attrs 写模板 / 汇总 / 上下文三项，
@@ -132,7 +133,7 @@ public final class RouterThenSequenceTopology {
     }
 
     /**
-     * 执行路由后串行一轮：判路由 → 按执行顺序串行 → 终答 CONCAT/SUMMARIZE/VOTE。
+     * 执行路由后串行一轮：判路由 → 按执行顺序串行 → 终答或本轮计划平台收口。
      *
      * @param parent       已启用的 ROUTER
      * @param spec         方案执行来源；可空
@@ -281,9 +282,12 @@ public final class RouterThenSequenceTopology {
              * 只写 routeLine + notice，不塞进 all，避免改变终答口径。
              */
             assembler.appendBlocked(loaded.blocked(), userText, notices, segments);
-            // 4) AGGREGATE：串行结束后再汇总，CONCAT / SUMMARIZE / VOTE 与现网同口径
-            AggregateOutcome aggregate = answers.finishAnswer(parent, spec, parentLimits, runtime, userText, all,
-                    intents, userId, sessionId, deadlineNanos, progress, trace, route.id());
+            /*
+             * 4) 收口：没开本轮计划时仍走 CONCAT / SUMMARIZE / VOTE。
+             * 开了本轮计划则不再调终答模型，成功时由平台汇总出一张收口；失败也不再补旧终答。
+             */
+            AggregateOutcome aggregate = finishSerial(roundPlan, rootName, intents, outcomes, all, parent, spec,
+                    parentLimits, runtime, userText, userId, sessionId, deadlineNanos, progress, trace, route.id());
             assembler.applyAggregate(segments, notices, aggregate);
             TrialTurn turn = aggregate.turn();
             List<String> lines = segments.stream().map(RouteSegment::routeLine).toList();
@@ -382,6 +386,48 @@ public final class RouterThenSequenceTopology {
                 SchemePlanRoster.gatesOf(intents), progress);
         // 主及时纠错在本轮计划生成时锁定：运行中途改方案配置不影响这一轮
         return tracker == null ? null : tracker.mainCorrection(runtime.maTimelyCorrectionOn());
+    }
+
+    /**
+     * 串行结束后的收口。
+     *
+     * <p>没有本轮计划时原样调用终答汇总。有本轮计划时不再调用它：成功由
+     * {@link RoundPlanClosing} 出一张平台汇总，失败 / 取消 / 停等走不到这里或被组装器拒绝。
+     * 返回的回合压住助手正文，避免时间线再补一条「方案结论」。
+     *
+     * @param roundPlan     本轮计划；未开启时为空
+     * @param schemeName    方案展示名
+     * @param intents       计划名单
+     * @param outcomes      实际跑完的回合（不含上限跳过）
+     * @param forAnswer     交给旧终答的全量结果（含跳过）
+     * @param parent        编排根
+     * @param spec          方案来源
+     * @param parentLimits  父上限
+     * @param runtime       运行配置
+     * @param userText      用户原问
+     * @param userId        平台用户
+     * @param sessionId     会话
+     * @param deadlineNanos 父墙钟
+     * @param progress      直播出口
+     * @param trace         观测范围
+     * @param routeSpan     本段 span
+     * @return 终答或被压住的空回合
+     */
+    AggregateOutcome finishSerial(SchemeRoundPlanTracker roundPlan, String schemeName, List<RoutedIntent> intents,
+                                  List<ChildOutcome> outcomes, List<ChildOutcome> forAnswer, AgentDef parent,
+                                  MaRunSpec spec, EffectiveLimits parentLimits, AgentRuntimeConfig runtime,
+                                  String userText, long userId, long sessionId, long deadlineNanos,
+                                  TrialProgress progress, ObsTraceScope trace, Long routeSpan) {
+        if (roundPlan == null) {
+            return answers.finishAnswer(parent, spec, parentLimits, runtime, userText, forAnswer, intents, userId,
+                    sessionId, deadlineNanos, progress, trace, routeSpan);
+        }
+        // 成功与否由组装器看光标和闸门；这里只保证不再调终答模型
+        RoundPlanClosing.emit(roundPlan, schemeName, RoundPlanClosing.fromIntents(intents, outcomes), progress);
+        TrialTurn quiet = new TrialTurn();
+        quiet.setAssistantSuppressed(true);
+        quiet.setAssistantText("");
+        return new AggregateOutcome(quiet, List.of(), null, -1);
     }
 
     /**

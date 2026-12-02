@@ -203,6 +203,8 @@ class MaMainCorrectionNoGateSequenceTest {
                 deliverVisits.incrementAndGet();
                 return null;
             }
+            // 说明者照样要交结论：这条用例只让实现者失败，别让说明在缺结论处先停下
+            sealConclusion();
             return turn("已完成");
         });
         stubMain(verdict -> "{\"verdict\":\"SEVERE_DEVIATION\",\"reason\":\"跑题\"}");
@@ -290,7 +292,8 @@ class MaMainCorrectionNoGateSequenceTest {
     }
 
     /**
-     * 子成员桩：实现者交出结论，说明者只回正文。
+     * 子成员桩：实现者与说明者都交出结构化结论。说明不是询问，同样要交一句，
+     * 否则会在说明这一步按缺结论停等。
      */
     private void stubChildren() {
         when(react.execute(any(), anyString(), anyLong(), anyLong(), any())).thenAnswer(inv -> {
@@ -303,8 +306,19 @@ class MaMainCorrectionNoGateSequenceTest {
                 }
                 return turn("HTML/CSS/JavaScript 单页");
             }
+            sealConclusion();
             return turn("已完成");
         });
+    }
+
+    /**
+     * 模拟成员调用结论工具：本轮计划里非询问成员都有采集槽，桩里直接写入一句。
+     */
+    private static void sealConclusion() {
+        MemberConclusionCapture capture = MemberConclusionCaptureHolder.current();
+        if (capture != null) {
+            capture.accept(MemberConclusion.of("已按名单交出这一步"));
+        }
     }
 
     /**

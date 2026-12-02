@@ -185,6 +185,8 @@
         <div v-if="!card.workflow && card.files.length" class="wb-file-row">
           <FileCard v-for="file in card.files" :key="file.fileName" :file="file" />
         </div>
+        <!-- 正文和成员文件行之后。方案收口在这里挂超长原因和引用文件卡，不进 card.files。 -->
+        <slot name="after-body" />
       </SchemeCard>
     </div>
   </section>
@@ -209,6 +211,7 @@
  *
  * <p>直播、收尾、回放共用同一条投影：本组件只读传入的 `card`，不请求接口、不清空已流出文字，
  * 也不会把用户收起过的折叠重新打开。
+ * `after-body` 插在正文和成员文件行之后，给方案收口挂引用文件卡；不进 `card.files`。
  */
 import { computed, onBeforeUnmount, onMounted, onUpdated, reactive, ref, watch } from 'vue'
 import type { ChatTurn } from '@/types/runtime'

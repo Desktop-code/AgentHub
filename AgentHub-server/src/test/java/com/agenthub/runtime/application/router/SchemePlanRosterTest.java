@@ -304,8 +304,11 @@ class SchemePlanRosterTest {
                 candidate("game_design", 15, "游戏玩法设计", "设计规则")));
         assertFalse(SchemePlanRoster.requiresMemberConclusion(
                 candidate("game_experience_check", 30, "游戏体验检查", "验收")));
-        assertFalse(SchemePlanRoster.requiresMemberConclusion(
-                candidate("game_review", 40, "游戏点评", "点评")));
+        // 点评排在检查之后、不是闸门，但也要交一句总评：否则收口汇总里最后一位的结论缺席
+        assertTrue(SchemePlanRoster.requiresMemberConclusion(
+                candidate("game_review", 40, "游戏点评", "点评成品体验")));
+        assertFalse(SchemePlanRoster.isGate(candidate("game_review", 40, "游戏点评", "点评成品体验")),
+                "要交结论不等于闸门：点评不参与回修、也不生成闸门声明");
     }
 
     /**

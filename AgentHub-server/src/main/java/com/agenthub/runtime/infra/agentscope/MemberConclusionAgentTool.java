@@ -17,13 +17,14 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * 设计 / 实现成员的一句话结论工具（{@code agenthub_member_conclusion}）。
+ * 方案成员的一句话结论工具（{@code agenthub_member_conclusion}）。
  * 所属域：runtime 的 infra。
  *
  * <p>结论必须在同一次模型调用里作为字段交出。平台只校验这个字段，不在交卷后再调一次模型写摘要，
- * 也不从正文截第一句。询问和需用户确认走 {@code agenthub_choice}，不要调用本工具。
+ * 也不从正文截第一句。设计 / 实现写「做了什么」，点评 / 说明写一句总评；
+ * 询问和需用户确认走 {@code agenthub_choice}，不要调用本工具。
  *
- * <p>只在本轮计划里的设计 / 实现成员上临时注册。调用对用户不可见，不占工具配额、不进熔断。
+ * <p>只在本轮计划里的非闸门、非询问成员上临时注册。调用对用户不可见，不占工具配额、不进熔断。
  */
 public final class MemberConclusionAgentTool implements AgentTool {
 
@@ -63,13 +64,16 @@ public final class MemberConclusionAgentTool implements AgentTool {
     }
 
     /**
-     * 设计 / 实现系统提示里追加的一段说明。只在这些成员本轮追加。
+     * 成员系统提示里追加的一段说明。只在本轮计划里非闸门、非询问的成员上追加。
+     *
+     * <p>措辞不点名「设计 / 实现」：点评 / 说明这类排在检查之后的成员同样要交一句，
+     * 只是它交的是总评而不是交付说明。
      *
      * @return 固定说明文案
      */
     public static String promptSection() {
-        return "\n\n【交卷结论】你是本轮方案里要交出设计或实现的成员。继续往下走之前，必须在同一次回答里调用工具 "
-                + TOOL + "，用 conclusion 填一句话，说明你做了什么。"
+        return "\n\n【交卷结论】你是本轮方案里要交一句话结论的成员。继续往下走之前，必须在同一次回答里调用工具 "
+                + TOOL + "，用 conclusion 填一句话：设计 / 实现写你交付了什么，点评 / 说明写你的总评。"
                 + "这一句是独立字段，平台只认这个字段；不要只在正文里先写一句总结来代替。"
                 + "只能写一句、不要换行，也不要把正文或实现要点粘进这个字段；超长或含换行不会被截成前几行放行。"
                 + "正文仍写完整稿。若要向用户确认，改调用 agenthub_choice 给出问题和选项，这时不要调用本工具。"
@@ -85,7 +89,8 @@ public final class MemberConclusionAgentTool implements AgentTool {
     /** {@inheritDoc} */
     @Override
     public String getDescription() {
-        return "设计或实现交卷时填写一句话结论（conclusion）。这是独立字段，不能用正文代替。向用户确认时不要调用。";
+        return "交卷时填写一句话结论（conclusion）：设计 / 实现写交付了什么，点评 / 说明写总评。"
+                + "这是独立字段，不能用正文代替。向用户确认时不要调用。";
     }
 
     /** {@inheritDoc} */

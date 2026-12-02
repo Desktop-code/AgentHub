@@ -13,6 +13,7 @@ import com.agenthub.runtime.application.router.MaNestedContext;
 import com.agenthub.runtime.application.router.MaPauseSignal;
 import com.agenthub.runtime.application.router.MaRoundOutcomeJournal;
 import com.agenthub.runtime.application.router.MaRoundPlanJournal;
+import com.agenthub.runtime.application.router.RoundPlanClosing;
 import com.agenthub.runtime.application.router.MaWaitStopJudge;
 import com.agenthub.runtime.domain.model.AgentChoice;
 import com.agenthub.runtime.domain.model.EventType;
@@ -485,6 +486,8 @@ public class MaReplyResumer {
         LeafChoiceHolder.set(true);
         // 续跑同样推进计划光标：计划 / 步骤帧先收集，再按发生顺序落库
         MaRoundPlanJournal.begin();
+        // 续跑收口与首跑共用同一槽：resumeSerial 里组装，这里在成员分段之后落库
+        RoundPlanClosing.beginRequest();
         try {
             List<ChildOutcome> outcomes;
             if (nested) {
@@ -501,6 +504,8 @@ public class MaReplyResumer {
             // 先落计划 / 步骤帧，再写参与者正文：刷新后计划卡始终在执行卡之前
             seq = timeline.appendPlanFrames(sessionId, seq, MaRoundPlanJournal.drain(), written);
             if (outcomes.isEmpty()) {
+                // 没有新回合也要把已经组装好的收口落库，避免直播有卡、刷新没有
+                timeline.appendRoundClosings(sessionId, seq, RoundPlanClosing.drain(), written);
                 return Optional.empty();
             }
             // 成员分段走同一条投影：成功轮与失败轮共用，避免两套写入顺序
@@ -508,11 +513,15 @@ public class MaReplyResumer {
             /*
              * 补课撞限等导致本链提前终止：过程已经落库，本轮按失败收口（不补空正文收口帧）。
              * 失败收口（ERROR + 轮次记账）由调用方的 fail(...) 统一写，这里只报原因。
+             * 这种结束不出平台汇总；drain 只是把槽清空，组装器在提前终止时本来就不会记。
              */
             String stopped = MaRoundOutcomeJournal.stopReason();
             if (!stopped.isEmpty()) {
+                RoundPlanClosing.drain();
                 return Optional.of(new Resumed(failureTurn(stopped), written, stopped));
             }
+            // 收口排在成员文件之后，刷新回放才能按同一顺序挂上清单
+            seq = timeline.appendRoundClosings(sessionId, seq, RoundPlanClosing.drain(), written);
             TrialTurn turn = new TrialTurn();
             turn.setAssistantText(answerOf(outcomes, reply));
             /*
@@ -528,6 +537,7 @@ public class MaReplyResumer {
         } catch (MaPauseSignal pause) {
             // 续跑中又有人问：先把已产生的计划帧落库，再按同一套事件补停等
             seq = timeline.appendPlanFrames(sessionId, seq, MaRoundPlanJournal.drain(), written);
+            seq = timeline.appendRoundClosings(sessionId, seq, RoundPlanClosing.drain(), written);
             TrialTurn waiting = pauseRun(sessionId, pause.state(), seq, written);
             return Optional.of(new Resumed(waiting, written));
         } catch (RuntimeException ex) {
@@ -540,13 +550,15 @@ public class MaReplyResumer {
              * 那就退回到「跑过、直播看过、库里一行没有」的原现象。
              */
             seq = timeline.appendPlanFrames(sessionId, seq, MaRoundPlanJournal.drain(), written);
-            appendOutcomes(sessionId, state, seq, MaRoundOutcomeJournal.drain(), written);
+            seq = appendOutcomes(sessionId, state, seq, MaRoundOutcomeJournal.drain(), written);
+            timeline.appendRoundClosings(sessionId, seq, RoundPlanClosing.drain(), written);
             String reason = UserFacingText.safeMessage(ex, "方案续跑失败");
             log.warn("方案续跑失败，已落库已产生的过程 sessionId={} type={} reason={}",
                     sessionId, ex.getClass().getSimpleName(), reason);
             return Optional.of(new Resumed(failureTurn(reason), written, reason));
         } finally {
             MaRoundPlanJournal.clear();
+            RoundPlanClosing.clearRequest();
             MaRoundOutcomeJournal.clear();
             LeafChoiceHolder.clear();
             ChoiceCaptureHolder.clear();

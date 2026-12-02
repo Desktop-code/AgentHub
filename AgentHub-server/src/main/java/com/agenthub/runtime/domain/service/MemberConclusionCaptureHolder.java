@@ -6,7 +6,7 @@ import java.util.ArrayDeque;
 import java.util.Deque;
 
 /**
- * 把设计 / 实现结论采集槽挂到当前执行线程。所属域：runtime。
+ * 把成员结论采集槽挂到当前执行线程。所属域：runtime。
  *
  * <p>与 {@link GateResultCaptureHolder} 同一约定：请求线程开槽，工具持有同一个槽写回，
  * 不给执行器公开签名加参数。用栈是为了同线程嵌套时内层结束不会清掉外层。
@@ -31,7 +31,7 @@ public final class MemberConclusionCaptureHolder {
     }
 
     /**
-     * @return 当前线程最内层的槽；不是设计 / 实现交卷时为 null
+     * @return 当前线程最内层的槽；不是需要交结论的成员时为 null
      */
     public static MemberConclusionCapture current() {
         return STACK.get().peek();
