@@ -5,6 +5,8 @@ import com.agenthub.runtime.domain.model.PromptInjectionStats;
 import com.agenthub.runtime.domain.service.GeneratedFileMarker;
 import com.agenthub.runtime.domain.service.ToolResultHandle;
 import com.agenthub.runtime.domain.service.TrialProgress;
+import com.agenthub.runtime.domain.service.sandbox.SandboxCallMarker;
+import com.agenthub.runtime.domain.service.sandbox.SandboxCallSignals;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
@@ -66,6 +68,13 @@ public final class FileMarkerAgentTool implements AgentTool {
      * 还会把模型逼去调用不存在的工具（检索号专家自我熔断的根因就在这）。
      */
     private final String readToolName;
+    /**
+     * 本轮「这次调用走了容器」信号表；可空。
+     * <p>
+     * 只用于展示：工具结果里的容器标记在这里被剔除，同时按 toolCallId 记一笔，
+     * 事件采集层取走后再决定是否在调用行旁显示【容器】。为空时仍剔除标记，只是不记信号。
+     */
+    private final SandboxCallSignals sandboxSignals;
 
     /**
      * 只做标记剔除（不启用句柄化）。
@@ -74,7 +83,7 @@ public final class FileMarkerAgentTool implements AgentTool {
      * @param sink     产物出口，可空；空则只剔除标记、不推送
      */
     public FileMarkerAgentTool(AgentTool delegate, Consumer<GeneratedFile> sink) {
-        this(delegate, sink, null, 0, null, null);
+        this(delegate, sink, null, 0, null, null, null);
     }
 
     /**
@@ -89,7 +98,7 @@ public final class FileMarkerAgentTool implements AgentTool {
     public FileMarkerAgentTool(AgentTool delegate, Consumer<GeneratedFile> sink,
                                ToolResultOffloadStore offload, int offloadMaxChars,
                                PromptInjectionStats stats) {
-        this(delegate, sink, offload, offloadMaxChars, stats, null);
+        this(delegate, sink, offload, offloadMaxChars, stats, null, null);
     }
 
     /**
@@ -103,12 +112,29 @@ public final class FileMarkerAgentTool implements AgentTool {
     public FileMarkerAgentTool(AgentTool delegate, Consumer<GeneratedFile> sink,
                                ToolResultOffloadStore offload, int offloadMaxChars,
                                PromptInjectionStats stats, String readToolName) {
+        this(delegate, sink, offload, offloadMaxChars, stats, readToolName, null);
+    }
+
+    /**
+     * @param delegate        原工具
+     * @param sink            产物出口，可空
+     * @param offload         落盘器，可空；空则不启用句柄化
+     * @param offloadMaxChars 落盘阈值（字符）；≤0 关闭
+     * @param stats           本轮注入统计，可空；非空时记录落盘条数与原始字符数
+     * @param readToolName    当前专家已绑定的读文件工具名；空表示不落盘、只在结果里留可读正文
+     * @param sandboxSignals  本轮容器调用信号表，可空；空时仍剔除标记但不记录展示信号
+     */
+    public FileMarkerAgentTool(AgentTool delegate, Consumer<GeneratedFile> sink,
+                               ToolResultOffloadStore offload, int offloadMaxChars,
+                               PromptInjectionStats stats, String readToolName,
+                               SandboxCallSignals sandboxSignals) {
         this.delegate = delegate;
         this.sink = sink;
         this.offload = offload;
         this.offloadMaxChars = offloadMaxChars;
         this.stats = stats;
         this.readToolName = readToolName == null ? "" : readToolName.trim();
+        this.sandboxSignals = sandboxSignals;
     }
 
     /** {@inheritDoc} */
@@ -165,7 +191,10 @@ public final class FileMarkerAgentTool implements AgentTool {
                 ? null : param.getRuntimeContext().getSessionId();
         // 工具名只能从入参取：工具返回值的 id/name 在引擎里是 null（它们只作为消息 ContentBlock 时才有）
         String toolName = toolNameOf(param);
-        return delegate.callAsync(param).map(result -> process(result, sessionId, toolName));
+        // 容器信号按本次调用 id 记录；取不到 id 时只在结果里剔除标记，不产生展示信号
+        String toolCallId = param == null || param.getToolUseBlock() == null
+                ? null : param.getToolUseBlock().getId();
+        return delegate.callAsync(param).map(result -> process(result, sessionId, toolName, toolCallId));
     }
 
     /**
@@ -196,16 +225,17 @@ public final class FileMarkerAgentTool implements AgentTool {
     /**
      * 单条结果的完整加工：剔除产物标记 → 判断并落盘超长正文。
      *
-     * @param result    原结果，可空
-     * @param sessionId 会话标识，可空（空时无法落盘，只做标记剔除）
-     * @param toolName  工具名，可空（用于落盘文件名与回灌摘要）
+     * @param result     原结果，可空
+     * @param sessionId  会话标识，可空（空时无法落盘，只做标记剔除）
+     * @param toolName   工具名，可空（用于落盘文件名与回灌摘要）
+     * @param toolCallId 本次调用 id，可空；用于记录容器执行信号
      * @return 加工后的结果；无需改动时返回原对象
      */
-    private ToolResultBlock process(ToolResultBlock result, String sessionId, String toolName) {
+    private ToolResultBlock process(ToolResultBlock result, String sessionId, String toolName, String toolCallId) {
         if (result == null) {
             return null;
         }
-        ToolResultBlock scrubbed = scrub(result);
+        ToolResultBlock scrubbed = scrub(result, toolCallId);
         return handleOversize(scrubbed, sessionId, toolName);
     }
 
@@ -215,10 +245,11 @@ public final class FileMarkerAgentTool implements AgentTool {
      * <p>只处理 SUCCESS 与未设状态的块：失败结果里的标记不该被当成产物
      * （工具失败时不会写标记，但 MCP 等外部实现的返回值不可控，这里做防御）。
      *
-     * @param result 原结果
+     * @param result     原结果
+     * @param toolCallId 本次调用 id，可空
      * @return 清洗后的结果；无标记或不该处理时返回原对象
      */
-    private ToolResultBlock scrub(ToolResultBlock result) {
+    private ToolResultBlock scrub(ToolResultBlock result, String toolCallId) {
         List<ContentBlock> output = result.getOutput();
         if (output == null || output.isEmpty()) {
             return result;
@@ -231,7 +262,13 @@ public final class FileMarkerAgentTool implements AgentTool {
                 continue;
             }
             String text = textBlock.getText();
-            GeneratedFileMarker.Scan scan = GeneratedFileMarker.scan(text);
+            // 容器标记只表示「本次调用走了容器」，先摘掉并记到调用 id 上；
+            // 它绝不进入模型上下文，也不与产物标记混在一起解析。
+            SandboxCallMarker.Scan sandbox = SandboxCallMarker.scan(text);
+            if (sandbox.container() && sandboxSignals != null) {
+                sandboxSignals.recordContainer(toolCallId);
+            }
+            GeneratedFileMarker.Scan scan = GeneratedFileMarker.scan(sandbox.clean());
             if (scan.files().isEmpty() && scan.clean().equals(text)) {
                 next.add(block);
                 continue;

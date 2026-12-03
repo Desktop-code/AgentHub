@@ -1,0 +1,116 @@
+package com.agenthub.runtime.domain.service.sandbox;
+
+import com.agenthub.runtime.domain.service.WorkspaceAccessException;
+
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.List;
+
+/**
+ * 会话工作区沙箱门面。所属域：runtime 的 domain。
+ *
+ * <p>业务侧（文件工具、长工具结果落盘、车间工具、后续执行类工具）<b>只允许</b>打这个接口：
+ * 参数是「会话 + 相对文件名」，语义是「在这个会话里读、写、列出、执行」，不出现 Docker、
+ * 不出现容器创建/销毁。路径前缀、{@code ..}、盘符、符号链接越界与可执行后缀黑名单
+ * 由门面统一完成后，再交给当前后端。
+ *
+ * <p>实现分两种后端：容器后端（独立执行环境）与目录后端（与改前目录隔离一致）。
+ * Windows 与 Linux 共用本接口，差异只落在后端实现与挂载路径转换。
+ */
+public interface WorkspaceSandboxFacade {
+
+    /**
+     * @return true 表示宿主工作区根可用；false 时所有读写都应被拒绝
+     */
+    boolean available();
+
+    /**
+     * @return 当前进程实际选定的后端
+     */
+    SandboxMode activeMode();
+
+    /**
+     * @param normalizedSessionKey 已归一化的会话键，如 {@code trial-123}
+     * @return 该会话最近一次实际使用的模式；未用过时是当前有效模式
+     */
+    SandboxMode modeOf(String normalizedSessionKey);
+
+    /**
+     * @param rawSessionId 引擎注入的原始 sessionId
+     * @return 归一化后的会话键
+     * @throws WorkspaceAccessException 会话标识缺失或不可用
+     */
+    String sessionKey(String rawSessionId);
+
+    /**
+     * 在当前会话工作区写文件。
+     *
+     * @param rawSessionId 引擎注入的原始 sessionId
+     * @param fileName     相对文件名（可带子目录，可带 /workspace/ 前缀）
+     * @param content      写入内容
+     * @param mode         覆盖 / 追加 / 仅新建
+     * @param maxBytes     写入后文件允许的最大字节数；超过即拒绝
+     * @return 写入结果（相对路径、本次字节、写完后的总字节）
+     * @throws WorkspaceAccessException 会话缺失、路径越界、后缀被禁、文件已存在或超过上限
+     */
+    WorkspaceWriteResult write(String rawSessionId, String fileName, byte[] content,
+                               WorkspaceWriteMode mode, long maxBytes);
+
+    /**
+     * 读取当前会话工作区的文件。
+     *
+     * @param rawSessionId 原始 sessionId
+     * @param fileName     相对文件名
+     * @param maxBytes     允许读取的最大字节数；超过即拒绝，避免把大文件读进堆
+     * @return 文件原始字节
+     * @throws WorkspaceAccessException 会话缺失、路径越界、文件不存在或超过上限
+     */
+    byte[] read(String rawSessionId, String fileName, long maxBytes);
+
+    /**
+     * 判断当前会话工作区里是否有这个文件（含目录）。
+     *
+     * @param rawSessionId 原始 sessionId
+     * @param fileName     相对文件名
+     * @return true 表示存在
+     * @throws WorkspaceAccessException 会话缺失或路径越界
+     */
+    boolean exists(String rawSessionId, String fileName);
+
+    /**
+     * 列出当前会话工作区里的普通文件（不跟随符号链接）。
+     *
+     * @param rawSessionId 原始 sessionId
+     * @param maxDepth     递归深度上限
+     * @param maxEntries   最多返回条数（超过时调用方按截断处理）
+     * @return 按相对路径排序的文件记录
+     * @throws WorkspaceAccessException 会话缺失或目录不可读
+     */
+    List<WorkspaceFileEntry> list(String rawSessionId, int maxDepth, int maxEntries);
+
+    /**
+     * 在当前会话的沙箱内执行命令。
+     *
+     * <p>目录后端不支持执行，会抛出明确异常；容器后端在容器内执行，产物写进挂载工作区。
+     * 本方法只给现有/后续执行类工具使用，不对用户直接暴露「任意脚本」入口。
+     *
+     * @param rawSessionId 原始 sessionId
+     * @param command      命令与参数（不经过 shell，避免拼接注入）
+     * @param timeout      单次执行时限
+     * @return 退出码与输出
+     * @throws WorkspaceAccessException 目录后端、沙箱不可用或执行环境失效
+     */
+    WorkspaceExecResult exec(String rawSessionId, List<String> command, Duration timeout);
+
+    /**
+     * 解析出宿主上已通过路径校验的文件路径，供 HTTP 下载使用。
+     *
+     * <p>这不是工具入口：容器后端的产物始终落在挂载的宿主工作区，因此下载仍读同一份目录。
+     *
+     * @param rawSessionId 原始 sessionId
+     * @param fileName     相对文件名
+     * @return 宿主绝对路径
+     * @throws WorkspaceAccessException 会话缺失或路径越界
+     */
+    Path resolveHostPath(String rawSessionId, String fileName);
+}

@@ -3,6 +3,7 @@ package com.agenthub.runtime.infra.agentscope;
 import com.agenthub.runtime.domain.model.GeneratedFile;
 import com.agenthub.runtime.domain.model.PromptInjectionStats;
 import com.agenthub.runtime.domain.service.ToolResultOffloadPolicy;
+import com.agenthub.runtime.domain.service.sandbox.SandboxCallSignals;
 import io.agentscope.core.tool.AgentTool;
 import io.agentscope.core.tool.Toolkit;
 
@@ -49,6 +50,23 @@ public final class ToolkitFileMarker {
     public static Toolkit wrap(Toolkit toolkit, Consumer<GeneratedFile> sink,
                                ToolResultOffloadStore offload, int offloadMaxChars,
                                PromptInjectionStats stats) {
+        return wrap(toolkit, sink, offload, offloadMaxChars, stats, null);
+    }
+
+    /**
+     * 标记剔除 + 超长结果句柄化 + 容器调用信号收集。
+     *
+     * @param toolkit        已装配工具集
+     * @param sink           产物出口，可空
+     * @param offload        落盘器，可空；空则不做句柄化
+     * @param offloadMaxChars 落盘阈值（字符）；≤0 关闭
+     * @param stats          本轮注入统计，可空
+     * @param sandboxSignals 本轮容器调用信号表，可空；空时仍剔除标记但不记展示信号
+     * @return 同一 toolkit
+     */
+    public static Toolkit wrap(Toolkit toolkit, Consumer<GeneratedFile> sink,
+                               ToolResultOffloadStore offload, int offloadMaxChars,
+                               PromptInjectionStats stats, SandboxCallSignals sandboxSignals) {
         if (toolkit == null) {
             return toolkit;
         }
@@ -67,7 +85,7 @@ public final class ToolkitFileMarker {
             }
             toolkit.removeTool(name);
             toolkit.registerAgentTool(new FileMarkerAgentTool(original, sink, offload, offloadMaxChars, stats,
-                    readToolName));
+                    readToolName, sandboxSignals));
         }
         return toolkit;
     }

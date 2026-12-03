@@ -99,6 +99,32 @@ agenthub:
     # 显式留空（AGENTHUB_WORKSPACE_ROOT_PATH=）则回落到系统临时目录下的 agenthub_workspace，随系统清理。
     # 容器/生产用 AGENTHUB_WORKSPACE_ROOT_PATH 指向挂载的数据卷（见 docker-compose.yml），并留足配额。
     root-path: ${AGENTHUB_WORKSPACE_ROOT_PATH:./workspace-test}
+    # 运行沙箱：把隔离边界从「字符串路径」改成「独立执行环境」，没有 Docker 时可见降级。
+    # 与知识库的隔离模式（PHYSICAL/PUBLIC）无关，不要混用配置。
+    sandbox:
+      # auto：启动探测 Docker，通了走容器、不通降目录并留可见标记；
+      # container：强制容器，探测失败则文件/执行工具明确失败，不静默降级；
+      # directory：始终目录隔离，供没有 Docker 的开发机使用。
+      mode: ${AGENTHUB_WORKSPACE_SANDBOX_MODE:auto}
+      # 平台指定镜像；模型不能选择镜像或启动参数。镜像与执行代理在仓库 sandbox/ 下构建。
+      image: ${AGENTHUB_WORKSPACE_SANDBOX_IMAGE:agenthub/sandbox:0.1.0}
+      # 会话工作区在容器内的固定挂载路径；对外虚拟路径仍是 /workspace/
+      container-workdir: /workspace
+      probe-timeout: 5s
+      # 容器创建 + 执行代理就绪的总等待上限
+      startup-timeout: 60s
+      exec-timeout: 30s
+      pull-timeout: 2m
+      # 容器空闲超时：只删容器不删工作区，默认明显短于会话关闭延迟（1 小时）
+      idle-timeout: ${AGENTHUB_WORKSPACE_SANDBOX_IDLE_TIMEOUT:20m}
+      idle-sweep-interval: 30s
+      cpus: "1.0"
+      memory: 512m
+      pids-limit: 128
+      # 根文件系统只读；可写区只剩这个 tmpfs 与挂载工作区
+      tmpfs-size: 64m
+      # 可选的可写层磁盘上限（Docker --storage-opt size=...）；不支持时自动去掉重试
+      disk-limit: ${AGENTHUB_WORKSPACE_SANDBOX_DISK_LIMIT:}
   crypto:
     # 当前主密钥：32 字节，只从环境变量或仓库外 config/ 注入；为空启动即失败，禁止写真实密钥。
     # 新写入一律用它加密，密文带 v2 前缀与密钥指纹。

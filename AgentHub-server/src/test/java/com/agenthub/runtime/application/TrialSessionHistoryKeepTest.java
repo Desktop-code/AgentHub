@@ -96,10 +96,10 @@ class TrialSessionHistoryKeepTest {
         PlanPendingRegistry pendingPlans = new PlanPendingRegistry();
         ChildPlanApprovalRegistry childApprovals = new ChildPlanApprovalRegistry();
         TrialSessionQueryService query = new TrialSessionQueryService(store, events, agents, access,
-                operatorContext, properties, liveBuffer, loader, mas, org.mockito.Mockito.mock(WorkflowCardRebuilder.class));
+                operatorContext, properties, liveBuffer, loader, mas, org.mockito.Mockito.mock(WorkflowCardRebuilder.class), com.agenthub.runtime.domain.service.sandbox.SandboxRuntimeView.directoryOnly());
         TrialSessionLifecycleService lifecycle = new TrialSessionLifecycleService(store, events, agents, access,
                 operatorContext, operLogWriter, flight, react, memory, closer, pendingPlans, childApprovals,
-                maSpecs, query);
+                maSpecs, query, raw -> { });
         service = new TrialSessionAppService(store, access, operatorContext, operLogWriter, flight, react,
                 closer, liveBuffer, pendingPlans, childApprovals, workflowRuns,
                 org.mockito.Mockito.mock(WorkflowReplyResumer.class), org.mockito.Mockito.mock(MaReplyResumer.class),

@@ -17,6 +17,15 @@
       >
         {{ runModeLabel(shown.runMode) }}
       </el-tag>
+      <!-- 本次运行实际隔离形态：容器后端还是降级后的目录隔离；只做展示，不改交互 -->
+      <el-tag
+        v-if="session?.sandboxMode"
+        size="small"
+        effect="plain"
+        :type="session.sandboxMode === 'CONTAINER' ? 'success' : 'info'"
+      >
+        {{ session.sandboxMode === 'CONTAINER' ? '容器隔离' : '目录隔离' }}
+      </el-tag>
     </section>
 
     <el-empty v-if="variant === 'drawer' && !ownerId" description="请先选择一个 Agent" />
@@ -1239,7 +1248,11 @@ function sessionSubtitle(item: TrialSession) {
 function sessionTooltip(item: TrialSession) {
   const preview = (item.lastMsgPreview || '').trim()
   const title = sessionTitle(item)
-  return preview ? `${title}\n${preview}` : title
+  // 本轮沙箱形态放悬浮提示里，MA 运行页不另加头部标签、不动三栏布局
+  const isolation =
+    item.sandboxMode === 'CONTAINER' ? '容器隔离' : item.sandboxMode === 'DIRECTORY' ? '目录隔离' : ''
+  const head = isolation ? `${title}（${isolation}）` : title
+  return preview ? `${head}\n${preview}` : head
 }
 
 /**
@@ -2335,9 +2348,9 @@ async function runSend(
           live.phase = 'tool'
         }
         if (trackIdentity) {
-          appendTool(live, tool.line, tool.result, speaker.id, speaker.name)
+          appendTool(live, tool.line, tool.result, speaker.id, speaker.name, tool.sandbox)
         } else {
-          appendTool(live, tool.line, tool.result)
+          appendTool(live, tool.line, tool.result, undefined, undefined, tool.sandbox)
         }
         touchSnapshot()
       },

@@ -27,6 +27,7 @@ import com.agenthub.runtime.domain.repository.RunSessionRepository;
 import com.agenthub.runtime.domain.service.HistoryPageSize;
 import com.agenthub.runtime.domain.service.SessionCancelFace;
 import com.agenthub.runtime.domain.service.TurnStillOpen;
+import com.agenthub.runtime.domain.service.sandbox.SandboxRuntimeView;
 import com.agenthub.runtime.infra.agentscope.TrialProperties;
 import org.springframework.stereotype.Service;
 
@@ -61,6 +62,8 @@ public class TrialSessionQueryService {
      * 与直播共用同一套取文口径，前端协议形状不变。
      */
     private final WorkflowCardRebuilder cardRebuilder;
+    /** 运行沙箱只读视图：调试页据此显示本轮是容器隔离还是目录隔离 */
+    private final SandboxRuntimeView sandboxRuntime;
 
     /**
      * @param sessions        会话
@@ -73,12 +76,13 @@ public class TrialSessionQueryService {
      * @param loader          只读模型槽解析，用于判定是否配了 VISION / ASR / TTS
      * @param mas             只读方案，列表回显 maCode / maName
      * @param cardRebuilder   回放补全：按 runId 从节点运行态现算工作流卡片的节点产出
+     * @param sandboxRuntime  运行沙箱只读视图，用于回显本轮隔离形态
      */
     public TrialSessionQueryService(RunSessionRepository sessions, RunEventRepository events,
                                     AgentDefRepository agents, TrialAccess access,
                                     OperatorContext operatorContext, TrialProperties properties,
                                     TrialLiveBuffer live, TrialBindingLoader loader, MaDefRepository mas,
-                                    WorkflowCardRebuilder cardRebuilder) {
+                                    WorkflowCardRebuilder cardRebuilder, SandboxRuntimeView sandboxRuntime) {
         this.sessions = sessions;
         this.events = events;
         this.agents = agents;
@@ -89,6 +93,7 @@ public class TrialSessionQueryService {
         this.loader = loader;
         this.mas = mas;
         this.cardRebuilder = cardRebuilder;
+        this.sandboxRuntime = sandboxRuntime;
     }
 
     /**
@@ -423,6 +428,8 @@ public class TrialSessionQueryService {
         resp.setEntryChannel(session.getEntryChannel());
         resp.setReceptionMaId(session.getReceptionMaId());
         resp.setStickyRouteKey(session.getStickyRouteKey());
+        // 沙箱模式按会话实际使用记录回显；从未用过沙箱时回落到当前进程有效模式
+        resp.setSandboxMode(sandboxRuntime.modeOf("trial-" + session.getId()).name());
         return resp;
     }
 

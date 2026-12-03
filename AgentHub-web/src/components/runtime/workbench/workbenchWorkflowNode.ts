@@ -7,6 +7,8 @@
  */
 
 import type { TrialWorkflowNodeView } from '@/types/runtime'
+import { readSandboxMarker } from '../sandboxMarker.ts'
+import { toolSandboxTag } from './workbenchToolPill.ts'
 
 /**
  * 节点上可展示的工具胶囊（形态对齐专家卡）。
@@ -34,6 +36,8 @@ export interface WorkflowNodeToolPill {
   ok?: number
   /** 合并后失败次数；缺省表示未统计 */
   failed?: number
+  /** 这一条胶囊的调用是否走容器；缺省＝目录隔离或旧数据 */
+  sandbox?: 'container'
 }
 
 /** 聚合所需的一步：与节点 `steps` 里 TOOL 步同形，避免把整个节点视图拉进来 */
@@ -46,6 +50,8 @@ export interface WorkflowToolStepLike {
   content?: string
   /** running / done / error；旧数据没有时按已完成 */
   state?: string
+  /** 本次调用是否实际走容器后端；缺省＝目录隔离或旧数据 */
+  sandbox?: 'container'
 }
 
 /**
@@ -118,6 +124,10 @@ export function aggregateWorkflowToolPills(
 ): WorkflowNodeToolPill[] {
   const order: string[] = []
   const groups = new Map<string, {
+    /** 展示名 */
+    name: string
+    /** 这一组是否都是容器调用；容器与目录分组，避免混合后误标 */
+    container: boolean
     total: number
     running: number
     failed: number
@@ -134,11 +144,15 @@ export function aggregateWorkflowToolPills(
       continue
     }
     const name = (step?.name || '').trim() || '工具'
-    let group = groups.get(name)
+    // 工作流快照的容器标记在结果正文里；结构化字段只作为新投影的补充
+    const scan = readSandboxMarker(step.content)
+    const container = step.sandbox === 'container' || scan.container
+    const key = `${name}\u0000${container ? 'container' : 'directory'}`
+    let group = groups.get(key)
     if (!group) {
-      group = { total: 0, running: 0, failed: 0, ok: 0, hasContent: false, detail: [] }
-      groups.set(name, group)
-      order.push(name)
+      group = { name, container, total: 0, running: 0, failed: 0, ok: 0, hasContent: false, detail: [] }
+      groups.set(key, group)
+      order.push(key)
     }
     group.total += 1
     const state = (step.state || '').trim().toLowerCase()
@@ -153,7 +167,7 @@ export function aggregateWorkflowToolPills(
     } else {
       group.ok += 1
     }
-    const content = (step.content || '').trim()
+    const content = scan.text.trim()
     if (content) {
       group.hasContent = true
     }
@@ -161,18 +175,19 @@ export function aggregateWorkflowToolPills(
     group.detail.push(`第 ${group.total} 次\n出参：${content || '（无）'}`)
   }
 
-  return order.map((name) => {
-    const group = groups.get(name)!
+  return order.map((key) => {
+    const group = groups.get(key)!
     const state: WorkflowNodeToolPill['state'] =
       group.running > 0 ? 'running' : group.failed > 0 ? 'error' : 'done'
     return {
-      key: name,
-      name,
+      key: group.container ? `${group.name}:container` : group.name,
+      name: group.name,
       state,
       total: group.total,
       ok: group.ok,
       failed: group.failed,
-      detail: group.hasContent ? group.detail.join('\n\n') : ''
+      detail: group.hasContent ? group.detail.join('\n\n') : '',
+      ...(group.container ? { sandbox: 'container' as const } : {})
     }
   })
 }
@@ -218,15 +233,16 @@ export function workflowNodeToolLabel(
   const code = (status || '').trim().toUpperCase()
   // 只有真的多于一次才报数：与方案卡同一套规则，单次不多写「（1 次）」
   const times = typeof pill.total === 'number' && pill.total > 1 ? pill.total : 0
+  const tag = toolSandboxTag(pill.sandbox)
   if (pill.state === 'running' || code === 'RUNNING') {
     return `正在调用${shown}${times ? `（${times}）` : ''}…`
   }
   if (pill.state === 'error' || code === 'FAILED') {
     // 合并后成功 / 失败都有真实计数时写清两边；单次失败仍是「调用失败」
     if (times && typeof pill.ok === 'number' && typeof pill.failed === 'number') {
-      return `${shown}：成功 ${pill.ok} / 失败 ${pill.failed}`
+      return `${shown}：成功 ${pill.ok} / 失败 ${pill.failed}${tag}`
     }
-    return `${shown}：调用失败`
+    return `${shown}：调用失败${tag}`
   }
   if (code === 'PENDING' || code === 'WAITING_HUMAN' || code === 'WAITING_REPLY') {
     return `将调用${shown}`
@@ -234,5 +250,5 @@ export function workflowNodeToolLabel(
   if (code === 'SKIPPED' || code === 'CANCELLED') {
     return `已跳过${shown}`
   }
-  return `已调用${shown}${times ? `（${times} 次）` : ''}`
+  return `已调用${shown}${times ? `（${times} 次）` : ''}${tag}`
 }

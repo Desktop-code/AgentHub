@@ -1,6 +1,9 @@
 package com.agenthub.runtime.infra.agentscope.builtin;
 
 import com.agenthub.runtime.domain.service.WorkspaceAccessException;
+import com.agenthub.runtime.domain.service.sandbox.SandboxCallMarker;
+import com.agenthub.runtime.domain.service.sandbox.SandboxCallProbe;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceFileEntry;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.tool.Tool;
 import io.agentscope.core.tool.ToolParam;
@@ -8,25 +11,19 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
-import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.attribute.FileTime;
-import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
-import java.util.stream.Stream;
 
 /**
  * 操作空间目录清单（{@code workspaceInventory}）。所属域：runtime 的 infra。
  *
  * <p>与 {@code workspaceListFiles} 的分工：那个只报「有哪些文件、多大」，用于模型决定读哪个；
  * 本工具额外给出<b>修改时间</b>与稳定排序，用于「清单专家」把操作空间现状写成一份可交付的清单。
- * 两者共用同一个沙箱，不新建目录概念。
+ * 两者共用同一个沙箱门面，不新建目录概念。
  *
  * <p>为什么不改造 {@code workspaceListFiles}：它的返回文案被模型的大量既有提示词引用，
  * 加列会改变既有行为；新增一个语义更窄的清单工具代价更小，也更符合「按现有定义方式落地」。
@@ -77,51 +74,54 @@ public class WorkspaceInventoryTool {
         if (!"name".equals(mode) && !"time".equals(mode) && !"size".equals(mode)) {
             return "列清单失败：sortBy 只能是 name / time / size。";
         }
+        // 只读一次调用前的沙箱模式；成功返回后再读一次，前后都是容器才加【容器】标记
+        SandboxCallProbe probe = beginProbe(context);
         try {
-            Path root = files.sandbox().sessionRoot(context == null ? null : context.getSessionId());
-            List<Item> items = new ArrayList<>();
-            boolean overflow = false;
-            try (Stream<Path> walk = Files.walk(root, MAX_DEPTH)) {
-                List<Path> all = walk.filter(Files::isRegularFile).toList();
-                for (Path path : all) {
-                    if (items.size() >= MAX_ENTRIES) {
-                        overflow = true;
-                        break;
-                    }
-                    items.add(toItem(root, path));
-                }
+            // 多取一条用于判断是否被截断；门面负责路径校验与后端选择
+            List<WorkspaceFileEntry> entries = files.listEntries(context, MAX_DEPTH, MAX_ENTRIES + 1);
+            boolean overflow = entries.size() > MAX_ENTRIES;
+            if (overflow) {
+                entries = new ArrayList<>(entries.subList(0, MAX_ENTRIES));
+            }
+            List<Item> items = new ArrayList<>(entries.size());
+            for (WorkspaceFileEntry entry : entries) {
+                items.add(toItem(entry));
             }
             sort(items, mode);
-            return render(items, mode, overflow);
+            return SandboxCallMarker.markIfContainer(render(items, mode, overflow),
+                    probe != null && probe.usedContainer());
         } catch (WorkspaceAccessException rejected) {
             return "列清单失败：" + rejected.getMessage();
-        } catch (IOException e) {
-            log.warn("[Agent][workspaceInventory] 列目录失败 err={}", e.getMessage(), e);
+        } catch (RuntimeException ex) {
+            log.warn("[Agent][workspaceInventory] 列目录失败 err={}", ex.getMessage(), ex);
             return "列清单失败：操作空间目录读取异常，请稍后重试。";
         }
     }
 
     /**
-     * 收集单个文件的相对路径、大小与修改时间。
+     * 取本次调用的沙箱探针。会话键不合法时返回 null，只影响【容器】标记，不影响失败文案。
      *
-     * @param root 会话工作区根
-     * @param path 文件
+     * @param context 引擎会话上下文
+     * @return 探针；无法判断时为 null
+     */
+    private SandboxCallProbe beginProbe(RuntimeContext context) {
+        try {
+            return SandboxCallProbe.beginForKey(files.facade(), files.sessionKey(context));
+        } catch (RuntimeException ex) {
+            // 探针是展示旁路：会话缺失仍由 files.listEntries 给出原有失败文案
+            return null;
+        }
+    }
+
+    /**
+     * 把门面条目转成清单条目。
+     *
+     * @param entry 文件记录
      * @return 清单条目
      */
-    private static Item toItem(Path root, Path path) {
-        long size = -1L;
-        String time = "未知";
-        try {
-            size = Files.size(path);
-            FileTime modified = Files.getLastModifiedTime(path);
-            Instant instant = modified == null ? null : modified.toInstant();
-            if (instant != null) {
-                time = TIME.format(instant);
-            }
-        } catch (IOException ignored) {
-            // 单个文件取属性失败不影响整份清单，用占位说明
-        }
-        return new Item(WorkspaceSandbox.relativeOf(root, path), size, time);
+    private static Item toItem(WorkspaceFileEntry entry) {
+        String time = entry.modifiedAt() == null ? "未知" : TIME.format(entry.modifiedAt());
+        return new Item(entry.relativePath(), entry.size(), time);
     }
 
     /**

@@ -4,15 +4,15 @@ import com.agenthub.runtime.domain.service.CauseDigest;
 import com.agenthub.runtime.domain.service.ToolResultHandle;
 import com.agenthub.runtime.domain.service.ToolResultOffloadPolicy;
 import com.agenthub.runtime.domain.service.WorkspaceAccessException;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceSandboxFacade;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceWriteMode;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceWriteResult;
 import com.agenthub.runtime.infra.agentscope.builtin.WorkspaceSandbox;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
-import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.Locale;
 import java.util.Optional;
 
@@ -24,6 +24,9 @@ import java.util.Optional;
  * 也无法把「哪条结果落到了哪个文件」写回时间线给用户看。
  * 在工具返回那一刻落盘，信息最全：工具名、成败、会话都在手上。
  * <p>
+ * <b>只打沙箱门面</b>：不拼宿主路径、不出现 Docker；容器后端开启时，结果文件写进
+ * 挂载的会话工作区，与模型自己写的文件落在同一份目录。
+ * <p>
  * 路径与文件名：
  * <ul>
  *   <li>目录固定 {@code tool-results/}，与模型自己写的文件分开，便于 workspaceListFiles 时区分；</li>
@@ -31,10 +34,8 @@ import java.util.Optional;
  *       工具名做白名单化（只留字母数字下划线），防止工具名里的怪字符变成路径。</li>
  * </ul>
  * <p>
- * <b>失败一律降级</b>：工作区不可用、磁盘写失败、会话缺 id——任何一种都只记日志并返回空，
- * 调用方退回原来的字符截断。落盘是优化，不能让一次磁盘问题打断整轮对话。
- * <p>
- * 线程安全：无状态；{@link WorkspaceSandbox} 本身可并发使用。
+ * <b>失败一律降级</b>：工作区不可用、沙箱不可用、磁盘写失败、会话缺 id——任何一种都只记日志并返回空，
+ * 调用方退回原来的字符截断。落盘是优化，不能让一次沙箱问题打断整轮对话。
  */
 @Component
 public class ToolResultOffloadStore {
@@ -47,16 +48,18 @@ public class ToolResultOffloadStore {
     private static final int MAX_TOOL_NAME_IN_FILE = 48;
     /** 单条落盘正文上限（字符）：超过只落前面这部分，避免磁盘被单次调用写满 */
     private static final int MAX_STORE_CHARS = 400_000;
+    /** 落盘文件字节上限：400k 字符按 UTF-8 最坏 4 字节算仍在 2MB 内 */
+    private static final long MAX_STORE_BYTES = 2L * 1024 * 1024;
 
-    private final WorkspaceSandbox sandbox;
+    private final WorkspaceSandboxFacade facade;
     private final TrialProperties properties;
 
     /**
-     * @param sandbox    会话工作区沙箱，与文件工具共用同一个根
+     * @param facade     会话工作区沙箱门面，与文件工具共用同一套校验与后端
      * @param properties 摘要保留长度等参数
      */
-    public ToolResultOffloadStore(WorkspaceSandbox sandbox, TrialProperties properties) {
-        this.sandbox = sandbox;
+    public ToolResultOffloadStore(WorkspaceSandboxFacade facade, TrialProperties properties) {
+        this.facade = facade;
         this.properties = properties;
     }
 
@@ -80,39 +83,30 @@ public class ToolResultOffloadStore {
         if (!ToolResultOffloadPolicy.shouldOffload(toolName, text, success, offloadMaxChars)) {
             return Optional.empty();
         }
-        if (!sandbox.available()) {
+        if (!facade.available()) {
             // 没配工作区就退回原行为：落不了盘不该让工具结果变成一条错误
             return Optional.empty();
         }
         try {
-            Path root = sandbox.sessionRoot(rawSessionId);
             String fileName = nextFileName(toolName);
-            Path target = sandbox.resolveInside(root, fileName);
-            // 与模型自写文件同一条闸门：可执行后缀在这里同样被拒（文件名由我们生成，属防御性校验）
-            sandbox.rejectExecutable(target.getFileName().toString());
-            Files.createDirectories(target.getParent());
-
             // 超长正文只落前一段：剩下的部分即使落盘也没人会读，但磁盘会被写满
             String body = text.length() > MAX_STORE_CHARS ? text.substring(0, MAX_STORE_CHARS) : text;
-            Files.writeString(target, body, StandardCharsets.UTF_8);
+            WorkspaceWriteResult result = facade.write(rawSessionId, fileName,
+                    body.getBytes(StandardCharsets.UTF_8), WorkspaceWriteMode.OVERWRITE, MAX_STORE_BYTES);
 
-            String virtualPath = WorkspaceSandbox.VIRTUAL_PREFIX + WorkspaceSandbox.relativeOf(root, target);
+            String virtualPath = WorkspaceSandbox.VIRTUAL_PREFIX + result.relativePath();
             String preview = ToolResultOffloadPolicy.previewOf(
                     toolName, text, virtualPath, properties.offloadPreviewChars(), readToolName);
             // 只记路径与长度：结果正文可能含业务数据，不进日志
             log.info("[Agent][offload] 工具结果已落盘 tool={} chars={} path={}", toolName, text.length(), virtualPath);
             return Optional.of(new ToolResultHandle(
-                    WorkspaceSandbox.relativeOf(root, target), virtualPath, text.length(), preview));
+                    result.relativePath(), virtualPath, text.length(), preview));
         } catch (WorkspaceAccessException rejected) {
             log.debug("[Agent][offload] 落盘被拒 tool={} reason={}", toolName, rejected.getMessage());
             return Optional.empty();
-        } catch (IOException ex) {
-            // 磁盘问题不该打断对话：带类型记一次，调用方退回字符截断
-            log.warn("[Agent][offload] 落盘失败 tool={} type={} cause={}",
-                    toolName, ex.getClass().getSimpleName(), CauseDigest.of(ex));
-            return Optional.empty();
         } catch (RuntimeException ex) {
-            log.warn("[Agent][offload] 落盘异常 tool={} type={} cause={}",
+            // 磁盘/沙箱问题不该打断对话：带类型记一次，调用方退回字符截断
+            log.warn("[Agent][offload] 落盘失败 tool={} type={} cause={}",
                     toolName, ex.getClass().getSimpleName(), CauseDigest.of(ex));
             return Optional.empty();
         }

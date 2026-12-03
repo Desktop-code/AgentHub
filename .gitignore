@@ -169,3 +169,7 @@ id_rsa
 # example 白名单（防 *.yaml 规则误伤模板；真实 local/prod/dev 仍被忽略）
 !**/application-*.yml.example
 !**/application-*.yaml.example
+
+# Python 缓存（沙箱执行代理本地自检产生）
+__pycache__/
+*.pyc

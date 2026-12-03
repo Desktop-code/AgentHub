@@ -50,7 +50,7 @@ class TrialSessionCloserTest {
         memoryProperties = new MemoryProperties();
         memoryProperties.setSessionCloseBatchLimit(5);
         memoryProperties.setLongExtractIntervalMs(0L);
-        closer = new TrialSessionCloser(sessions, policies, memoryProperties, flight, obs, memory);
+        closer = new TrialSessionCloser(sessions, policies, memoryProperties, flight, obs, memory, raw -> { });
     }
 
     /**

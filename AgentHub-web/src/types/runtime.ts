@@ -44,6 +44,13 @@ export interface TrialSession {
   errorSummary?: string
   /** 最近变更。左栏相对时间优先用它 */
   updateTime?: string
+  /**
+   * 本次运行使用的沙箱隔离形态：CONTAINER 容器隔离 / DIRECTORY 目录隔离。
+   *
+   * <p>由后端按会话最近一次文件/执行调用的实际后端回显；只用于调试页展示，
+   * 不参与对话交互，也不代表知识库的数据分池模式。
+   */
+  sandboxMode?: 'CONTAINER' | 'DIRECTORY'
 }
 
 export interface TrialEvent {
@@ -148,6 +155,12 @@ export interface AssistantBlock {
   toolName?: string
   /** 工具入参展示行（仅 kind='tool'）：点开胶囊时的「入参」段 */
   toolArgsText?: string
+  /**
+   * 这次工具调用是否实际走容器后端（仅 kind='tool'）。
+   *
+   * <p>缺省＝目录隔离或旧回放未采集：一律不显示【容器】，禁止按会话 sandboxMode 补。
+   */
+  sandbox?: 'container'
   /** plan 块的结构化视图；正文另外存一份 JSON 供回放 */
   plan?: TrialPlanView
   /** step 块的单步视图 */

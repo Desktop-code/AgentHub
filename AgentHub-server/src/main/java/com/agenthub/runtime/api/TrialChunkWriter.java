@@ -26,6 +26,7 @@ import com.agenthub.runtime.domain.service.ParticipantJson;
 import com.agenthub.runtime.domain.service.TrialProgress;
 import com.agenthub.runtime.domain.service.TrialTexts;
 import com.agenthub.runtime.domain.service.WorkbenchChoiceJson;
+import com.agenthub.runtime.domain.service.sandbox.SandboxCallMarker;
 import com.agenthub.runtime.model.acl.UnifiedFinishReason;
 import com.agenthub.runtime.model.acl.UnifiedStreamEventType;
 import com.agenthub.runtime.model.acl.UnifiedToolCall;
@@ -288,9 +289,15 @@ public final class TrialChunkWriter implements TrialProgress, TrialStreamEnd {
         Map<String, Object> payload = new LinkedHashMap<>();
         String line = TrialTexts.toolDisplay(name, arguments);
         payload.put("line", success ? line : line + " · 失败");
+        // 容器标记只表示这条调用走了容器：解析成独立字段，再从正文里剔除，
+        // 前端直播据此画【容器】；旧数据没有该字段时前端不显示，不能按会话模式补。
+        SandboxCallMarker.Scan sandbox = SandboxCallMarker.scan(result);
+        if (sandbox.container()) {
+            payload.put("sandbox", "container");
+        }
         // 兜底清洗：正常路径下工具层已剔除标记，但 MCP 等外部实现不受我们控制。
         // 这里再扫一遍，保证用户在聊天框里永远看不到 [FILE_GENERATED] 这串机械字符。
-        payload.put("result", TrialTexts.redact(GeneratedFileMarker.strip(result)));
+        payload.put("result", TrialTexts.redact(GeneratedFileMarker.strip(sandbox.clean())));
         payload.put("success", success);
         // 工具名单独给一份：前端要把这条结果与前面那条「正在调用」胶囊配对
         if (name != null && !name.isBlank()) {

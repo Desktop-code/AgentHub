@@ -1768,9 +1768,23 @@ export function useWorkbenchChat(pageActive: Ref<boolean>) {
          * 先尝试把结果补到前面那条「正在调用」胶囊上；补不到（历史流 / 后端没发开始事件）
          * 再退化成追加一条结果块，保证工具结果永远不会丢。
          */
-        const merged = completeTool(live, tool.name || '', tool.line, tool.result, tool.success !== false)
+        const merged = completeTool(
+          live,
+          tool.name || '',
+          tool.line,
+          tool.result,
+          tool.success !== false,
+          tool.sandbox
+        )
         if (!merged) {
-          appendTool(live, tool.line, tool.result, state.activeParticipantId, state.activeParticipantName)
+          appendTool(
+            live,
+            tool.line,
+            tool.result,
+            state.activeParticipantId,
+            state.activeParticipantName,
+            tool.sandbox
+          )
         }
         touchSnapshot()
       },

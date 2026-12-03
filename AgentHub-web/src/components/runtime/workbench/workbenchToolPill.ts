@@ -8,12 +8,16 @@
  * <p>不依赖 Vue、不依赖 `@/` 别名，可在 node 里直接测。
  */
 
+import { readSandboxMarker } from '../sandboxMarker.ts'
+
 /** 聚合所需的一步（与 ProcessStep 的展示字段同形，避免拉入整个类型模块） */
 export interface ToolStepLike {
   type: string
   title?: string
   text?: string
   state?: 'running' | 'done' | 'error'
+  /** 本次调用是否实际走容器后端；缺省＝目录隔离或旧数据 */
+  sandbox?: 'container'
 }
 
 /** 聚合后的胶囊 */
@@ -35,6 +39,18 @@ export interface ToolPill {
   firstError: string
   /** 逐次入参 / 出参 + 首错 */
   detail: string
+  /** 这一条胶囊的调用是否走容器；缺省＝目录隔离或旧数据 */
+  sandbox?: 'container'
+}
+
+/**
+ * 容器标记的展示后缀。集中在这里，方案卡与工作流卡共用同一口径。
+ *
+ * @param sandbox 本次调用是否走容器
+ * @return 需要展示时为「 【容器】」，否则空串
+ */
+export function toolSandboxTag(sandbox?: 'container'): string {
+  return sandbox === 'container' ? ' 【容器】' : ''
 }
 
 /**
@@ -116,6 +132,10 @@ export function aggregateToolPills(cardKey: string, steps: ToolStepLike[]): Tool
   const list = Array.isArray(steps) ? steps : []
   const order: string[] = []
   const groups = new Map<string, {
+    /** 展示名 */
+    name: string
+    /** 这一组是否都是容器调用；容器与目录分组，避免混合后误标 */
+    container: boolean
     total: number
     running: number
     failed: number
@@ -124,12 +144,14 @@ export function aggregateToolPills(cardKey: string, steps: ToolStepLike[]): Tool
     detail: string[]
   }>()
 
-  const ensure = (name: string) => {
-    let group = groups.get(name)
+  const ensure = (name: string, container: boolean) => {
+    // 同名但先后落在不同后端时拆成两条：中途降级后，目录调用不能被并进容器那条
+    const key = `${name}\u0000${container ? 'container' : 'directory'}`
+    let group = groups.get(key)
     if (!group) {
-      group = { total: 0, running: 0, failed: 0, ok: 0, firstError: '', detail: [] }
-      groups.set(name, group)
-      order.push(name)
+      group = { name, container, total: 0, running: 0, failed: 0, ok: 0, firstError: '', detail: [] }
+      groups.set(key, group)
+      order.push(key)
     }
     return group
   }
@@ -141,7 +163,12 @@ export function aggregateToolPills(cardKey: string, steps: ToolStepLike[]): Tool
     }
     const title = (step.title || '').trim()
     const name = toolNameOf(title)
-    const group = ensure(name)
+    const next = list[i + 1]
+    const hasResult = next && next.type === 'tool_result'
+    // 容器标记优先认结构化字段；旧投影只在结果正文里带标记时也能识别
+    const resultScan = hasResult ? readSandboxMarker(next.text) : { text: '', container: false }
+    const container = step.sandbox === 'container' || resultScan.container
+    const group = ensure(name, container)
     group.total += 1
 
     // 还在跑：只计 running，不提前画成功 / 失败
@@ -150,9 +177,7 @@ export function aggregateToolPills(cardKey: string, steps: ToolStepLike[]): Tool
       continue
     }
 
-    const next = list[i + 1]
-    const hasResult = next && next.type === 'tool_result'
-    const detail = hasResult ? (next.text || '').trim() : ''
+    const detail = resultScan.text.trim()
     const failed = step.state === 'error' || title.includes('失败')
     if (failed) {
       group.failed += 1
@@ -169,20 +194,21 @@ export function aggregateToolPills(cardKey: string, steps: ToolStepLike[]): Tool
     }
   }
 
-  return order.map((name) => {
-    const group = groups.get(name)!
+  return order.map((key) => {
+    const group = groups.get(key)!
     const state: ToolPill['state'] =
       group.running > 0 ? 'running' : group.failed > 0 ? 'error' : 'done'
     return {
-      key: `${cardKey}:tool:${name}`,
-      name,
+      key: `${cardKey}:tool:${group.container ? 'container:' : ''}${group.name}`,
+      name: group.name,
       state,
       total: group.total,
       running: group.running,
       failed: group.failed,
       ok: group.ok,
       firstError: group.firstError,
-      detail: group.detail.join('\n\n')
+      detail: group.detail.join('\n\n'),
+      ...(group.container ? { sandbox: 'container' as const } : {})
     }
   })
 }

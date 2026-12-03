@@ -56,4 +56,11 @@ public class SessionResp {
      * 不把 route_key 直接暴露给用户。空表示本会话尚未定线，下一轮交给判路由。
      */
     private String stickyRouteKey;
+    /**
+     * 本轮沙箱实际隔离形态：CONTAINER 容器隔离 / DIRECTORY 目录隔离。
+     *
+     * <p>由会话最近一次文件/执行调用的实际后端决定；从未用过沙箱时回落到当前进程有效模式。
+     * 只用于调试页展示，不影响工作台对话交互。
+     */
+    private String sandboxMode;
 }

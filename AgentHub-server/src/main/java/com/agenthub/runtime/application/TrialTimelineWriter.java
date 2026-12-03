@@ -17,6 +17,8 @@ import com.agenthub.runtime.domain.service.ParticipantJson;
 import com.agenthub.runtime.domain.service.TrialTexts;
 import com.agenthub.runtime.domain.service.WorkbenchChoiceJson;
 import com.agenthub.runtime.domain.service.WorkflowRunJson;
+import com.agenthub.runtime.domain.service.sandbox.SandboxCallMarker;
+import com.agenthub.runtime.domain.service.sandbox.SandboxMode;
 import com.agenthub.runtime.infra.agentscope.ToolResultClipper;
 
 import java.util.List;
@@ -497,7 +499,10 @@ final class TrialTimelineWriter {
                     line = line + " · 失败";
                 }
                 // 时间线正文与回灌同截并可见截断标记；obs TOOL span 仍用 traces 脱敏全文
-                String result = ToolResultClipper.clipText(trace.getContent(), turn.getToolResultMaxChars());
+                // 容器标记只认这一条 trace 的后端；旧数据为 null，不能按当前会话模式回填
+                String content = SandboxCallMarker.markIfContainer(trace.getContent(),
+                        trace.getSandboxMode() == SandboxMode.CONTAINER);
+                String result = ToolResultClipper.clipText(content, turn.getToolResultMaxChars());
                 String body = result == null || result.isBlank() ? line : line + "\n\n" + result;
                 written.add(writer.append(sessionId, seq++, EventType.TOOL, line, body, null, null));
             }

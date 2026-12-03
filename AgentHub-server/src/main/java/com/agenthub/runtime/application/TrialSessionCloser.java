@@ -7,6 +7,7 @@ import com.agenthub.runtime.domain.model.RunStatus;
 import com.agenthub.runtime.domain.repository.RunSessionRepository;
 import com.agenthub.runtime.domain.service.CauseDigest;
 import com.agenthub.runtime.domain.service.SessionIdle;
+import com.agenthub.runtime.domain.service.sandbox.SessionSandboxLifecycle;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
@@ -35,6 +36,7 @@ public class TrialSessionCloser {
     private final TrialFlight flight;
     private final TrialObsHooks obs;
     private final TrialMemoryCoordinator memory;
+    private final SessionSandboxLifecycle sandboxLifecycle;
 
     /**
      * @param sessions          会话
@@ -43,16 +45,19 @@ public class TrialSessionCloser {
      * @param flight            正在执行的一轮不抽、不取消
      * @param obs               取消时把未结束的调用改成 CANCELLED
      * @param memory            空闲批抽 / 取消后抽 / 删除前抽；清空不走这里
+     * @param sandboxLifecycle  会话结束后回收该会话的沙箱容器（只删容器，不删工作区）
      */
     public TrialSessionCloser(RunSessionRepository sessions, MemoryPolicyAppService policies,
                               MemoryProperties memoryProperties, TrialFlight flight,
-                              TrialObsHooks obs, TrialMemoryCoordinator memory) {
+                              TrialObsHooks obs, TrialMemoryCoordinator memory,
+                              SessionSandboxLifecycle sandboxLifecycle) {
         this.sessions = sessions;
         this.policies = policies;
         this.memoryProperties = memoryProperties;
         this.flight = flight;
         this.obs = obs;
         this.memory = memory;
+        this.sandboxLifecycle = sandboxLifecycle;
     }
 
     /**
@@ -111,6 +116,8 @@ public class TrialSessionCloser {
         sessions.updateOutcome(session, operator);
         obs.cancel(session.getId());
         memory.onClosed(session);
+        // 会话已取消：立刻回收沙箱容器，工作区文件保留
+        sandboxLifecycle.onSessionClosed("trial-" + session.getId());
     }
 
     /**
@@ -150,6 +157,8 @@ public class TrialSessionCloser {
         session.setEndTime(now);
         session.setErrorSummary("空闲自动结束");
         sessions.updateOutcome(session, 0L);
+        // 空闲收口即会话结束：回收沙箱容器；工作区文件保留，回放/下载继续可读
+        sandboxLifecycle.onSessionClosed("trial-" + session.getId());
         log.info("空闲收口终态 sessionId={} agentId={} status=SUCCESS idleSec={}",
                 session.getId(), session.getAgentId(), idleSec);
     }

@@ -21,6 +21,7 @@ import type {
 import { readUserMessage } from './userMessageImages.ts'
 import { renderSimpleMarkdown } from '../../utils/simpleMarkdown.ts'
 import { nextBlockId } from './trialTimeline.ts'
+import { readSandboxMarker } from './sandboxMarker.ts'
 import {
   parseChildTitle as parseFixedChildTitle,
   parseRouteParticipant
@@ -1852,26 +1853,41 @@ function clipPreprocessPreview(full: string): string {
   return `${cut.replace(/\n+$/, '')}…`
 }
 
-/** 工具按一次调用一块。参数行和结果分开。 */
+/**
+ * 工具按一次调用一块。参数行和结果分开。
+ *
+ * @param turn            目标助手轮
+ * @param line            调用行（含参数）
+ * @param result          结果正文；可空
+ * @param participantId   归属参与者 id
+ * @param participantName 归属参与者展示名
+ * @param sandbox         本次调用是否走容器；缺省时从正文标记识别
+ */
 export function appendTool(
   turn: ChatTurn,
   line: string,
   result?: string,
   participantId?: string,
-  participantName?: string
+  participantName?: string,
+  sandbox?: 'container'
 ) {
-  const text = (line || '').trim()
-  const detail = (result || '').trim()
+  // 容器标记可能来自实时字段，也可能藏在回放正文里；两处都认，旧数据没有就不标
+  const lineScan = readSandboxMarker(line)
+  const resultScan = readSandboxMarker(result)
+  const text = lineScan.text.trim()
+  const detail = resultScan.text.trim()
   if (!text && !detail) {
     return
   }
+  const container = sandbox === 'container' || lineScan.container || resultScan.container
   turn.blocks.push({
     id: nextBlockId(turn),
     kind: 'tool',
     text: text || detail,
     detail: detail && detail !== text ? detail : undefined,
     participantId,
-    participantName
+    participantName,
+    ...(container ? { sandbox: 'container' as const } : {})
   })
 }
 
@@ -1915,6 +1931,7 @@ export function appendToolStart(
  * @param line     展示行（含参数）
  * @param result   结果正文；可空
  * @param success  是否成功
+ * @param sandbox  本次调用是否走容器；缺省时从正文标记识别
  * @return true 表示已就地补全
  */
 export function completeTool(
@@ -1922,11 +1939,15 @@ export function completeTool(
   name: string,
   line: string,
   result: string | undefined,
-  success: boolean
+  success: boolean,
+  sandbox?: 'container'
 ): boolean {
   const tool = (name || '').trim()
-  const text = (line || '').trim()
-  const detail = (result || '').trim()
+  const lineScan = readSandboxMarker(line)
+  const resultScan = readSandboxMarker(result)
+  const text = lineScan.text.trim()
+  const detail = resultScan.text.trim()
+  const container = sandbox === 'container' || lineScan.container || resultScan.container
   for (let i = turn.blocks.length - 1; i >= 0; i -= 1) {
     const block = turn.blocks[i]
     if (block.kind !== 'tool' || block.toolState !== 'running') {
@@ -1939,6 +1960,9 @@ export function completeTool(
     block.text = text || block.text || tool
     block.detail = detail && detail !== text ? detail : undefined
     block.toolArgsText = block.toolArgsText || text
+    if (container) {
+      block.sandbox = 'container'
+    }
     return true
   }
   return false
@@ -2484,6 +2508,12 @@ export type ProcessStep = {
    * <p>缺省＝已完成。前端据此把「正在调用」画成蓝色胶囊，而不是等结果才出现。
    */
   state?: 'running' | 'done' | 'error'
+  /**
+   * 本次工具调用是否实际走容器后端（仅 tool_call）。
+   *
+   * <p>缺省＝目录隔离或旧回放未采集；胶囊据此决定是否在句尾显示【容器】。
+   */
+  sandbox?: 'container'
 }
 
 /**
@@ -2794,7 +2824,8 @@ function appendBlockSteps(steps: ProcessStep[], block: AssistantBlock) {
       type: 'tool_call',
       title: toolCallTitle(line),
       text: toolCallBody(line),
-      state: block.toolState === 'error' ? 'error' : 'done'
+      state: block.toolState === 'error' ? 'error' : 'done',
+      ...(block.sandbox === 'container' ? { sandbox: 'container' as const } : {})
     })
   }
   if (result) {
@@ -3378,7 +3409,8 @@ export function simpleProcessSteps(blocks: AssistantBlock[]): ProcessStep[] {
         type: 'tool_call',
         title: toolCallTitle(line),
         text: toolCallBody(line),
-        state: block.toolState === 'error' ? 'error' : 'done'
+        state: block.toolState === 'error' ? 'error' : 'done',
+        ...(block.sandbox === 'container' ? { sandbox: 'container' as const } : {})
       })
     }
     if (result) {
@@ -3554,19 +3586,23 @@ function blockFromEvent(item: TrialEvent): AssistantBlock | undefined {
     return text ? { kind: 'reasoning', text } : undefined
   }
   if (item.eventType === 'tool') {
-    const raw = displayText(item) || (item.summary || '').trim()
+    // 容器标记可能落在调用行或结果段；整段先扫掉再拆分，旧数据没有标记就按原样
+    const scan = readSandboxMarker(displayText(item) || (item.summary || '').trim())
+    const raw = scan.text.trim()
     if (!raw) {
       return undefined
     }
+    const sandbox = scan.container ? { sandbox: 'container' as const } : {}
     const split = raw.indexOf('\n\n')
     if (split < 0) {
-      return { kind: 'tool', text: raw }
+      return { kind: 'tool', text: raw, ...sandbox }
     }
     const detail = raw.slice(split + 2).trim()
     return {
       kind: 'tool',
       text: raw.slice(0, split).trim(),
-      detail: detail || undefined
+      detail: detail || undefined,
+      ...sandbox
     }
   }
   if (item.eventType === 'assistant') {
