@@ -295,6 +295,14 @@ export interface TrialStreamHandlers {
    */
   onToolStart?: (name: string) => void
   onAssistant?: (text: string) => void
+  /**
+   * 从正文末尾撤回一段已经流出来的字（`assistant_retract`）。
+   *
+   * <p>后端会把正文边生成边推；若这段字后面跟着工具调用，它其实是中途说明。
+   * 收到本帧时先把那段字从正文尾部摘掉，紧随其后的 `reasoning` 增量会把同一段补进思考区，
+   * 直播画面与落库时间线保持一致。载荷是**需要撤回的整段文本**，不是增量。
+   */
+  onAssistantRetract?: (text: string) => void
   /** 图片文字提取结果，整段下发一次；进时间线的「图片文字」块 */
   onVision?: (text: string) => void
   /** 入口预处理步骤；进行中 / 完成 / 失败原位更新同一块 */
@@ -663,6 +671,9 @@ function dispatchFrame(frame: string, handlers: TrialStreamHandlers, batcher?: T
     handlers.onReasoning?.(data)
   } else if (event === 'assistant' && typeof data === 'string') {
     handlers.onAssistant?.(data)
+  } else if (event === 'assistant_retract' && typeof data === 'string') {
+    // 撤回已经流出的正文候选：必须在紧随其后的 reasoning 之前生效
+    handlers.onAssistantRetract?.(data)
   } else if (event === 'vision' && typeof data === 'string') {
     // 识别结果是整段文本（非增量）：由调用方整块插入时间线
     handlers.onVision?.(data)

@@ -117,6 +117,16 @@ final class AnthropicStreamDecoder implements VendorStreamDecoder {
 
     /**
      * {@inheritDoc}
+     * stop_reason 或 message_stop 已到，说明这一轮已经说完；连接若只是不关，
+     * 空闲超时不应把完整终答改判成「模型流式响应超时」。错误结束除外。
+     */
+    @Override
+    public boolean completed() {
+        return (finishReason != null || messageStopped) && finishReason != UnifiedFinishReason.ERROR;
+    }
+
+    /**
+     * {@inheritDoc}
      * 结束原因优先级：上游 stop_reason > 未收到 message_stop（视为截断，按 LENGTH 提示）> 有待执行工具调用 > 自然结束。
      * 注意「截断」在这里不给 ERROR：数据是可用的，只是不完整，用 LENGTH 让前端提示更准确。
      */

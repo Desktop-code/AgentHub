@@ -68,12 +68,13 @@
         <div class="row-stack">
         <!--
           入口分发段：只从智能网关发出且不是方案自入口时出现，正文就是「交给{方案名}」。
-          它不依赖计划 / 名单 / 方案头，分发句一到立刻出；没有思考折叠、没有旧路由卡。
+          它不依赖计划 / 名单 / 方案头，分发句一到立刻出；思考与派工前失败从消息流
+          同一张入口卡并回，不另造一套折叠 / 报错口径。
         -->
         <div v-if="row.entrySegment" class="ma-round-row">
           <MaRoundTurn
             :turn="row.turn"
-            :conversation="entryConversationOf(row.entrySegment)"
+            :conversation="entryConversationOf(row)"
             :choice-enabled="false"
             :page-active="pageActive"
           />
@@ -582,7 +583,7 @@ import {
 } from '@/components/runtime/trialMessages'
 import { buildChatRows, type ChatRow } from '@/components/runtime/chatRowModel'
 import type { MaRoundConversation } from '@/components/runtime/ma/maRoundConversation'
-import type { MaEntrySegment } from '@/components/runtime/ma/maEntrySegment'
+import { withEntryGateInsights } from '@/components/runtime/ma/maEntrySegment'
 import MaRoundTurn from '@/components/runtime/ma/MaRoundTurn.vue'
 import {
   attachmentsOfTurn,
@@ -935,18 +936,30 @@ function isSchemePlan(plan?: TrialPlanView): boolean {
 /**
  * 把入口段投影成「一次性对话」形状，复用 {@link MaRoundTurn} 渲染。
  *
- * <p>入口段只有一张卡、没有成员、没有进度，所以进度数组为空、choices 不挂：
- * 它不产生思考折叠、不产生旧路由卡，也不参与成员结论下展。
+ * <p>入口段只有一张卡、没有成员、没有进度，所以进度数组为空、choices 不挂。
+ * 但入口判定的真实思考与派工前失败不能丢：从本轮消息流里同一张入口卡把
+ * {@code steps / errors / preprocess} 并回来，内容框仍只有「交给 X」。
  *
- * @param segment 入口段投影
+ * @param row 当前对话行（必须有入口段）
  * @return 只含一张卡牌的方案对话视图
  */
-function entryConversationOf(segment: MaEntrySegment): MaRoundConversation {
+function entryConversationOf(row: ChatRow): MaRoundConversation {
+  const segment = row.entrySegment
+  if (!segment) {
+    // 模板只在有入口段时调用；这里兜住半截数据，不凭空白造卡
+    return {
+      planId: `ma-entry-empty:${row.turn.key}`,
+      mainName: '',
+      progress: [],
+      messages: []
+    }
+  }
+  const card = withEntryGateInsights(segment.card, participantFeedOf(row.turn))
   return {
     planId: segment.key,
     mainName: segment.title,
     progress: [],
-    messages: [{ key: segment.key, kind: 'handoff', title: segment.title, streaming: false, card: segment.card }]
+    messages: [{ key: segment.key, kind: 'handoff', title: segment.title, streaming: false, card }]
   }
 }
 

@@ -11,6 +11,11 @@ import com.agenthub.agent.domain.repository.AgentRouteRepository;
 import com.agenthub.runtime.application.router.ChildOutcome;
 import com.agenthub.runtime.application.router.MaPauseSignal;
 import com.agenthub.runtime.application.router.MaRoundPlanJournal;
+import com.agenthub.runtime.application.router.Candidate;
+import com.agenthub.runtime.application.router.RoutedIntent;
+import com.agenthub.runtime.application.router.SchemePlanCoordinator;
+import com.agenthub.runtime.application.router.SchemePlanRoster;
+import com.agenthub.runtime.application.router.RouterTexts;
 import com.agenthub.runtime.domain.model.AgentChoice;
 import com.agenthub.runtime.domain.model.EffectiveLimits;
 import com.agenthub.runtime.domain.model.EventType;
@@ -45,8 +50,13 @@ import org.mockito.ArgumentCaptor;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -54,6 +64,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.atLeastOnce;
@@ -83,6 +95,7 @@ class RouterThenSequenceRouterTrialExecutorTest {
     private PlanTrialExecutor planRunner;
     private ChildPlanApprovalRegistry childApprovals;
     private ThreadPoolTaskExecutor pool;
+    private SchemePlanCoordinator schemePlanCoordinator;
     private RouterTrialExecutor executor;
 
     private final EffectiveLimits limits = new EffectiveLimits(
@@ -99,17 +112,22 @@ class RouterThenSequenceRouterTrialExecutorTest {
         memory = mock(TrialMemoryCoordinator.class);
         planRunner = mock(PlanTrialExecutor.class);
         childApprovals = new ChildPlanApprovalRegistry();
+        schemePlanCoordinator = mock(SchemePlanCoordinator.class);
         pool = new ThreadPoolTaskExecutor();
         pool.setCorePoolSize(2);
         pool.setMaxPoolSize(2);
         pool.setQueueCapacity(8);
         pool.initialize();
         executor = new RouterTrialExecutor(routes, agents, loader, react, prompts, limitResolver, memory,
-                planRunner, childApprovals, pool);
+                planRunner, childApprovals, pool, schemePlanCoordinator);
 
         when(limitResolver.resolve(any())).thenReturn(limits);
         when(prompts.build(any(), any())).thenReturn("");
         when(memory.recallDurable(any(), any())).thenReturn(new TrialMemoryCoordinator.Augmented("", List.of()));
+        // 方案主规划：缺省把本轮候选按方案顺序排成一份无依赖计划，单测不依赖真实模型
+        when(schemePlanCoordinator.plan(any(), any(), any(), anyString(), anyString(), anyList(), anyLong(),
+                anyLong(), any(), any(), any(), anyInt())).thenAnswer(inv -> planAll(inv.getArgument(5),
+                inv.getArgument(3)));
         // 与真实装配对齐：每个子 Agent 一份计划，带自己的 agentId（闸门结论要用它认人）
         when(loader.loadReact(any(), anyString(), any())).thenAnswer(inv -> planFor(inv.getArgument(0)));
         // 可停等串行链会走四参重载（带选项说明）；不桩它会装配出 null，子执行被压成失败段
@@ -129,6 +147,32 @@ class RouterThenSequenceRouterTrialExecutorTest {
         plan.setLimits(limits);
         plan.setNotices(new ArrayList<>());
         return plan;
+    }
+
+    /**
+     * 方案主桩：把本轮候选按方案顺序排成无依赖计划，闸门按成员角色生成回修声明。
+     *
+     * <p>单测不依赖真实模型；具体排列由各用例的候选顺序决定。
+     *
+     * @param candidates 本轮候选
+     * @param userText   用户原文（作为每位成员的任务）
+     * @return 合法计划结果
+     */
+    private static SchemePlanCoordinator.PlanOutcome planAll(List<Candidate> candidates, String userText) {
+        List<MaPlanMember> members = new ArrayList<>();
+        List<RoutedIntent> planIntents = new ArrayList<>();
+        for (Candidate candidate : candidates) {
+            String key = candidate.route() == null ? "" : candidate.route().getRouteKey();
+            members.add(new MaPlanMember(key, RouterTexts.childLabel(candidate.agent()),
+                    SchemePlanRoster.isGate(candidate) ? MaPlanMember.ROLE_GATE : MaPlanMember.ROLE_WORK,
+                    userText, List.of()));
+            planIntents.add(new RoutedIntent(candidate, userText, "", null));
+        }
+        Map<String, String> targets = new java.util.LinkedHashMap<>();
+        for (com.agenthub.runtime.domain.model.MaPlanGate gate : SchemePlanRoster.gatesOf(planIntents)) {
+            targets.put(gate.gateKey(), gate.reworkToKey());
+        }
+        return new SchemePlanCoordinator.PlanOutcome(members, targets, "{}");
     }
 
     @AfterEach
@@ -508,22 +552,183 @@ class RouterThenSequenceRouterTrialExecutorTest {
     }
 
     /**
-     * 判路由给出候选之外的 route_key 时不得拉人进计划：整次失败且不产生计划卡。
+     * 方案主规划阶段的思考要随方案段落库：直播时在方案块，刷新 / 停等续跑时仍在，
+     * 不能只闪一下就丢。
+     */
+    @Test
+    void planReasoningIsKeptForSchemeThinking() {
+        MaRunSpec spec = roundPlanSpec(true, false);
+        when(schemePlanCoordinator.plan(any(), any(), any(), anyString(), anyString(), anyList(), anyLong(),
+                anyLong(), any(), any(), any(), anyInt())).thenAnswer(inv -> {
+            TrialProgress sink = inv.getArgument(10);
+            sink.phase("reasoning");
+            sink.reasoning("先看候选：先问实现语言，再设计，再实现");
+            return planAll(inv.getArgument(5), inv.getArgument(3));
+        });
+        stubGatePass(62L, "可玩版本", "点评完成");
+        // 直播用 mock 接一格，证明思考既进了本轮暂存、也照常流给页面
+        TrialProgress progress = mock(TrialProgress.class);
+
+        RouterTrialExecutor.RoutedTurn routed;
+        MaRoundPlanJournal.begin();
+        try {
+            routed = executor.execute(null, spec, "做个五子棋", "做个五子棋", 7L, 62L, progress);
+        } finally {
+            MaRoundPlanJournal.clear();
+        }
+
+        // 嵌套方案会把它当成分流推理写在自己的段落里；直接开跑时它就是入口方案的思考
+        assertEquals("先看候选：先问实现语言，再设计，再实现", routed.judgeReasoning());
+        verify(progress).reasoning("先看候选：先问实现语言，再设计，再实现");
+    }
+
+    /**
+     * 方案主给出候选之外的 key 时不得拉人进计划：执行器在落计划卡前明确失败。
      */
     @Test
     void planMemberMustComeFromCandidateRouteKeys() {
         MaRunSpec spec = roundPlanSpec(true, false);
-        when(react.judge(any(), any(), anyString(), any())).thenReturn(
-                "[{\"route_key\":\"ghost_agent\",\"sub_query\":\"平台外的人\"}]");
+        when(schemePlanCoordinator.plan(any(), any(), any(), anyString(), anyString(), anyList(), anyLong(),
+                anyLong(), any(), any(), any(), anyInt())).thenReturn(
+                new SchemePlanCoordinator.PlanOutcome(
+                        List.of(new MaPlanMember("ghost_agent", "平台外的人", MaPlanMember.ROLE_WORK,
+                                "平台外任务", List.of())), Map.of(), "{}"));
         TrialProgress progress = mock(TrialProgress.class);
 
         TrialFailure failure = assertThrows(TrialFailure.class,
                 () -> executor.execute(null, spec, "你好", "你好", 7L, 60L, progress));
 
-        assertTrue(failure.getMessage().contains("判路由"), failure.getMessage());
+        assertTrue(failure.getMessage().contains("不在启用候选"), failure.getMessage());
         verify(progress, never()).plan(any());
         verify(progress, never()).step(any());
         verify(react, never()).execute(any(), anyString(), anyLong(), anyLong(), any());
+    }
+
+    /**
+     * 方案主给出的无依赖成员应同时开跑；依赖两位前置的成员必须等齐后再派。
+     *
+     * <p>并行不是「假排成 1→2→3」：这里用并发计数证明甲、乙确实同时在跑，
+     * 再用计划卡与步骤事件证明丙在两位都完成前没有进入 RUNNING。
+     */
+    @Test
+    void independentPlanStepsRunTogetherAndDependentStepWaits() throws Exception {
+        MaRunSpec spec = parallelPlanSpec();
+        when(schemePlanCoordinator.plan(any(), any(), any(), anyString(), anyString(), anyList(), anyLong(),
+                anyLong(), any(), any(), any(), anyInt())).thenReturn(
+                new SchemePlanCoordinator.PlanOutcome(List.of(
+                        new MaPlanMember("a", "素材甲", MaPlanMember.ROLE_WORK, "整理素材", List.of()),
+                        new MaPlanMember("b", "素材乙", MaPlanMember.ROLE_WORK, "整理图片", List.of()),
+                        new MaPlanMember("c", "成品拼接", MaPlanMember.ROLE_WORK, "拼接成品",
+                                List.of("a", "b"))), Map.of(), "{}"));
+        CountDownLatch bothEntered = new CountDownLatch(2);
+        AtomicInteger active = new AtomicInteger();
+        AtomicInteger maxActive = new AtomicInteger();
+        List<String> finished = Collections.synchronizedList(new ArrayList<>());
+        when(react.execute(any(), anyString(), anyLong(), anyLong(), any())).thenAnswer(inv -> {
+            TrialPlan plan = inv.getArgument(0);
+            String name = plan == null ? "" : plan.getAgentName();
+            if ("素材甲".equals(name) || "素材乙".equals(name)) {
+                int now = active.incrementAndGet();
+                maxActive.accumulateAndGet(now, Math::max);
+                bothEntered.countDown();
+                // 等另一位也进入；串行执行时这里会超时，最终由 maxActive 断言暴露
+                bothEntered.await(2, TimeUnit.SECONDS);
+                active.decrementAndGet();
+            }
+            MemberConclusionCapture capture = MemberConclusionCaptureHolder.current();
+            if (capture != null) {
+                capture.accept(MemberConclusion.of(name + "完成"));
+            }
+            finished.add(name);
+            return turn(name + "完成");
+        });
+        TrialProgress progress = mock(TrialProgress.class);
+        MaRoundPlanJournal.begin();
+        try {
+            executor.execute(null, spec, "做一套素材", "做一套素材", 7L, 90L, progress);
+        } finally {
+            MaRoundPlanJournal.drain();
+            MaRoundPlanJournal.clear();
+        }
+
+        assertEquals(2, maxActive.get(), "无依赖的两位成员应并行开跑");
+        assertEquals("成品拼接", finished.get(finished.size() - 1), "依赖两位前置的成员必须最后跑");
+
+        ArgumentCaptor<StepView> steps = ArgumentCaptor.forClass(StepView.class);
+        verify(progress, atLeastOnce()).step(steps.capture());
+        List<StepView> rows = steps.getAllValues();
+        int aRunning = firstIndexOf(rows, "a", StepState.RUNNING);
+        int bRunning = firstIndexOf(rows, "b", StepState.RUNNING);
+        int cRunning = firstIndexOf(rows, "c", StepState.RUNNING);
+        int lastABDone = Math.max(lastIndexOf(rows, "a", StepState.DONE),
+                lastIndexOf(rows, "b", StepState.DONE));
+        assertTrue(aRunning >= 0 && bRunning >= 0 && cRunning >= 0, rows.toString());
+        assertTrue(cRunning > aRunning && cRunning > bRunning, "丙不得在前置开跑前进入 RUNNING");
+        assertTrue(cRunning > lastABDone, "丙必须等甲、乙都完成后再派");
+
+        ArgumentCaptor<PlanView> plans = ArgumentCaptor.forClass(PlanView.class);
+        verify(progress, atLeastOnce()).plan(plans.capture());
+        assertEquals(1, plans.getAllValues().stream().map(PlanView::planId).distinct().count());
+        assertTrue(plans.getAllValues().stream().noneMatch(view -> view.state() == PlanState.PENDING));
+        assertEquals(PlanState.DONE, plans.getAllValues().get(plans.getAllValues().size() - 1).state());
+    }
+
+    /**
+     * @param rows      步骤事件
+     * @param memberKey 成员 key
+     * @param state     目标状态
+     * @return 第一次出现的下标；没有时 -1
+     */
+    private static int firstIndexOf(List<StepView> rows, String memberKey, StepState state) {
+        for (int i = 0; i < rows.size(); i++) {
+            StepView row = rows.get(i);
+            if (memberKey.equals(row.memberKey()) && row.state() == state) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * @param rows      步骤事件
+     * @param memberKey 成员 key
+     * @param state     目标状态
+     * @return 最后一次出现的下标；没有时 -1
+     */
+    private static int lastIndexOf(List<StepView> rows, String memberKey, StepState state) {
+        for (int i = rows.size() - 1; i >= 0; i--) {
+            StepView row = rows.get(i);
+            if (memberKey.equals(row.memberKey()) && row.state() == state) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * 造一个三位普通成员的方案：甲、乙无依赖，丙依赖两者。
+     *
+     * @return 方案执行来源
+     */
+    private MaRunSpec parallelPlanSpec() {
+        AgentDef a = agent(81L, "素材甲", AgentRunMode.REACT.name(), AgentStatus.ENABLED, null);
+        a.setDescription("整理素材");
+        AgentDef b = agent(82L, "素材乙", AgentRunMode.REACT.name(), AgentStatus.ENABLED, null);
+        b.setDescription("整理图片");
+        AgentDef c = agent(83L, "成品拼接", AgentRunMode.REACT.name(), AgentStatus.ENABLED, null);
+        c.setDescription("拼接成品");
+        when(agents.findById(81L)).thenReturn(Optional.of(a));
+        when(agents.findById(82L)).thenReturn(Optional.of(b));
+        when(agents.findById(83L)).thenReturn(Optional.of(c));
+        List<MaCandidate> rows = List.of(
+                specCandidate(81L, "a", 10),
+                specCandidate(82L, "b", 20),
+                specCandidate(83L, "c", 30));
+        String json = "{\"maTemplate\":\"ROUTER_THEN_SEQUENCE\",\"multiIntentEnabled\":true,"
+                + "\"maxRouteChildren\":5,\"maRoundPlanEnabled\":true}";
+        return new MaRunSpec(7L, "ma_parallel_team", "并行素材团队", "先并行整理再拼接",
+                AgentRuntimeConfig.TEMPLATE_ROUTER_THEN_SEQUENCE,
+                AgentRuntimeConfig.parse(json, AgentRunMode.ROUTER.name()), rows, null, 9L, false);
     }
 
     /**
@@ -619,6 +824,46 @@ class RouterThenSequenceRouterTrialExecutorTest {
     /**
      * 旧停等（没有计划 id）照旧续跑：名单同样不变，也不补造计划卡。
      */
+    /**
+     * 缺结论停等后「让检查重新检查」：续跑按 CHECK_RETRY 给检查换一条新路由行，
+     * 这次正文写出「通过：」时直接结算并继续到点评，不再停在缺结论。
+     */
+    @Test
+    void resumeCheckRetryWritesNewRouteLineAndSettlesTextualPass() {
+        MaRunSpec spec = roundPlanSpec(true, false);
+        TrialProgress progress = mock(TrialProgress.class);
+        MaPauseSnapshot state = pausedPlanState();
+        state.getPausedMember().setStepKind(MaPauseMember.STEP_CHECK_RETRY);
+        when(react.execute(any(), anyString(), anyLong(), anyLong(), any())).thenAnswer(inv -> {
+            TrialPlan plan = inv.getArgument(0);
+            if (Long.valueOf(62L).equals(plan.getAgentId())) {
+                // 不调闸门工具：只写正文结论，走文本兜底
+                return turn("通过：落子声音已接入，交互正常。");
+            }
+            MemberConclusionCapture capture = MemberConclusionCaptureHolder.current();
+            if (capture != null) {
+                capture.accept(MemberConclusion.of("点评完成"));
+            }
+            return turn("点评完成");
+        });
+        MaRoundPlanJournal.begin();
+        List<ChildOutcome> outcomes;
+        try {
+            outcomes = executor.resumeSerial(null, spec, state, "让检查重新检查", 7L, 90L, progress);
+        } finally {
+            MaRoundPlanJournal.drain();
+            MaRoundPlanJournal.clear();
+        }
+
+        assertEquals(2, outcomes.size(), "重检通过后继续到点评，没有再次停等");
+        assertEquals("重新检查 · 体验检查", outcomes.get(0).intent().routeLine(),
+                "重检必须换新机械路由行，前端才会另起一张卡");
+        assertEquals("通过：落子声音已接入，交互正常。",
+                outcomes.get(0).turn().getMemberConclusion());
+        assertEquals("点评完成", outcomes.get(1).turn().getMemberConclusion());
+        verify(progress, atLeastOnce()).route("重新检查 · 体验检查");
+    }
+
     @Test
     void resumeLegacyPauseWithoutPlanStillKeepsMembers() {
         MaRunSpec spec = roundPlanSpec(true, false);

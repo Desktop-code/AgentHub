@@ -1,13 +1,18 @@
 package com.agenthub.runtime.domain.model;
 
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+
 /**
  * 计划中单步的执行进度。所属域：runtime。
  *
  * <p>单 Agent 计划只填 seq / title / state / text；业务方案的本轮计划额外带
- * planId / memberKey / round / dispatchId，用于同一 planId 原位更新与稳定派工。
- * 旧事件没有这些字段时按空值解析，页面仍按 seq 合并。
+ * planId / memberKey / round / dispatchId / dependsOn，用于同一 planId 原位更新、
+ * 稳定派工与前端展示「哪些步骤可以并行」。旧事件没有这些字段时按空值解析，
+ * 页面仍按 seq 合并。
  *
- * @param seq        步序号（从 1 开始，执行顺序）
+ * @param seq        步序号（从 1 开始，计划顺序）
  * @param title      一句话标题
  * @param state      执行中 / 重试中 / 完成 / 失败
  * @param text       该步结果或失败原因；可为空
@@ -15,13 +20,21 @@ package com.agenthub.runtime.domain.model;
  * @param memberKey  成员路由键；单 Agent 计划为空
  * @param round      轮次；单 Agent 计划为空
  * @param dispatchId 稳定派工身份：同一计划步骤、同一轮重入时不变
+ * @param dependsOn  前置成员 key；空表示无依赖
  */
 public record StepView(int seq, String title, StepState state, String text,
-                       String planId, String memberKey, Integer round, String dispatchId) {
+                       String planId, String memberKey, Integer round, String dispatchId,
+                       List<String> dependsOn) {
 
     /** 单 Agent 计划 / 旧事件兼容构造：不带方案级计划坐标。 */
     public StepView(int seq, String title, StepState state, String text) {
-        this(seq, title, state, text, null, null, null, null);
+        this(seq, title, state, text, null, null, null, null, List.of());
+    }
+
+    /** 旧方案事件兼容构造：没有依赖字段。 */
+    public StepView(int seq, String title, StepState state, String text,
+                    String planId, String memberKey, Integer round, String dispatchId) {
+        this(seq, title, state, text, planId, memberKey, round, dispatchId, List.of());
     }
 
     /**
@@ -35,6 +48,7 @@ public record StepView(int seq, String title, StepState state, String text,
      * @param memberKey  成员路由键
      * @param round      轮次
      * @param dispatchId 稳定派工身份
+     * @param dependsOn  前置成员 key
      */
     public StepView {
         title = title == null ? "" : title.trim();
@@ -42,6 +56,16 @@ public record StepView(int seq, String title, StepState state, String text,
         planId = planId == null || planId.isBlank() ? null : planId.trim();
         memberKey = memberKey == null || memberKey.isBlank() ? null : memberKey.trim();
         dispatchId = dispatchId == null || dispatchId.isBlank() ? null : dispatchId.trim();
+        List<String> normalized = new ArrayList<>();
+        if (dependsOn != null) {
+            LinkedHashSet<String> seen = new LinkedHashSet<>();
+            for (String dep : dependsOn) {
+                if (dep != null && !dep.isBlank() && seen.add(dep.trim())) {
+                    normalized.add(dep.trim());
+                }
+            }
+        }
+        dependsOn = List.copyOf(normalized);
     }
 
     /**
@@ -58,6 +82,6 @@ public record StepView(int seq, String title, StepState state, String text,
      * @return 同一步、同一派工身份换状态后的视图
      */
     public StepView with(StepState newState, String newText) {
-        return new StepView(seq, title, newState, newText, planId, memberKey, round, dispatchId);
+        return new StepView(seq, title, newState, newText, planId, memberKey, round, dispatchId, dependsOn);
     }
 }

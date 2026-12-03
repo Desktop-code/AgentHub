@@ -84,6 +84,43 @@ class TrialLiveBufferTest {
         assertThat(buffer.snapshot(10L)).hasSize(1);
     }
 
+    /**
+     * 直播正文先按增量落进快照；随后被判定为中途说明时，快照里也要撤回，
+     * 再按推理记一次，刷新前后字的位置才一致。
+     */
+    @Test
+    void retractRemovesStreamedNarrationBeforeItBecomesReasoning() {
+        TrialLiveBuffer buffer = new TrialLiveBuffer();
+        buffer.begin(16L, 1, "做个五子棋");
+        TrialLiveBuffer.Recorder recorder = buffer.recorder(16L);
+        recorder.assistant("我先写文件。");
+        recorder.assistantRetracted("我先写文件。");
+        recorder.reasoning("我先写文件。");
+        recorder.assistant("五子棋已生成。");
+
+        List<EventResp> snapshot = buffer.snapshot(16L);
+        // 撤回后原正文事件被摘掉：助手里只剩真正的终答
+        assertThat(snapshot).extracting(EventResp::getEventType)
+                .containsExactly("user", "reasoning", "assistant");
+        assertThat(snapshot.get(2).getContentText()).isEqualTo("五子棋已生成。");
+        assertThat(snapshot.get(1).getContentText()).isEqualTo("我先写文件。");
+    }
+
+    @Test
+    void retractOnlyRemovesMatchingTail() {
+        TrialLiveBuffer buffer = new TrialLiveBuffer();
+        buffer.begin(17L, 1, "问");
+        TrialLiveBuffer.Recorder recorder = buffer.recorder(17L);
+        recorder.assistant("先说一句然后调工具");
+        // 只撤尾巴：前面真实内容必须保留
+        recorder.assistantRetracted("然后调工具");
+        assertThat(buffer.snapshot(17L).get(1).getContentText()).isEqualTo("先说一句");
+
+        // 对不上就保持原样，绝不误删正文
+        recorder.assistantRetracted("别的文本");
+        assertThat(buffer.snapshot(17L).get(1).getContentText()).isEqualTo("先说一句");
+    }
+
     @Test
     void clearRemovesSnapshot() {
         TrialLiveBuffer buffer = new TrialLiveBuffer();

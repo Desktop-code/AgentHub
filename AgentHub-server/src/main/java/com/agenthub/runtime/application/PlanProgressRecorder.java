@@ -133,6 +133,21 @@ public final class PlanProgressRecorder implements TrialProgress {
         }
     }
 
+    /**
+     * 正文撤回：本类不登记助手正文帧，只需原样透传给真实出站 / 快照。
+     *
+     * <p>计划模式的单步正文已被静音出口挡掉，正常情况下这里不会被调用；
+     * 保留透传是为了与其它包装器同一套契约，将来放开单步正文时不会漏撤回。
+     *
+     * @param text 已按正文推出去、现在要撤回的文本
+     */
+    @Override
+    public void assistantRetracted(String text) {
+        if (delegate != null) {
+            delegate.assistantRetracted(text);
+        }
+    }
+
     /** {@inheritDoc} */
     @Override
     public synchronized void plan(PlanView plan) {

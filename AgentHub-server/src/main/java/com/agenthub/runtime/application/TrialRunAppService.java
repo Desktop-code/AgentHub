@@ -24,6 +24,7 @@ import com.agenthub.runtime.domain.model.ChoiceCapture;
 import com.agenthub.runtime.domain.model.EntryChannel;
 import com.agenthub.runtime.domain.model.EventType;
 import com.agenthub.runtime.domain.model.MaRunSpec;
+import com.agenthub.runtime.domain.model.MaPauseMember;
 import com.agenthub.runtime.domain.model.MaPauseSnapshot;
 import com.agenthub.runtime.domain.model.MeterScope;
 import com.agenthub.runtime.domain.model.PendingPlan;
@@ -143,6 +144,8 @@ public class TrialRunAppService {
     private final MaReplyResumer maReplies;
     /** 用户停止后的取消补写：只在 live.cancelled 时执行，异常不外抛 */
     private final TrialCancellationRecorder cancellationRecorder;
+    /** 非取消失败时的已产出过程补写：入口块 / 方案块 / 已跑成员不因异常丢出回放 */
+    private final TrialFailureRecorder failureRecorder;
     /** 子计划批准与待批查询：只读写批准槽 / 登记表，不续跑根侧步骤 */
     private final TrialPlanApprovalService planApprovals;
     /** 一轮没能正常收尾时，把仍是 RUNNING 且没被占用的会话收成取消 */
@@ -226,6 +229,7 @@ public class TrialRunAppService {
         this.routeForce = routeForce;
         this.staleRuns = staleRuns;
         this.cancellationRecorder = new TrialCancellationRecorder(live, events, writer);
+        this.failureRecorder = new TrialFailureRecorder(live, events, writer);
         this.planApprovals = new TrialPlanApprovalService(access, operatorContext, pendingPlans, childApprovals,
                 operLogWriter);
         this.userImages = userImages;
@@ -511,12 +515,17 @@ public class TrialRunAppService {
                 }
             }
             // 「让检查重新检查」：先累加缺结论重试次数，续跑后到顶才不会只剩空转按钮
-            if (com.agenthub.runtime.application.router.GateReworkPolicy.isRetryOption(
-                    state.getChoice(), optionKey, userText)
+            boolean gateRetry = com.agenthub.runtime.application.router.GateReworkPolicy.isRetryOption(
+                    state.getChoice(), optionKey, userText);
+            if (gateRetry
                     || com.agenthub.runtime.application.router.MemberConclusionTexts.isRefillOption(
                     state.getChoice(), optionKey, userText)) {
                 // 检查的「重新检查」和名单成员的「再补一次」都累加在当前停等成员的键上，互不串
                 bumpGateMissingRetry(state);
+            }
+            // 检查重检要按新访次续跑：上一张停等卡保留，新结论另起一张，不能叠在一起
+            if (gateRetry) {
+                markCheckRetry(state);
             }
             MessageResp resp = chooseMaReply(session, state, userText, progress);
             if (resp != null) {
@@ -726,6 +735,12 @@ public class TrialRunAppService {
              * 不能悄悄按成功收尾：那会把「跑过大半、补课撞限」记成一帆风顺。
              */
             if (resumed.get().failed()) {
+                /*
+                 * 续跑入口只写得出「已跑完的成员回合」，被打断那一位的 begin / 工具 / 文件 /
+                 * 失败终态还只在内存快照里。这里与首跑失败走同一条补写：
+                 * 否则刷新后整段消失，全局 ERROR 会被投影挂到上一位已完成的成员身上。
+                 */
+                failureRecorder.persistPartial(sessionId, written);
                 obs.finishError(trace, resumed.get().failure());
                 return fail(session, written, resumed.get().failure(), userText);
             }
@@ -800,6 +815,34 @@ public class TrialRunAppService {
         }
         int next = Math.max(0, counts.getOrDefault(key, 0)) + 1;
         counts.put(key, next);
+    }
+
+    /**
+     * 给检查的「重新检查」续跑打上新访次标记。
+     *
+     * <p>只对闸门停等生效：名单成员的「再补一次」不换卡，检查重检要另起一张结论卡，
+     * 上一轮停等问题与用户选择保留在旧卡里。续跑入口看到该标记后会给这次重检
+     * 写一条新的机械路由行。
+     *
+     * @param state 等待快照；会就地改 {@link MaPauseMember#getStepKind()}
+     */
+    static void markCheckRetry(MaPauseSnapshot state) {
+        if (state == null || state.getPausedMember() == null) {
+            return;
+        }
+        String key = state.pausedKey();
+        if (key == null || key.isEmpty()) {
+            return;
+        }
+        String gateKey = state.getPausedMember().getGateKey();
+        boolean gate = gateKey != null && !gateKey.isEmpty();
+        if (!gate && state.getPlanGates() != null) {
+            gate = state.getPlanGates().stream().anyMatch(g -> key.equals(g.gateKey()));
+        }
+        if (!gate) {
+            return;
+        }
+        state.getPausedMember().setStepKind(MaPauseMember.STEP_CHECK_RETRY);
     }
 
     /**
@@ -1424,11 +1467,16 @@ public class TrialRunAppService {
                     settled = true;
                     return done;
                 }
-                if (com.agenthub.runtime.application.router.GateReworkPolicy.isRetryOption(
-                        maState.getChoice(), "", spoken)
+                boolean gateRetry = com.agenthub.runtime.application.router.GateReworkPolicy.isRetryOption(
+                        maState.getChoice(), "", spoken);
+                if (gateRetry
                         || com.agenthub.runtime.application.router.MemberConclusionTexts.isRefillOption(
                         maState.getChoice(), "", spoken)) {
                     bumpGateMissingRetry(maState);
+                }
+                // 语音里说「让检查重新检查」同样按新访次续跑，避免新结论盖回旧停等卡
+                if (gateRetry) {
+                    markCheckRetry(maState);
                 }
                 Optional<MaReplyResumer.Resumed> resumed = maReplies.resumeWaiting(
                         session, maState, spoken, mirrored);
@@ -1439,6 +1487,11 @@ public class TrialRunAppService {
                      * 输入框续跑与点选项续跑是同一条运行，不能只有一边有失败收口。
                      */
                     if (resumed.get().failed()) {
+                        /*
+                         * 输入框续跑与点选项续跑是同一条运行，失败补写也必须同源：
+                         * 先把快照里被打断成员的过程与产物补落库，再写 ERROR 收口。
+                         */
+                        seq = failureRecorder.persistPartial(sessionId, written);
                         obs.finishError(trace, resumed.get().failure());
                         MessageResp failed = fail(session, written, resumed.get().failure(), titleSeed);
                         settled = true;
@@ -1676,7 +1729,16 @@ public class TrialRunAppService {
             } catch (RuntimeException ex) {
                 // 失败也要把已产生的计划帧落库：时间线必须能看出停在哪一步
                 seq = timeline.appendPlanFrames(session.getId(), seq, MaRoundPlanJournal.drain(), written);
-                timeline.appendRoundClosings(session.getId(), seq, RoundPlanClosing.drain(), written);
+                /*
+                 * 非取消失败：把内存快照里已经推给页面的入口块（思考 + 交接正文）、
+                 * 方案块（含失败终态）与已跑成员补落库。否则刷新后只剩一条 ERROR，
+                 * 中栏就停在入口卡上，看不出方案其实已经开跑。
+                 * 用户停止走 cancel 的封口口径，这里不重复补。
+                 */
+                if (!TrialFailure.isCancelled(ex)) {
+                    seq = failureRecorder.persistPartial(session.getId(), written);
+                }
+                seq = timeline.appendRoundClosings(session.getId(), seq, RoundPlanClosing.drain(), written);
                 throw ex;
             } finally {
                 MaRoundPlanJournal.clear();

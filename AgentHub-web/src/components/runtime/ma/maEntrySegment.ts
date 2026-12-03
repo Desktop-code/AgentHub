@@ -2,8 +2,9 @@
  * 入口分发段的纯投影。所属域：runtime（前端投影，无 UI）。
  *
  * <p>职责：把「从智能网关发出、且入口把话交给某个方案」这一小段单独投影成一张入口卡，
- * 正文只有一句「交给{方案名}」。它不产出思考折叠区、不产出旧路由卡，也不产出用户气泡
- * （用户气泡仍由 `UserTurnRow` 无条件成行）。
+ * 基础正文只有一句「交给{方案名}」。入口判定的真实思考与派工前的失败不在这里新造，
+ * 由 {@link withEntryGateInsights} 从消息流同一张入口卡并回；旧路由卡、用户气泡仍不在这里产出
+ * （用户气泡由 `UserTurnRow` 无条件成行）。
  *
  * <p>关键约束：
  * - 输入只取入口身份、第一条 scheme 分发行与本轮计划；不读页面配置名；
@@ -29,7 +30,7 @@ export interface MaEntrySegment {
   title: string
   /** 入口把话交给的方案名，入口卡正文就写它 */
   target: string
-  /** 可直接交给参与者卡的网关卡：只有一句分发，没有思考 / 工具 / 选项 */
+  /** 可直接交给参与者卡的网关卡：基础正文只有一句分发；思考 / 失败由消息流并回 */
   card: ParticipantCard
 }
 
@@ -99,7 +100,7 @@ export function buildMaEntrySegment(input: MaEntrySegmentInput): MaEntrySegment 
       key: `ma-entry-card:${turn.key}`,
       kind: 'gateway',
       title,
-      // 入口卡只写这一句分发；不把入口判定思考塞进 steps，避免又长出一个折叠区
+      // 入口卡只写这一句分发；入口判定思考由 withEntryGateInsights 从消息流同一张卡并回
       lines: [`交给${target}`],
       steps: [],
       answer: '',
@@ -109,5 +110,41 @@ export function buildMaEntrySegment(input: MaEntrySegmentInput): MaEntrySegment 
       pending: false,
       isFinal: true
     }
+  }
+}
+
+/**
+ * 把消息流投影里入口卡已有的思考 / 报错 / 预处理并回入口分发卡。
+ *
+ * <p>为什么需要：入口段一旦出现，旧的消息流入口卡就不再渲染；如果只保留一句
+ * 「交给 X」，入口判定的真实思考与派工前的失败说明就会整段消失。这里只搬同一张
+ * 入口卡上已经有的 {@code steps / errors / preprocess}，不新造展示口径，也不把
+ * 入口正文从「交给 X」改成结论。
+ *
+ * @param card 入口分发卡（正文只有「交给 X」）
+ * @param feed 本轮消息流投影；没有入口卡时原样返回
+ * @return 并回思考与报错后的入口卡
+ */
+export function withEntryGateInsights(
+  card: ParticipantCard,
+  feed: readonly ParticipantCard[]
+): ParticipantCard {
+  const gate = (feed || []).find((item) => item.kind === 'gateway')
+  if (!gate) {
+    return card
+  }
+  // 报错去重合并：入口自己的失败与消息流里无主的 ERROR 都不能丢
+  const errors = [...card.errors]
+  for (const line of gate.errors || []) {
+    if (!errors.includes(line)) {
+      errors.push(line)
+    }
+  }
+  return {
+    ...card,
+    // 思考沿用消息流的同一份步骤；入口没有思考时保持空数组，不补造
+    steps: gate.steps && gate.steps.length ? gate.steps : card.steps,
+    errors,
+    preprocess: gate.preprocess || card.preprocess
   }
 }

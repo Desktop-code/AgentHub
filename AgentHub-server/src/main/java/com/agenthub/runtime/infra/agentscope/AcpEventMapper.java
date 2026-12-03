@@ -1,5 +1,6 @@
 package com.agenthub.runtime.infra.agentscope;
 
+import com.agenthub.runtime.domain.service.ModelStreamTimeoutException;
 import com.agenthub.runtime.model.acl.UnifiedFinishReason;
 import com.agenthub.runtime.model.acl.UnifiedStreamEvent;
 import com.agenthub.runtime.model.acl.UnifiedToolCall;
@@ -205,12 +206,31 @@ final class AcpEventMapper {
      */
     private static RuntimeException upstreamError(UnifiedStreamEvent event) {
         String summary = hasText(event.getContent()) ? event.getContent() : "模型调用失败";
-        Object detail = event.getExtensions() == null ? null
-                : event.getExtensions().get(UnifiedStreamEvent.EXT_UPSTREAM_DETAIL);
-        if (detail instanceof String text && hasText(text)) {
-            return new IllegalStateException(summary, new UpstreamDetailException(text));
+        Throwable cause = upstreamDetail(event);
+        /*
+         * 流式空闲超时必须保留可识别类型：引擎会用 ModelException 再包一层，
+         * 上层按消息 / 类名都认不出「流式响应超时」，失败卡就只能写「模型调用失败」。
+         * 这里按出站层已定的 finish_reason 判定，不解析文案。
+         */
+        if (event.getFinishReason() == UnifiedFinishReason.TIMEOUT) {
+            return new ModelStreamTimeoutException(cause);
+        }
+        if (cause != null) {
+            return new IllegalStateException(summary, cause);
         }
         return new IllegalStateException(summary);
+    }
+
+    /**
+     * 取 error 事件上挂的上游脱敏原因（非 2xx 等）。
+     *
+     * @param event 统一 error 事件
+     * @return 可挂 cause 的异常；没有时 null
+     */
+    private static UpstreamDetailException upstreamDetail(UnifiedStreamEvent event) {
+        Object detail = event.getExtensions() == null ? null
+                : event.getExtensions().get(UnifiedStreamEvent.EXT_UPSTREAM_DETAIL);
+        return detail instanceof String text && hasText(text) ? new UpstreamDetailException(text) : null;
     }
 
     /**

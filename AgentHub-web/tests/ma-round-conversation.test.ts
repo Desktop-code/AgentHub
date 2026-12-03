@@ -177,9 +177,9 @@ test('进度随同一 planId 原位推进：当前步高亮、后续置灰，不
     state: 'EXECUTING',
     cursor: { stepIndex: 2, currentKey: 'game_play_design', round: 1, state: 'EXECUTING' }
   })
-  // 光标停在第 2 步：实现者还没上场，块也只到设计者为止
+  // 光标停在第 2 步：实现者还没上场，块也只到设计者为止；整轮仍在流
   const conversation = buildMaRoundConversation({
-    turn: assistantTurn(roundBlocks().slice(0, 8)),
+    turn: { ...assistantTurn(roundBlocks().slice(0, 8)), status: 'streaming' as const, phase: 'answering' },
     plan
   })
   assert.ok(conversation)
@@ -358,6 +358,92 @@ test('开场先由方案主点名第一位成员，再是本人署名消息', ()
   assert.equal(conversation.messages[1].kind, 'member')
   assert.equal(conversation.messages[1].title, '询问实现语言', '第一位成员随后自己上场')
   assert.equal(conversation.messages[0].streaming, false, '交接不随流式跟滚')
+})
+
+test('方案主规划思考挂在开场短交接下，成员思考仍各归各卡', () => {
+  /*
+   * 手测现场：方案主只出「先交给询问实现语言」，规划模型的思考在库里 / 消息流里都有，
+   * 但中栏没并回方案头卡。这里按事件顺序复现：方案身份行 → 方案主思考 → 成员段。
+   */
+  const schemeLine = roundBlocks().find(
+    (item) => item.kind === 'route' && item.participantKind === 'scheme'
+  )!
+  const planning = '先确认实现语言，再安排玩法设计与实现，避免直接写代码跑偏。'
+  const blocks: AssistantBlock[] = [
+    schemeLine,
+    // 直播带方案署名；回放里同一条 reasoning 没有参与者身份，两种都要能归回方案头
+    block({
+      kind: 'reasoning',
+      text: planning,
+      participantName: '游戏研发团队',
+      participantKind: 'scheme'
+    }),
+    ...roundBlocks().filter((item) => item !== schemeLine)
+  ]
+  const conversation = buildMaRoundConversation({ turn: assistantTurn(blocks), plan: threeMemberPlan() })
+  assert.ok(conversation)
+  const opening = conversation.messages[0]
+  assert.equal(opening.kind, 'handoff', '开场仍是方案头')
+  assert.equal(opening.card.answer, '先交给询问实现语言', '短交接句没有被规划思考替换')
+  assert.ok(opening.card.steps.some(
+    (step) => step.type === 'reasoning' && step.text.includes('先确认实现语言')
+  ), '规划思考挂在方案头卡上，点开可看全文')
+  const ask = conversation.messages.find((message) => message.title === '询问实现语言')
+  assert.ok(ask, '第一位成员仍出自己的署名消息')
+  assert.ok(!ask!.card.steps.some((step) => step.text.includes('先确认实现语言')),
+    '方案主规划思考不并进成员卡')
+})
+
+test('回放里没有身份的方案主思考归回方案头，入口思考不误收', () => {
+  // 回放没有 participantKind：方案身份行之后、第一位成员之前的无主思考属于方案主
+  const schemeLine = roundBlocks().find(
+    (item) => item.kind === 'route' && item.participantKind === 'scheme'
+  )!
+  const planning = '回放规划：先问语言，再设计玩法。'
+  const replayBlocks: AssistantBlock[] = [
+    schemeLine,
+    block({ kind: 'reasoning', text: planning }),
+    ...roundBlocks().filter((item) => item !== schemeLine)
+  ]
+  const replay = buildMaRoundConversation({ turn: assistantTurn(replayBlocks), plan: threeMemberPlan() })
+  assert.ok(replay)
+  assert.ok(replay.messages[0].card.steps.some((step) => step.text === planning),
+    '无身份回放思考仍归方案头')
+
+  // 经智能网关时，入口自己的思考在方案身份行之前，必须留在入口段，不能并进方案头
+  const entryTalk = '入口识别：用户要做五子棋，交给游戏研发团队。'
+  const entryTurn = assistantTurn([
+    block({
+      kind: 'reasoning',
+      text: entryTalk,
+      participantName: '智能网关',
+      participantKind: 'gateway'
+    }),
+    ...roundBlocks()
+  ])
+  entryTurn.entryParticipantId = 'gw-ma-3'
+  entryTurn.entryParticipantName = '智能网关'
+  const entry = buildMaRoundConversation({ turn: entryTurn, plan: threeMemberPlan() })
+  assert.ok(entry)
+  assert.ok(!entry.messages[0].card.steps.some((step) => step.text === entryTalk),
+    '入口思考不并进方案主卡')
+})
+
+test('直接对方案开跑时，入口身份就是方案自己，开头的规划思考仍归方案头', () => {
+  // 虚拟根 / 方案直跑：没有独立的方案身份行，入口帧名字就是方案名
+  const planning = '直接开跑：先问实现语言。'
+  const turn = assistantTurn([
+    block({ kind: 'reasoning', text: planning }),
+    ...roundBlocks()
+  ])
+  turn.entryParticipantId = 'gw-ma-740'
+  turn.entryParticipantName = '游戏研发团队'
+  const plan = threeMemberPlan({ planId: 'ma-740-1-root' })
+  const conversation = buildMaRoundConversation({ turn, plan })
+  assert.ok(conversation)
+  assert.equal(conversation.messages[0].card.answer, '先交给询问实现语言')
+  assert.ok(conversation.messages[0].card.steps.some((step) => step.text === planning),
+    '方案直跑时开头的无主规划思考也归方案头')
 })
 
 test('每条消息各自记录直播态：在跑的成员流式、已收口的成员切完成', () => {
@@ -609,6 +695,123 @@ test('检查打回后同一成员二次上场：交回 / 补课 / 复检各是�
   assert.deepEqual(replay.messages.map((message) => message.key),
     conversation.messages.map((message) => message.key))
   assert.deepEqual(replay.progress, conversation.progress)
+})
+
+test('缺结论停等后重新检查通过：旧停等卡保留，新结论另起一张，不堆模型调用失败', () => {
+  /*
+   * 用户手测的真实形状：检查第一次失败（模型调用失败），停在缺结论询问；
+   * 用户点「让检查重新检查」后，检查重读文件并写出「通过：…」。
+   * 后端现在会给重检补一条「重新检查 · 游戏体验检查」机械路由行；前端必须按新访次
+   * 另起一张结论卡，旧卡的失败说明与「您的选择」保留为已结束的询问记录。
+   */
+  const plan: TrialPlanView = {
+    planId: 'ma-plan-785',
+    state: 'DONE',
+    version: 1,
+    summary: '计划共 4 步 · 已完成',
+    members: [
+      { key: 'game_ask_language', title: '询问实现语言', role: 'WORK' },
+      { key: 'game_implement', title: '游戏实现', role: 'WORK' },
+      { key: 'game_experience_check', title: '游戏体验检查', role: 'GATE' },
+      { key: 'play_review', title: '游戏点评', role: 'WORK' }
+    ],
+    steps: [
+      { seq: 1, title: '询问实现语言', detail: '确认实现语言' },
+      { seq: 2, title: '游戏实现', detail: '按所选语言写代码' },
+      { seq: 3, title: '游戏体验检查', detail: '角色：检查 · 顺序 3/4' },
+      { seq: 4, title: '游戏点评', detail: '角色：点评 · 顺序 4/4' }
+    ],
+    cursor: { stepIndex: 4, currentKey: 'play_review', round: 1, state: 'DONE' }
+  }
+  const conclusion = '通过：落子声音已接入，交互正常。'
+  const blocks: AssistantBlock[] = [
+    block({ kind: 'route', text: '路由后串行 1/4 · 询问实现语言（game_ask_language）', participantName: '询问实现语言' }),
+    block({ kind: 'assistant', text: '希望用哪种语言实现？', participantName: '询问实现语言' }),
+    block({
+      kind: 'choice',
+      text: '',
+      participantName: '询问实现语言',
+      choice: { question: '希望用哪种语言实现？', options: [], reply: 'HTML/CSS/JavaScript 单页', waiting: false }
+    }),
+    block({ kind: 'route', text: '路由后串行 2/4 · 游戏实现（game_implement）', participantName: '游戏实现' }),
+    block({ kind: 'assistant', text: '已写出可运行的井字棋页面。', participantName: '游戏实现' }),
+    block({ kind: 'route', text: '路由后串行 3/4 · 游戏体验检查（game_experience_check）', participantName: '游戏体验检查' }),
+    // 第一次检查真的失败了：这张卡保留失败说明与停等询问
+    block({ kind: 'error', text: '子 Agent 失败：模型调用失败', participantName: '游戏体验检查' }),
+    block({
+      kind: 'choice',
+      text: '',
+      participantName: '游戏体验检查',
+      choice: {
+        question: '检查没有给出可执行的验收结论，是否让它重新检查？',
+        options: [
+          { id: 'retry', label: '让检查重新检查' },
+          { id: 'hold', label: '先停在这里' }
+        ],
+        reply: '让检查重新检查',
+        waiting: false
+      }
+    }),
+    // 重新检查：同一位检查开始新访次
+    block({
+      kind: 'route',
+      text: '重新检查 · 游戏体验检查',
+      participantName: '游戏体验检查',
+      participantId: 'p-check'
+    }),
+    block({ kind: 'reasoning', text: '重新读取 gomoku.html，逐段核对落子音效。', participantName: '游戏体验检查' }),
+    block({ kind: 'assistant', text: conclusion, conclusion, participantName: '游戏体验检查' }),
+    block({ kind: 'route', text: '路由后串行 4/4 · 游戏点评（play_review）', participantName: '游戏点评' }),
+    block({ kind: 'assistant', text: '体验不错。', participantName: '游戏点评' })
+  ]
+
+  const conversation = buildMaRoundConversation({ turn: assistantTurn(blocks), plan })
+  assert.ok(conversation)
+  const members = conversation.messages.filter((message) => message.kind === 'member')
+  assert.deepEqual(members.map((message) => message.title),
+    ['询问实现语言', '游戏实现', '游戏体验检查', '游戏体验检查', '游戏点评'],
+    '检查按新访次另起一条，不覆盖旧停等卡')
+
+  const checks = members.filter((message) => message.title === '游戏体验检查')
+  assert.equal(checks.length, 2)
+  const [paused, settledCheck] = checks
+  assert.notEqual(paused.key, settledCheck.key, '新旧两张检查卡 key 不同')
+  assert.ok(paused.card.errors.some((text) => text.includes('模型调用失败')),
+    '旧卡保留第一次真实失败说明')
+  assert.equal(paused.card.choice?.reply, '让检查重新检查', '旧卡保留用户选择')
+  assert.equal(paused.card.conclusion, undefined, '旧卡不沾新结论')
+
+  assert.deepEqual(settledCheck.card.errors, [], '新结论卡不堆旧失败说明')
+  assert.equal(settledCheck.card.choice, undefined, '新结论卡不再展示旧停等问句')
+  assert.equal(settledCheck.card.conclusion, conclusion)
+  assert.equal(settledCheck.card.answer, conclusion)
+
+  // 默认只露独立结论行；完整正文在「展开全文」里
+  const collapsed = memberAnswerView({
+    answer: settledCheck.card.answer,
+    conclusion: settledCheck.card.conclusion,
+    pending: false,
+    expanded: false
+  })
+  assert.equal(collapsed.text, conclusion, '默认区只显示结论行')
+  const expanded = memberAnswerView({
+    answer: settledCheck.card.answer,
+    conclusion: settledCheck.card.conclusion,
+    pending: false,
+    expanded: true
+  })
+  assert.equal(expanded.sentence, conclusion)
+  assert.equal(expanded.text, conclusion)
+
+  // 新结论之后按名单继续到点评
+  assert.equal(members[4].title, '游戏点评')
+  assert.match(members[4].card.answer, /体验不错/)
+
+  // 刷新 / 回放：同一份块两次投影，访次与 key 完全一致
+  const replay = buildMaRoundConversation({ turn: assistantTurn(blocks), plan })
+  assert.ok(replay)
+  assert.deepEqual(replay.messages.map((message) => message.key),
+    conversation.messages.map((message) => message.key))
 })
 
 test('消息四块与单 Agent 同源：思考进 steps、工具气泡在卡上、正文与附件分开', () => {
@@ -870,6 +1073,120 @@ test('主及时纠错：直播与落库回放走同一身份，刷新后判定�
     assert.ok(!handoffs.some((message) => message.card.answer === '路由到 游戏研发团队'),
       '方案主不补占位路由，宿主的「路由到 方案名」不会重复出现')
   }
+})
+
+test('上一位失败（流式超时）时交接句写明未完成与原因，不再写已完成', () => {
+  /*
+   * 手测现场：设计者终答撞流式超时，卡片写「模型流式响应超时」，
+   * 方案主却紧接着写「游戏玩法设计已完成，交给游戏实现」。同一屏一边失败一边已完成。
+   */
+  const plan = threeMemberPlan({
+    state: 'FAILED',
+    cursor: { stepIndex: 3, currentKey: 'game_implement', round: 1, state: 'RUNNING' }
+  })
+  const blocks: AssistantBlock[] = [
+    block({ kind: 'route', text: '路由到 游戏研发团队', participantName: '游戏研发团队', participantKind: 'scheme' }),
+    block({ kind: 'route', text: '路由后串行 2/3 · 游戏玩法设计（game_play_design）', participantName: '游戏玩法设计' }),
+    block({ kind: 'assistant', text: '## 验收标准', participantName: '游戏玩法设计' }),
+    // 终答撞流式超时：已流出的正文保留，另加一行真实原因
+    block({ kind: 'error', text: '模型流式响应超时', participantName: '游戏玩法设计' }),
+    block({ kind: 'route', text: '路由后串行 3/3 · 游戏实现（game_implement）', participantName: '游戏实现' }),
+    block({ kind: 'assistant', text: '已写入页面', participantName: '游戏实现' })
+  ]
+
+  const conversation = buildMaRoundConversation({ turn: assistantTurn(blocks), plan })
+  assert.ok(conversation)
+  const handoffs = conversation.messages.filter((message) => message.kind === 'handoff')
+  const between = handoffs.find((message) => (message.card.answer || '').includes('游戏实现'))
+  assert.ok(between, '成员之间仍有短交接')
+  assert.match(between.card.answer, /未完成/, '失败的上一位不能写「已完成」')
+  assert.match(between.card.answer, /模型流式响应超时/, '交接句必须带真实失败原因')
+  assert.equal(between.card.answer.includes('已完成'), false, '同一屏不能一边失败一边已完成')
+})
+
+test('流式超时记在真正被打断的成员上：上一位保持已完成，产物与失败终态不丢', () => {
+  /*
+   * 手测现场：设计者已交付规则稿；实现者写完文件后收终答空闲超时。
+   * 后端补写应把实现者的 begin / 工具 / 文件 / 失败终态一起留下，
+   * 投影就不能把全局 ERROR 挂回设计者，也不能让实现者变成只有头像的空卡。
+   */
+  const plan = threeMemberPlan({
+    state: 'FAILED',
+    members: [
+      { key: 'game_play_design', title: '游戏玩法设计', role: 'WORK' },
+      { key: 'game_implement', title: '游戏实现', role: 'WORK' }
+    ],
+    steps: [
+      { seq: 1, title: '游戏玩法设计', detail: '输出规则稿' },
+      { seq: 2, title: '游戏实现', detail: '按规则稿写代码' }
+    ],
+    cursor: { stepIndex: 2, currentKey: 'game_implement', round: 1, state: 'FAILED' }
+  })
+  const blocks: AssistantBlock[] = [
+    block({ kind: 'route', text: '路由到 游戏研发团队', participantName: '游戏研发团队', participantKind: 'scheme' }),
+    block({ kind: 'route', text: '路由后串行 1/2 · 游戏玩法设计（game_play_design）', participantName: '游戏玩法设计' }),
+    block({ kind: 'assistant', text: '交付了 HTML 单页五子棋规则稿：…', participantName: '游戏玩法设计' }),
+    block({ kind: 'route', text: '路由后串行 2/2 · 游戏实现（game_implement）', participantName: '游戏实现' }),
+    block({
+      kind: 'tool',
+      text: 'workspaceWriteFile',
+      detail: '{"path":"gobang.html"}',
+      toolName: 'workspaceWriteFile',
+      toolState: 'done',
+      participantName: '游戏实现'
+    }),
+    block({
+      kind: 'file',
+      text: 'gobang.html',
+      participantName: '游戏实现',
+      file: { fileName: 'gobang.html', size: 2048, downloadUrl: '/f/2' }
+    }),
+    // 参与者终态：实现者失败，卡片必须收成 failed 并保留原因
+    block({ kind: 'route', text: '', participantName: '游戏实现', closed: 'failed' }),
+    // 全局 ERROR 无参与者身份：应挂到最近真正上场的实现者，而不是上一位设计者
+    block({ kind: 'error', text: '模型流式响应超时' })
+  ]
+
+  const conversation = buildMaRoundConversation({ turn: { ...assistantTurn(blocks), status: 'error' }, plan })
+  assert.ok(conversation)
+
+  const handoff = conversation.messages.find((message) =>
+    message.kind === 'handoff' && (message.card.answer || '').includes('游戏实现'))
+  assert.ok(handoff, '成员之间仍有短交接')
+  assert.equal(handoff.card.answer, '游戏玩法设计已完成，交给游戏实现',
+    '上一位已完整交付，不能因为下一位超时被改写成未完成')
+
+  const design = conversation.messages.find((message) => message.title === '游戏玩法设计')
+  assert.ok(design)
+  assert.deepEqual(design.card.errors, [], '超时不能记到已经完成的设计者头上')
+  assert.equal(design.card.pending, false)
+
+  const impl = conversation.messages.find((message) => message.title === '游戏实现')
+  assert.ok(impl, '被打断的实现者仍要有一张卡')
+  assert.equal(impl.card.files.length, 1, '已写入的产物必须保留在被打断成员的卡上')
+  assert.ok(impl.card.errors.includes('模型流式响应超时'), '失败原因写在真正超时的成员卡上')
+  assert.equal(impl.card.closed, 'failed', '超时是有原因的失败，不是无提示的空白上场卡')
+  assert.equal(impl.card.pending, false, '本轮已经结束，头像必须停下')
+  assert.equal(impl.streaming, false, '发送可点时成员卡不能还在流式')
+})
+
+test('整轮已收口时，光标还停在执行中的成员也不能再转圈', () => {
+  /*
+   * 手测现场：重检访次失败 / 整轮超时后，计划光标没来得及推进，仍停在 RUNNING；
+   * 头像一直转，输入框却已经能发下一条。运行态必须与本轮终态同源。
+   */
+  const plan = threeMemberPlan({
+    state: 'FAILED',
+    cursor: { stepIndex: 3, currentKey: 'game_implement', round: 1, state: 'RUNNING' }
+  })
+  const turn = { ...assistantTurn(roundBlocks()), status: 'error' as const }
+  const conversation = buildMaRoundConversation({ turn, plan })
+  assert.ok(conversation)
+  const impl = conversation.messages.find((message) => message.title === '游戏实现')
+  assert.ok(impl)
+  assert.equal(impl.streaming, false, '本轮已收口，成员卡不能还在流式')
+  assert.equal(impl.card.pending, false, '头像必须停下')
+  assert.equal(impl.card.closed, 'failed', '失败收口要落到卡片终态')
 })
 
 test('对话页与 MA 中栏共用同一份投影（源码契约）', () => {

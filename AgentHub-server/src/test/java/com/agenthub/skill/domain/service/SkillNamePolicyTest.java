@@ -56,6 +56,11 @@ class SkillNamePolicyTest {
         }
 
         @Override
+        public Optional<SkillDef> findByName(String candidate) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
         public Long insert(SkillDef skill, Long operatorId) {
             throw new UnsupportedOperationException();
         }

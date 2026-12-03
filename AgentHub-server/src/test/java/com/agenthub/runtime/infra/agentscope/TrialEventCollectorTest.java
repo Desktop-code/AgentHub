@@ -52,12 +52,12 @@ class TrialEventCollectorTest {
     }
 
     /**
-     * 工具前的正文是中途说明，只进推理；终答只保留工具之后的那一段，并且只推一次。
+     * 工具前的正文是中途说明：带工具的轮次先压住，真出现工具就整段进思考。
+     * 这段从头到尾不进正文，因此没有「闪一截又消失」，也就没有撤回。
      */
     @Test
     void narrationBeforeToolIsNotTheFinalAnswer() {
-        List<String> assistants = new ArrayList<>();
-        List<String> reasons = new ArrayList<>();
+        List<String> captured = new ArrayList<>();
         TrialProgress progress = new TrialProgress() {
             @Override
             public void phase(String phase) {
@@ -69,7 +69,77 @@ class TrialEventCollectorTest {
 
             @Override
             public void reasoning(String delta) {
-                reasons.add(delta);
+                captured.add("reasoning:" + delta);
+            }
+
+            @Override
+            public void tool(String name, String arguments, String result, boolean success) {
+            }
+
+            @Override
+            public void assistant(String delta) {
+                captured.add("assistant:" + delta);
+            }
+
+            @Override
+            public void assistantRetracted(String text) {
+                captured.add("retract:" + text);
+            }
+        };
+        TrialEventCollector collector = new TrialEventCollector(progress, null, true);
+        collector.accept(new TextBlockDeltaEvent("r3", "text", "改去官网"));
+        // 还没确认是终答：一个字都不进正文，用户看不到闪现
+        assertEquals(List.of(), captured);
+        collector.accept(new ToolCallStartEvent("r3", "call-1", "browserUse"));
+        // 真开始调工具：这段整段进思考
+        assertEquals(List.of("reasoning:改去官网"), captured);
+        collector.accept(new ToolResultEndEvent("r3", "call-1", "browserUse", ToolResultState.SUCCESS));
+        collector.accept(new TextBlockDeltaEvent("r3", "text", "预约已开放"));
+        // 工具之后同样先压一拍；确认没有后续工具，收尾时按真实增量放出
+        assertEquals(List.of("reasoning:改去官网"), captured);
+        TrialTurn turn = collector.finish();
+        assertEquals("预约已开放", turn.getAssistantText());
+        assertEquals(List.of("reasoning:改去官网", "assistant:预约已开放"), captured);
+        assertEquals("改去官网", turn.getTraces().get(0).getContent());
+        assertEquals(EventType.REASONING, turn.getTraces().get(0).getType());
+    }
+
+    /**
+     * 工具之间又冒出一段说明：同样先进思考，不在正文里闪一截再撤回。
+     */
+    @Test
+    void narrationBetweenToolsGoesToReasoning() {
+        List<String> captured = streamingProgress();
+        TrialEventCollector collector = new TrialEventCollector(uncheckedProgress(captured), null, true);
+        collector.accept(new ToolCallStartEvent("r6", "c1", "readFile"));
+        collector.accept(new ToolResultEndEvent("r6", "c1", "readFile", ToolResultState.SUCCESS));
+        collector.accept(new TextBlockDeltaEvent("r6", "text", "再看一下配置"));
+        collector.accept(new ToolCallStartEvent("r6", "c2", "readFile"));
+        collector.accept(new ToolResultEndEvent("r6", "c2", "readFile", ToolResultState.SUCCESS));
+        collector.accept(new TextBlockDeltaEvent("r6", "text", "写好了"));
+        TrialTurn turn = collector.finish();
+
+        assertEquals(List.of("reasoning:再看一下配置", "assistant:写好了"), captured);
+        assertEquals("写好了", turn.getAssistantText());
+    }
+
+    /**
+     * 工具之后的长终答一旦超过压字上限就按真实增量连续放出，不能整段攒到收尾。
+     */
+    @Test
+    void finalAnswerAfterToolStreamsPerDelta() {
+        List<String> assistants = new ArrayList<>();
+        TrialProgress progress = new TrialProgress() {
+            @Override
+            public void phase(String phase) {
+            }
+
+            @Override
+            public void route(String summary) {
+            }
+
+            @Override
+            public void reasoning(String delta) {
             }
 
             @Override
@@ -82,16 +152,111 @@ class TrialEventCollectorTest {
             }
         };
         TrialEventCollector collector = new TrialEventCollector(progress, null, true);
-        collector.accept(new TextBlockDeltaEvent("r3", "text", "改去官网"));
-        assertTrue(assistants.isEmpty(), "工具还没开始，不能把中途说明当成终答推出去");
-        collector.accept(new ToolCallStartEvent("r3", "call-1", "browserUse"));
-        collector.accept(new TextBlockDeltaEvent("r3", "text", "预约已开放"));
+        collector.accept(new ToolCallStartEvent("r5", "call-1", "writeFile"));
+        collector.accept(new ToolResultEndEvent("r5", "call-1", "writeFile", ToolResultState.SUCCESS));
+        String first = "五子棋已生成，包含人人对战、人机对战和本地存档，".repeat(6);
+        collector.accept(new TextBlockDeltaEvent("r5", "text", first));
+        collector.accept(new TextBlockDeltaEvent("r5", "text", "打开页面即可运行。"));
+        // 超过压字上限后，第一条与后续增量都已经到页面了（真实 delta，不是假打字）
+        assertEquals(List.of(first, "打开页面即可运行。"), assistants);
         TrialTurn turn = collector.finish();
-        assertEquals("预约已开放", turn.getAssistantText());
-        assertEquals(List.of("预约已开放"), assistants);
-        assertEquals(List.of("改去官网"), reasons);
-        assertEquals("改去官网", turn.getTraces().get(0).getContent());
-        assertEquals(EventType.REASONING, turn.getTraces().get(0).getType());
+        assertEquals(first + "打开页面即可运行。", turn.getAssistantText());
+        // 收尾不能把同一段再整段补一次
+        assertEquals(List.of(first, "打开页面即可运行。"), assistants);
+    }
+
+    /**
+     * 短终答压到收尾才定性：仍然按真实增量依次放出，不会丢字，也不会被当成推理。
+     */
+    @Test
+    void shortFinalAnswerIsStillStreamedAtSettle() {
+        List<String> captured = streamingProgress();
+        TrialEventCollector collector = new TrialEventCollector(uncheckedProgress(captured), null, true);
+        collector.accept(new ToolCallStartEvent("r7", "c1", "writeFile"));
+        collector.accept(new ToolResultEndEvent("r7", "c1", "writeFile", ToolResultState.SUCCESS));
+        collector.accept(new TextBlockDeltaEvent("r7", "text", "写好了"));
+        TrialTurn turn = collector.finish();
+        assertEquals("写好了", turn.getAssistantText());
+        assertEquals(List.of("assistant:写好了"), captured);
+    }
+
+    /**
+     * 写文件后终答又贴整份源码：摘掉回显，只留交付说明；已推过的原文用精确撤回。
+     */
+    @Test
+    void echoedSourceIsStrippedFromFinalAnswer() {
+        List<String> captured = streamingProgress();
+        TrialEventCollector collector = new TrialEventCollector(uncheckedProgress(captured), null, true);
+        collector.watchGeneratedFiles(() -> 1);
+        collector.accept(new ToolCallStartEvent("r8", "c1", "writeFile"));
+        collector.accept(new ToolResultEndEvent("r8", "c1", "writeFile", ToolResultState.SUCCESS));
+        String body = "<div id=\"app\">" + "游戏".repeat(300) + "</div>";
+        collector.accept(new TextBlockDeltaEvent("r8", "text", "已写入 index.html。\n\n源码：\n```html\n" + body + "\n```"));
+        TrialTurn turn = collector.finish();
+        // 终答只剩交付说明与落地提示，不再带整份源码
+        assertTrue(turn.getAssistantText().startsWith("已写入 index.html。"));
+        assertTrue(turn.getAssistantText().contains("正文不再重复"));
+        assertFalse(turn.getAssistantText().contains("id=\"app\""));
+        // 已推过的原文后缀被精确撤回，前端不会留下半份源码
+        assertTrue(captured.stream().anyMatch((item) -> item.startsWith("retract:") && item.contains("id=\"app\"")));
+    }
+
+    /**
+     * 本轮没写文件时不摘代码块：用户要的就是这份示例代码。
+     */
+    @Test
+    void codeBlockIsKeptWhenNoFileWritten() {
+        TrialEventCollector collector = new TrialEventCollector();
+        String body = "<div>" + "示例".repeat(300) + "</div>";
+        collector.accept(new TextBlockDeltaEvent("r9", "text", "示例：\n```html\n" + body + "\n```"));
+        TrialTurn turn = collector.finish();
+        assertTrue(turn.getAssistantText().contains(body));
+    }
+
+    /**
+     * 直播收集列表占位。
+     *
+     * @return 空列表，配合 {@link #uncheckedProgress(List)} 使用
+     */
+    private static List<String> streamingProgress() {
+        return new ArrayList<>();
+    }
+
+    /**
+     * 直播事件收集器（正文 / 思考 / 撤回）。
+     *
+     * @param captured 收集列表
+     * @return 记录各类增量的事件端口
+     */
+    private static TrialProgress uncheckedProgress(List<String> captured) {
+        return new TrialProgress() {
+            @Override
+            public void phase(String phase) {
+            }
+
+            @Override
+            public void route(String summary) {
+            }
+
+            @Override
+            public void reasoning(String delta) {
+                captured.add("reasoning:" + delta);
+            }
+
+            @Override
+            public void tool(String name, String arguments, String result, boolean success) {
+            }
+
+            @Override
+            public void assistant(String delta) {
+                captured.add("assistant:" + delta);
+            }
+
+            @Override
+            public void assistantRetracted(String text) {
+                captured.add("retract:" + text);
+            }
+        };
     }
 
     /**

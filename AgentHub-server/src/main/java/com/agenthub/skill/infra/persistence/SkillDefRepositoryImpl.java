@@ -88,6 +88,25 @@ public class SkillDefRepositoryImpl implements SkillDefRepository {
         return Optional.of(skill);
     }
 
+    /**
+     * {@inheritDoc}
+     * 与 {@link #findById(Long)} 同一条读法：定义层显式跳过遗留 content_md，
+     * 正文只从 skill_version 的生效已发布行补齐。
+     */
+    @Override
+    public Optional<SkillDef> findByName(String name) {
+        if (name == null || name.isBlank()) {
+            return Optional.empty();
+        }
+        SkillDefEntity entity = mapper.selectOne(profileSelect().eq(SkillDefEntity::getName, name.trim()));
+        if (entity == null) {
+            return Optional.empty();
+        }
+        SkillDef skill = toDomain(entity);
+        activeVersion(skill);
+        return Optional.of(skill);
+    }
+
     /** {@inheritDoc} */
     @Override
     public boolean existsByName(String name, Long excludeId) {

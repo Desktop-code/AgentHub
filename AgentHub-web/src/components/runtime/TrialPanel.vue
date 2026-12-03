@@ -223,6 +223,7 @@ import {
   parseFile,
   parsePlan,
   parseStep,
+  retractAssistantText,
   turnsFromEvents,
   upsertPlan,
   upsertStep
@@ -2426,6 +2427,22 @@ async function runSend(
           appendText(live, 'assistant', text, speaker.id, speaker.name)
         } else {
           appendText(live, 'assistant', text)
+        }
+        touchSnapshot()
+      },
+      /**
+       * 撤回刚流出去的中途说明：只摘正文，不在这里补思考。
+       *
+       * <p>后端紧接着会下发同一段 reasoning，补两次会重影；身份口径与 onAssistant 一致。
+       */
+      onAssistantRetract: (text) => {
+        if (userHalted.value) {
+          return
+        }
+        if (trackIdentity) {
+          retractAssistantText(live, text, speaker.id, speaker.name)
+        } else {
+          retractAssistantText(live, text)
         }
         touchSnapshot()
       },

@@ -193,6 +193,41 @@ class OpenAICompatibleAdapterStreamTest {
     }
 
     /**
+     * 上游已经给了 finish_reason，但连接不关、也不发 [DONE]：
+     * 空闲超时按正常收尾，不能把已经说完的终答改判成「模型流式响应超时」。
+     */
+    @Test
+    @DisplayName("finish_reason 已到而连接空闲时按正常完成收尾，不发 TIMEOUT")
+    void finishReasonThenIdleClosesAsDone() {
+        server.createContext("/chat/completions", exchange -> {
+            exchange.getResponseHeaders().add("Content-Type", "text/event-stream");
+            exchange.sendResponseHeaders(200, 0);
+            OutputStream out = exchange.getResponseBody();
+            // 正文 + 结束原因都到了，但连接挂住不关
+            out.write(("data: " + content("已写完") + "\n\n" + finishChunk("stop"))
+                    .getBytes(StandardCharsets.UTF_8));
+            out.flush();
+            try {
+                Thread.sleep(1200);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+            }
+            out.close();
+        });
+
+        // 空闲阈值 300ms，远小于连接挂住的 1200ms，确保走 timeout 分支
+        List<UnifiedStreamEvent> events = collect(adapter(java.time.Duration.ofMillis(300)));
+
+        assertFalse(events.stream().anyMatch(e -> e.getType() == UnifiedStreamEventType.ERROR),
+                "结束帧已到，不应再发超时错误");
+        assertEquals(UnifiedStreamEventType.DONE, lastType(events));
+        assertEquals(UnifiedFinishReason.STOP, events.get(events.size() - 1).getFinishReason());
+        assertTrue(events.stream().anyMatch(e -> e.getType() == UnifiedStreamEventType.MESSAGE_DELTA
+                        && "已写完".equals(e.getContent())),
+                "已到达的正文不能丢");
+    }
+
+    /**
      * 跨 buffer 的 UTF-8 多字节字符不能被截断成乱码。
      */
     @Test
@@ -240,12 +275,22 @@ class OpenAICompatibleAdapterStreamTest {
      * 组装一个完整的 Adapter，指向本地假上游。
      */
     private OpenAICompatibleAdapter adapter() {
+        return adapter(java.time.Duration.ofSeconds(5));
+    }
+
+    /**
+     * 按指定空闲阈值组装 Adapter，供「结束帧已到但连接不关」的用例缩短等待。
+     *
+     * @param idleTimeout 两帧之间的空闲阈值
+     * @return 指向本地假上游的 Adapter
+     */
+    private OpenAICompatibleAdapter adapter(java.time.Duration idleTimeout) {
         OpenAICompatibleConfig config = OpenAICompatibleConfig.builder()
                 .providerName("test")
                 .baseUrl(baseUrl)
                 .apiKey("sk-test-not-real")
                 .modelName("test-model")
-                .streamIdleTimeout(java.time.Duration.ofSeconds(5))
+                .streamIdleTimeout(idleTimeout)
                 .build();
         WebClient client = WebClient.builder().baseUrl(baseUrl).build();
         return new OpenAICompatibleAdapter(config, client, JSON);

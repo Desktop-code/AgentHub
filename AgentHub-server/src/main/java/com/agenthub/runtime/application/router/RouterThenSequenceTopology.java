@@ -7,6 +7,8 @@ import com.agenthub.obs.domain.ObsTraceScope;
 import com.agenthub.runtime.application.RouterTrialExecutor.RouteSegment;
 import com.agenthub.runtime.application.RouterTrialExecutor.RoutedTurn;
 import com.agenthub.runtime.domain.model.EffectiveLimits;
+import com.agenthub.runtime.domain.model.MaPlanGate;
+import com.agenthub.runtime.domain.model.MaPlanMember;
 import com.agenthub.runtime.domain.model.MaRunSpec;
 import com.agenthub.runtime.domain.model.TrialTurn;
 import com.agenthub.runtime.domain.service.CauseDigest;
@@ -78,6 +80,8 @@ public final class RouterThenSequenceTopology {
     private final BooleanSupplier pauseAllowed;
     /** 严格版判路由：判路由家族仍留在执行器，这里只按接口调用 */
     private final OrderedChooser chooser;
+    /** 方案主本轮计划生成；未装配 / 非计划层为空，走旧判路由 + 代码组名单兜底（非计划层） */
+    private final SchemePlanCoordinator schemePlanCoordinator;
 
     /**
      * 严格版判路由回调：把 {@link RouterJudge#chooseOrdered} 接到拓扑里，签名与拆前逐字一致。
@@ -123,6 +127,24 @@ public final class RouterThenSequenceTopology {
                                       AnswerAggregator answers, RouterOutcomeAssembler assembler,
                                       Function<TrialProgress, TrialProgress> liveOutlet,
                                       BooleanSupplier pauseAllowed, OrderedChooser chooser) {
+        this(candidateLoader, children, answers, assembler, liveOutlet, pauseAllowed, chooser, null);
+    }
+
+    /**
+     * @param candidateLoader       候选装载
+     * @param children              子执行（串行推进 / 计划图）
+     * @param answers               终答汇总
+     * @param assembler             结果组装
+     * @param liveOutlet            子正文直播出口（单参数包装）
+     * @param pauseAllowed          是否允许串行停等
+     * @param chooser               严格版判路由回调（实现方为执行器）
+     * @param schemePlanCoordinator 方案主本轮计划生成；非计划层可为空
+     */
+    public RouterThenSequenceTopology(RouterCandidateLoader candidateLoader, ChildRunner children,
+                                      AnswerAggregator answers, RouterOutcomeAssembler assembler,
+                                      Function<TrialProgress, TrialProgress> liveOutlet,
+                                      BooleanSupplier pauseAllowed, OrderedChooser chooser,
+                                      SchemePlanCoordinator schemePlanCoordinator) {
         this.candidateLoader = candidateLoader;
         this.children = children;
         this.answers = answers;
@@ -130,6 +152,7 @@ public final class RouterThenSequenceTopology {
         this.liveOutlet = liveOutlet;
         this.pauseAllowed = pauseAllowed;
         this.chooser = chooser;
+        this.schemePlanCoordinator = schemePlanCoordinator;
     }
 
     /**
@@ -168,58 +191,79 @@ public final class RouterThenSequenceTopology {
                                 + " 位专家未获本编排允许（" + RouterTexts.blockedReasons(loaded.blocked())
                                 + "），请检查编排策略与对应 Agent 配置");
             }
-            // 1) JUDGE：严格版判路由，失败即 FAIL，绝不拿第一条候选顶上。
-            // 模型只决定选谁；真正的接力顺序用候选上的执行顺序，不用判定数组的先后
-            List<RoutedIntent> judged = new ArrayList<>(chooser.chooseOrdered(parent, spec, parentLimits, runtime,
-                    userText, candidates, userId, sessionId, deadlineNanos, progress));
-            judged.sort(Comparator
-                    .comparingInt((RoutedIntent item) -> {
-                        Integer order = item.candidate().route().getSortOrder();
-                        return order == null ? Integer.MAX_VALUE : order;
-                    })
-                    .thenComparing(item -> item.candidate().route().getRouteKey(),
-                            Comparator.nullsLast(String::compareTo)));
-            // 2) 上限：串行不扇出，超出配置上限的按执行顺序截断并标「已跳过」
             int cap = runtime.maxRouteChildrenOrDefault();
-            List<RoutedIntent> picked = judged.size() > cap
-                    ? new ArrayList<>(judged.subList(0, cap))
-                    : judged;
             /*
-             * 业务方案开本轮计划时：第一版名单由方案候选生成，不再照抄判路由命中。
-             * 为什么必须换：判路由提示词要求「同一件事只派一位最合适的」，模型看到
-             * 「做一局井字棋」时常只点询问或只点实现；照抄命中就会出现 1/1 步只有询问
-             * （选完没有后文）或 1/1 步只有实现（询问根本不上场）。
-             * 新口径先按候选顺序写交付段（询问在前、实现在后），判路由命中落在交付段内才采用；
-             * 计划写完后按这份计划派工，不再回到判路由命中。判路由的原始命中仍留给决策块 /
-             * 停等快照，不在计划这一步改判路由结论。
+             * 本轮计划层：业务方案 + 路由后串行 + 方案开关打开，且位于可直接停等的层级。
+             * 打开后不再走「判路由命中 → 代码按候选顺序组名单」，而是让方案主一次产出
+             * 结构化计划（成员、顺序、依赖）；判路由调用直接跳过，避免两套排人逻辑打架。
              */
-            List<RoutedIntent> routed = picked;
             boolean planLayer = planAllowedAtDepth(spec, runtime, MaNestedContext.depth(),
                     SoleChainHolder.allows(), MaRoundPlanScope.current() != null);
+            List<RoutedIntent> judged = List.of();
+            List<RoutedIntent> routed;
+            List<RoutedIntent> intents;
+            List<MaPlanMember> plannedMembers = List.of();
+            List<MaPlanGate> plannedGates = List.of();
             if (planLayer) {
-                picked = SchemePlanRoster.compose(picked, candidates, userText, cap);
-            }
-            List<RoutedIntent> intents = new ArrayList<>(picked.size());
-            for (int i = 0; i < picked.size(); i++) {
-                RoutedIntent base = picked.get(i);
-                // 标题在派发前定稿：串行时时间线顺序＝执行顺序（按本轮计划最终人数重新编号）
-                intents.add(new RoutedIntent(base.candidate(), base.subQuery(), base.reason(),
-                        RouterTexts.serialRouteLine("路由后串行 ", base.candidate(), i + 1, picked.size())));
+                if (schemePlanCoordinator == null) {
+                    throw new TrialFailure("本轮计划已打开，但方案主规划器未装配，无法生成本轮计划");
+                }
+                Long modelId = answers.resolveRouterModel(parent, spec).orElse(null);
+                /*
+                 * 规划也是一次独立模型调用：思考先经 progress 直播到方案块，
+                 * 同时抄一份到本轮 TurnNotes，成功 / 停等时由既有 REASONING 落库口径带上，
+                 * 刷新后方案块的「查看思考过程」不会丢。
+                 */
+                TurnNotes planNotes = TurnNotes.current();
+                TrialProgress planProgress = progress == null || planNotes == null
+                        ? progress : new ReasoningMemo(progress, planNotes.judgeReasoning);
+                SchemePlanCoordinator.PlanOutcome planned = schemePlanCoordinator.plan(parent, spec, runtime,
+                        userText, modelUser, candidates, userId, sessionId, parentLimits, modelId, planProgress, cap);
+                plannedMembers = planned.members();
+                plannedGates = gatesOfPlan(planned.gateTargets(), plannedMembers);
+                intents = intentsOfPlan(plannedMembers, candidates, userText);
+                routed = intents;
+            } else {
+                // 1) JUDGE：严格版判路由，失败即 FAIL，绝不拿第一条候选顶上。
+                // 模型只决定选谁；真正的接力顺序用候选上的执行顺序，不用判定数组的先后
+                judged = new ArrayList<>(chooser.chooseOrdered(parent, spec, parentLimits, runtime,
+                        userText, candidates, userId, sessionId, deadlineNanos, progress));
+                judged.sort(Comparator
+                        .comparingInt((RoutedIntent item) -> {
+                            Integer order = item.candidate().route().getSortOrder();
+                            return order == null ? Integer.MAX_VALUE : order;
+                        })
+                        .thenComparing(item -> item.candidate().route().getRouteKey(),
+                                Comparator.nullsLast(String::compareTo)));
+                // 2) 上限：串行不扇出，超出配置上限的按执行顺序截断并标「已跳过」
+                List<RoutedIntent> picked = judged.size() > cap
+                        ? new ArrayList<>(judged.subList(0, cap))
+                        : judged;
+                routed = picked;
+                List<RoutedIntent> withLines = new ArrayList<>(picked.size());
+                for (int i = 0; i < picked.size(); i++) {
+                    RoutedIntent base = picked.get(i);
+                    // 标题在派发前定稿：串行时时间线顺序＝执行顺序（按本轮计划最终人数重新编号）
+                    withLines.add(new RoutedIntent(base.candidate(), base.subQuery(), base.reason(),
+                            RouterTexts.serialRouteLine("路由后串行 ", base.candidate(), i + 1, picked.size())));
+                }
+                intents = withLines;
             }
             // 超出上限的判路由命中：只记说明与停等快照，不改变本轮计划的执行顺序
             List<RoutedIntent> skipped = new ArrayList<>();
-            for (int i = cap; i < judged.size(); i++) {
-                RoutedIntent leftover = judged.get(i);
-                skipped.add(new RoutedIntent(leftover.candidate(), leftover.subQuery(), "超出串行上限",
-                        "已跳过「" + RouterTexts.childLabel(leftover.candidate().agent()) + "」：超出串行上限 "
-                                + cap));
+            if (!planLayer) {
+                for (int i = cap; i < judged.size(); i++) {
+                    RoutedIntent leftover = judged.get(i);
+                    skipped.add(new RoutedIntent(leftover.candidate(), leftover.subQuery(), "超出串行上限",
+                            "已跳过「" + RouterTexts.childLabel(leftover.candidate().agent()) + "」：超出串行上限 "
+                                    + cap));
+                }
             }
             /*
-             * 业务方案本轮计划：名单定稿后立刻生成并推第一版计划卡，随后按这份计划派工。
-             * 成员直接取计划里的候选（route_key 锁定），不从平台任意拉人；本刀单路串行，
-             * 闸门 / 并行 / 动态补人只留字段，不在这一刀伪造结果。
+             * 业务方案本轮计划：方案主计划校验通过后立刻生成并推第一版计划卡，随后按这份计划派工。
+             * 成员直接取计划里的候选（route_key 锁定），执行器不再重新排人。
              */
-            roundPlan = roundPlanTracker(spec, runtime, intents, progress);
+            roundPlan = roundPlanTracker(spec, runtime, intents, plannedMembers, plannedGates, progress);
             if (roundPlan != null) {
                 roundPlan.start();
                 MaRoundPlanScope.bind(roundPlan);
@@ -259,10 +303,16 @@ public final class RouterThenSequenceTopology {
                     roundPlan == null ? null : roundPlan.planId(),
                     roundPlan == null ? 1 : roundPlan.version())
                     : null;
-            List<ChildOutcome> outcomes = children.runFixedSequence(parent, modelUser, userText, userId, sessionId,
+            GateReworkPolicy gatePolicy = roundPlan == null ? null
+                    : (planLayer ? GateReworkPolicy.ofLocked(plannedGates, intents)
+                    : GateReworkPolicy.of(intents));
+            List<ChildOutcome> outcomes = planLayer && !plannedMembers.isEmpty()
+                    ? children.runPlanSteps(parent, modelUser, userText, userId, sessionId, deadlineNanos,
+                    childProgress, trace, ChildRunner.childAgentParent(trace, route.id()), intents,
+                    plannedMembers, runtime, pauseScope, serialLeafChoice, gatePolicy, spec)
+                    : children.runFixedSequence(parent, modelUser, userText, userId, sessionId,
                     deadlineNanos, childProgress, trace, ChildRunner.childAgentParent(trace, route.id()), intents,
-                    runtime, pauseScope, List.of(), null, serialLeafChoice,
-                    roundPlan == null ? null : GateReworkPolicy.of(intents), spec);
+                    runtime, pauseScope, List.of(), null, serialLeafChoice, gatePolicy, spec);
             // 计划收口：任一成员无结论记 FAILED，全部完成记 DONE；不把失败成员伪装成通过
             if (roundPlan != null) {
                 roundPlan.finish(outcomes);
@@ -366,24 +416,76 @@ public final class RouterThenSequenceTopology {
     }
 
     /**
-     * 生成这一层的计划跟踪器；不满足条件时返回空，执行链行为与关闭开关时完全一致。
+     * 把方案主计划成员还原成可执行意图。
      *
-     * @param spec     方案执行来源；旧 Agent 试跑为空
-     * @param runtime  已归一化配置
-     * @param intents  本轮实际要执行的成员（已按执行顺序排好）
-     * @param progress 计划 / 步骤出口
-     * @return 跟踪器；不满足条件时为空
+     * @param members    计划成员（顺序即执行顺序）
+     * @param candidates 本轮候选
+     * @param userText   用户原文（task 为空时的兜底子问）
+     * @return 与 members 同序的意图
+     * @throws TrialFailure 计划成员找不到候选（校验后不应发生）
      */
+    private static List<RoutedIntent> intentsOfPlan(List<MaPlanMember> members, List<Candidate> candidates,
+                                                    String userText) {
+        Map<String, Candidate> byKey = new LinkedHashMap<>();
+        for (Candidate candidate : candidates) {
+            String key = candidate.route() == null ? null : candidate.route().getRouteKey();
+            if (key != null && !key.isBlank()) {
+                byKey.putIfAbsent(key.trim().toLowerCase(java.util.Locale.ROOT), candidate);
+            }
+        }
+        List<RoutedIntent> intents = new ArrayList<>(members.size());
+        for (int i = 0; i < members.size(); i++) {
+            MaPlanMember member = members.get(i);
+            Candidate candidate = byKey.get(member.key().toLowerCase(java.util.Locale.ROOT));
+            if (candidate == null) {
+                throw new TrialFailure("本轮计划成员「" + member.key() + "」已不在启用候选内，无法派工");
+            }
+            String task = member.task().isBlank() ? userText : member.task();
+            intents.add(new RoutedIntent(candidate, task, "方案主本轮计划",
+                    RouterTexts.serialRouteLine("本轮计划 ", candidate, i + 1, members.size())));
+        }
+        return intents;
+    }
+
+    /**
+     * 由平台校验后的交回目标生成闸门声明。
+     *
+     * @param targets 闸门 key → 交付者 key
+     * @param members 计划成员
+     * @return 闸门声明；没有闸门时为空
+     */
+    private static List<MaPlanGate> gatesOfPlan(Map<String, String> targets, List<MaPlanMember> members) {
+        if (targets == null || targets.isEmpty()) {
+            return List.of();
+        }
+        List<MaPlanGate> gates = new ArrayList<>(targets.size());
+        for (Map.Entry<String, String> entry : targets.entrySet()) {
+            if (entry.getKey() == null || entry.getKey().isBlank()
+                    || entry.getValue() == null || entry.getValue().isBlank()) {
+                continue;
+            }
+            gates.add(new MaPlanGate(entry.getKey().trim(), entry.getValue().trim(),
+                    SchemePlanRoster.DEFAULT_GATE_REWORK_ROUNDS, MaPlanGate.ON_EXHAUST_STOP));
+        }
+        return List.copyOf(gates);
+    }
+
     private static SchemeRoundPlanTracker roundPlanTracker(MaRunSpec spec, AgentRuntimeConfig runtime,
-                                                           List<RoutedIntent> intents, TrialProgress progress) {
+                                                           List<RoutedIntent> intents,
+                                                           List<MaPlanMember> plannedMembers,
+                                                           List<MaPlanGate> plannedGates,
+                                                           TrialProgress progress) {
         int depth = MaNestedContext.depth();
         if (!planAllowedAtDepth(spec, runtime, depth, SoleChainHolder.allows(),
                 MaRoundPlanScope.current() != null)) {
             return null;
         }
-        SchemeRoundPlanTracker tracker = SchemeRoundPlanTracker.start(spec.maId(), depth,
-                MaNestedContext.parentKey(), MaRoundPlanTurn.current(), intents,
-                SchemePlanRoster.gatesOf(intents), progress);
+        // 方案主已产出合法计划：直接锁定这份成员 / 依赖 / 闸门，不再从 intents 反推
+        SchemeRoundPlanTracker tracker = plannedMembers != null && !plannedMembers.isEmpty()
+                ? SchemeRoundPlanTracker.startPlanned(spec.maId(), depth, MaNestedContext.parentKey(),
+                MaRoundPlanTurn.current(), plannedMembers, plannedGates, progress)
+                : SchemeRoundPlanTracker.start(spec.maId(), depth, MaNestedContext.parentKey(),
+                MaRoundPlanTurn.current(), intents, SchemePlanRoster.gatesOf(intents), progress);
         // 主及时纠错在本轮计划生成时锁定：运行中途改方案配置不影响这一轮
         return tracker == null ? null : tracker.mainCorrection(runtime.maTimelyCorrectionOn());
     }

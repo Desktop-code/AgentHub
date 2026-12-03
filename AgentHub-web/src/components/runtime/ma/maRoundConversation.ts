@@ -197,11 +197,12 @@ interface MainNoteEvent {
 /**
  * 补课 / 复检的机械路由行特征。
  *
- * <p>只认方案主交回时生成的两句：「未通过检查，交回 X」与「修复完成，交给 Y 复检」。
+ * <p>认三种机械行：「未通过检查，交回 X」「修复完成，交给 Y 复检」「重新检查 · Y」。
  * 普通成员路由行（「路由到 …」「路由后串行 …」）不会命中，因此不会把同一位成员的
- * 结论路由行误切成第二次上场。
+ * 结论路由行误切成第二次上场。缺结论停等后用户点「让检查重新检查」时，后端会补一行
+ * 「重新检查 · Y」；它和上一轮的交回 / 复检一样，表示该成员开始了新访次。
  */
-const GATE_HANDOFF_LINE = /(交回|复检)/
+const GATE_HANDOFF_LINE = /(交回|复检|重新检查)/
 
 /**
  * 固定机器人形象：未配置头像时与对话页其它参与者同一套兜底。
@@ -359,6 +360,12 @@ function memberStatusOf(
   plan: TrialPlanView,
   turn: ChatTurn
 ): 'running' | 'done' | 'error' | 'cancelled' {
+  /*
+   * 本轮已经收口（status 不再是 streaming）时，任何成员都不能再算进行中。
+   * 计划光标可能因为失败 / 超时没来得及发出新的 plan 帧而留在 RUNNING，
+   * 只看光标会让头像一直转，而输入框早已可发下一条——两处运行态必须同源。
+   */
+  const roundOver = turn.status !== 'streaming'
   if (bucket.closed === 'failed') {
     return 'error'
   }
@@ -385,14 +392,17 @@ function memberStatusOf(
         return 'done'
       }
       if (cursor.state !== 'PENDING') {
-        return 'running'
+        return roundOver ? (turn.status === 'error' ? 'error' : 'done') : 'running'
       }
     }
   }
   if (plan.state === 'DONE') {
     return 'done'
   }
-  // 整轮被中断：计划已收成已结束，未上场成员也不能再按「进行中」转圈
+  // 整轮失败 / 被中断：计划已收成终态，未上场成员也不能再按「进行中」转圈
+  if (plan.state === 'FAILED') {
+    return 'error'
+  }
   if (plan.state === 'CANCELLED') {
     return 'done'
   }
@@ -799,7 +809,8 @@ function handoffMessageOf(
   mainName: string,
   part: string,
   text: string,
-  lookOf?: (name: string) => ExpertLookView
+  lookOf?: (name: string) => ExpertLookView,
+  steps: ProcessStep[] = []
 ): MaRoundMessage {
   return {
     key: `ma-handoff:${planId}:${part}`,
@@ -813,7 +824,8 @@ function handoffMessageOf(
       title: mainName,
       roleLabel: '方案',
       lines: [],
-      steps: [],
+      // 方案主规划 / 判定过程挂在开场交接下方；空时保持原样，不画空思考框
+      steps,
       answer: text,
       errors: [],
       files: [],
@@ -894,6 +906,15 @@ function handoffTextOf(
   }
   const reply = (previous.choice?.reply || '').trim()
   const tail = reply ? `（${reply}）` : ''
+  /*
+   * 上一位已经失败 / 中止：不能再写「已完成」。
+   * 现口径允许「有产物但终答失败仍往下交」（部分失败继续），但交接句必须写明未完成与原因，
+   * 不能让同一屏出现「模型调用失败」的卡和「已完成，交给…」的交接。
+   */
+  const failure = (previous.card.errors || []).map((item) => (item || '').trim()).find((item) => !!item)
+  if (failure) {
+    return `${previous.title}未完成（${failure}），交给${next.title}`
+  }
   // 有选项说明上一位是在等用户确认，用「已确认」；否则按普通完成处理
   const done = previous.choice ? '已确认' : '已完成'
   return `${previous.title}${done}${tail}，交给${next.title}`
@@ -1032,6 +1053,20 @@ export function buildMaRoundConversation(input: MaRoundConversationInput): MaRou
   let pendingMain: MainNoteEvent | undefined
   /** 本轮计划收口；同一轮只留最后一张，且必须对得上当前计划 */
   let closing: RoundClosing | undefined
+  /**
+   * 方案主自己的过程块（规划 / 分流判定）。
+   *
+   * <p>只归方案头卡：入口交出后、第一位成员上场前，无成员归属的 reasoning / tool
+   * 都是方案主这一层的思考；不能丢，也不能并进成员卡。
+   */
+  const schemeBlocks: AssistantBlock[] = []
+  /**
+   * 是否已经进入方案层。
+   *
+   * <p>正常入口轮要等方案身份行到达才打开；直接对方案开跑时入口身份就是方案自己，
+   * 时间线里没有独立的方案身份行，从一开始就归方案主。
+   */
+  let schemeOpen = entryIsOwnScheme(turn, plan, schemeName)
 
   /**
    * 把访次登记进事件顺序。
@@ -1128,9 +1163,9 @@ export function buildMaRoundConversation(input: MaRoundConversationInput): MaRou
       continue
     }
     /*
-     * 方案主自己的判定过程不挂成员卡：方案头只呈现身份、名单进度与开场交接。
-     * 入口判定过程归入口段，不在这里收编；没有成员归属的过程块走下面的兜底，
-     * 不会凭空造成员消息，也不会把整段直播让成空白。
+     * 方案主自己的判定过程不挂成员卡：方案头只呈现身份、名单进度、开场交接与规划思考。
+     * 入口判定过程归入口段，不在这里收编；方案层内没有成员归属的过程块见下面的
+     * schemeBlocks 分支，不会凭空造成员消息，也不会把整段直播让成空白。
      */
     /*
      * 主及时纠错的短交接：后端用一个独立的参与者类型（scheme-main）推出「短句 + 判定思考」。
@@ -1163,6 +1198,14 @@ export function buildMaRoundConversation(input: MaRoundConversationInput): MaRou
       continue
     }
     pendingMain = undefined
+    /*
+     * 方案身份行到达即打开方案层：此后无成员归属的思考归方案主。
+     * 用 participantKind 判定而不是正文，回放里方案身份帧不带「路由到」也能认出来。
+     */
+    const blockParticipantName = (block.participantName || '').trim()
+    if ((block.participantKind || '') === 'scheme' && !memberTitles.has(blockParticipantName)) {
+      schemeOpen = true
+    }
     if (block.kind === 'route') {
       const routeText = (block.text || '').trim()
       /*
@@ -1196,6 +1239,8 @@ export function buildMaRoundConversation(input: MaRoundConversationInput): MaRou
           owner = handoffTarget
           currentVisit = visit
           lastVisit = visit
+          // 成员已上场：后续无主过程块不能再当成方案主规划思考
+          schemeOpen = false
         }
         continue
       }
@@ -1218,6 +1263,8 @@ export function buildMaRoundConversation(input: MaRoundConversationInput): MaRou
         }
         currentVisit = hit
         lastVisit = hit
+        // 成员的派工路由已到：方案主规划段结束
+        schemeOpen = false
       }
       continue
     }
@@ -1229,6 +1276,15 @@ export function buildMaRoundConversation(input: MaRoundConversationInput): MaRou
      */
     const bucket = (name ? lastVisitOf(name) : undefined) || visitOfParticipantId(block.participantId || '')
     if (!bucket) {
+      /*
+       * 方案层过程块：回放里思考事件没有参与者身份，直播里方案主的过程块署名是方案名，
+       * 都归不到成员访次。这些是方案主自己的规划 / 判定推理，必须挂回方案头卡；
+       * 入口层的推理不在此列（入口段单独投影，schemeOpen 在方案身份行到达前是 false）。
+       */
+      if (schemeOpen && (block.kind === 'reasoning' || block.kind === 'tool')) {
+        schemeBlocks.push(block)
+        continue
+      }
       // 无主错误不凭空造成员卡：挂到最近一位已经上场的成员；一位都没有时留给方案主说明
       if (block.kind === 'error') {
         const text = (block.text || '').trim()
@@ -1246,6 +1302,8 @@ export function buildMaRoundConversation(input: MaRoundConversationInput): MaRou
       continue
     }
     currentVisit = bucket
+    // 已经认出成员：其后的过程块都归成员，方案主规划段到此结束
+    schemeOpen = false
     // 第一次真正说话就登记访次：顺序由块到达时间决定，不能只靠计划步骤号补位
     ensure(bucket)
     if (block.participantId && !bucket.participantId) {
@@ -1349,7 +1407,9 @@ export function buildMaRoundConversation(input: MaRoundConversationInput): MaRou
       mainName,
       'open',
       openingText,
-      input.lookOf
+      input.lookOf,
+      // 规划思考与短交接同卡：先出可折叠的思考，再出「先交给 X」
+      simpleProcessSteps(schemeBlocks)
     )
     // 方案头标记：名单进度挂在它的名字下面（不是上方另起一行）
     opening.head = true

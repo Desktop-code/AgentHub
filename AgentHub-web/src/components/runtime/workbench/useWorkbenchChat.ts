@@ -74,6 +74,7 @@ import {
   parsePlan,
   parseStep,
   resumeTurnOpen,
+  retractAssistantText,
   stoppedClosure,
   turnProgressing,
   turnStillWaitingChoice,
@@ -1880,6 +1881,19 @@ export function useWorkbenchChat(pageActive: Ref<boolean>) {
           live.phase = 'answering'
         }
         appendText(live, 'assistant', text, state.activeParticipantId, state.activeParticipantName)
+        touchSnapshot()
+      },
+      /**
+       * 撤回刚流出去的中途说明：先把它从正文块尾部摘掉。
+       *
+       * <p>不在这里补思考：后端紧接着会下发同一段 reasoning 增量，补两次会重影。
+       * 撤回后仍调用 touchSnapshot，刷新时内存快照已经是修正过的正文。
+       */
+      onAssistantRetract: (text) => {
+        if (halted.value) {
+          return
+        }
+        retractAssistantText(live, text, state.activeParticipantId, state.activeParticipantName)
         touchSnapshot()
       },
       onDone: (payload) => {

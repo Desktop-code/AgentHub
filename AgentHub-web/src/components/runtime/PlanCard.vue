@@ -31,6 +31,10 @@
             >
               {{ roleBySeq.get(step.seq) }}
             </span>
+            <span v-if="parallelSeqs.has(step.seq)" class="plan-flow is-parallel">可并行</span>
+            <span v-else-if="dependsBySeq.get(step.seq)" class="plan-flow is-wait">
+              等待：{{ dependsBySeq.get(step.seq) }}
+            </span>
           </span>
           <span v-if="step.detail" class="plan-detail">{{ step.detail }}</span>
         </span>
@@ -79,6 +83,44 @@ const roleBySeq = computed(() => {
     }
   })
   return map
+})
+
+/**
+ * 步骤序号 → 前置成员展示名。
+ *
+ * <p>只用于计划卡提示「这一位要等谁」；依赖 key 已在后端校验为本计划内候选，
+ * 这里找不到展示名时直接回落 key，不改计划顺序，也不推断新的依赖。
+ */
+const dependsBySeq = computed(() => {
+  const titleByKey = new Map<string, string>()
+  ;(props.plan.members || []).forEach((member) => {
+    titleByKey.set(member.key, (member.title || member.key || '').trim())
+  })
+  const map = new Map<number, string>()
+  ;(props.plan.members || []).forEach((member, index) => {
+    const deps = member.dependsOn || []
+    if (deps.length > 0) {
+      map.set(index + 1, deps.map((key) => titleByKey.get(key) || key).join('、'))
+    }
+  })
+  return map
+})
+
+/**
+ * 可以同批开跑的步骤序号。
+ *
+ * <p>口径与执行器一致：同一批里两位以上无依赖的执行成员才标「可并行」；
+ * 单线计划、闸门和询问者都不标，避免把「能等」误画成「在并行」。
+ */
+const parallelSeqs = computed(() => {
+  const ready: number[] = []
+  ;(props.plan.members || []).forEach((member, index) => {
+    const role = (member.role || '').toUpperCase()
+    if (role === 'WORK' && (member.dependsOn || []).length === 0) {
+      ready.push(index + 1)
+    }
+  })
+  return new Set(ready.length > 1 ? ready : [])
 })
 
 /**
@@ -221,6 +263,34 @@ function isPlanCurrentStep(plan: TrialPlanView, seq: number): boolean {
 .plan-role.is-gate {
   color: #b45309;
   background: rgba(245, 158, 11, 0.14);
+}
+
+/*
+ * 依赖 / 并行提示：与角色标签同排但更轻，避免计划卡变成流程图。
+ * 可并行用主色虚边，等待用灰色，刷新回放沿用同一份计划字段。
+ */
+.plan-flow {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 6px;
+  color: #6b7280;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 17px;
+  vertical-align: 1px;
+  background: rgba(107, 114, 128, 0.1);
+  border-radius: 9px;
+}
+
+.plan-flow.is-parallel {
+  color: var(--ah-primary, #635bff);
+  background: rgba(99, 91, 255, 0.08);
+  border: 1px dashed rgba(99, 91, 255, 0.35);
+}
+
+.plan-flow.is-wait {
+  color: #6b7280;
+  background: rgba(107, 114, 128, 0.08);
 }
 
 .plan-detail {

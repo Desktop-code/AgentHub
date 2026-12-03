@@ -11,7 +11,13 @@ import com.agenthub.runtime.application.PlanTrialExecutor;
 import com.agenthub.runtime.application.TrialBindingLoader;
 import com.agenthub.runtime.application.TrialMemoryCoordinator;
 import com.agenthub.runtime.domain.model.MaRunSpec;
+import com.agenthub.runtime.domain.model.PlanState;
+import com.agenthub.runtime.domain.model.PlanStep;
+import com.agenthub.runtime.domain.model.PlanView;
+import com.agenthub.runtime.domain.model.StepState;
+import com.agenthub.runtime.domain.model.StepView;
 import com.agenthub.runtime.domain.model.TrialTurn;
+import com.agenthub.runtime.domain.service.TrialProgress;
 import com.agenthub.runtime.infra.agentscope.ReActTrialExecutor;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -24,6 +30,7 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -133,6 +140,42 @@ class MaTargetDelegationTest {
     }
 
     /**
+     * 目标方案的本轮计划 / 步骤必须转发到外层直播出口。
+     *
+     * <p>为什么必须锁：内层方案的计划帧只走 {@code MaRoundPlanJournal} 落库，实时画面全看
+     * 这一路。包装器漏转发时，入口卡之后不出本轮方案段、正在跑的成员卡也消失，
+     * 而刷新回放（读落库事件）却完整——正是「直播丢段、回放却有」。
+     * 断言同一份视图对象原样到达即可，不在这里重测计划内容。
+     */
+    @Test
+    void maTargetPlanFramesReachOuterProgress() {
+        MaRunSpec target = maSpec(77L, "游戏研发团队");
+        Candidate hit = new Candidate(route("game_team"), shell("游戏研发团队", "game_team"), target);
+        RoutedIntent intent = new RoutedIntent(hit, "加点落子声音", "接着上一轮游戏继续");
+        PlanView plan = new PlanView("ma-plan-1", PlanState.EXECUTING,
+                List.of(new PlanStep(1, "游戏实现", "角色：执行")), null);
+        StepView step = new StepView(1, "游戏实现", StepState.RUNNING, "开始实现",
+                "ma-plan-1", "game_impl", 1, "dispatch-1");
+        when(maTargets.run(any(), any(), anyString(), anyString(), anyLong(), anyLong(), anyLong(), any()))
+                .thenAnswer(invocation -> {
+                    // 内层方案实际就是从包装器上推计划 / 步骤；这里只模拟这一步
+                    TrialProgress nested = invocation.getArgument(7);
+                    nested.plan(plan);
+                    nested.step(step);
+                    return new MaTargetRunner.MaTargetResult(turn("游戏实现完成"), List.of());
+                });
+        PlanFrameSpy outer = new PlanFrameSpy();
+
+        runner.runOneChild(parent(), intent, "加点落子声音", "加点落子声音",
+                7L, 55L, DEADLINE, outer, null, null, false, false, Thread.currentThread(), null);
+
+        assertEquals(1, outer.plans.size());
+        assertSame(plan, outer.plans.get(0));
+        assertEquals(1, outer.steps.size());
+        assertSame(step, outer.steps.get(0));
+    }
+
+    /**
      * 串行交接进方案：拼好的「子问 + 前置结论」要成为目标方案的用户问题，不能只把原问传进去。
      */    @Test
     void serialHandoffReachesMaTargetAsUserText() {
@@ -175,6 +218,48 @@ class MaTargetDelegationTest {
         assertEquals("after_sale", outcomes.get(0).key());
         assertEquals("logistics", outcomes.get(1).key());
         assertFalse(MaNestedContext.inside());
+    }
+
+    /** 只记计划 / 步骤帧的直播出口：验证包装器没有吞掉内层方案的计划增量。 */
+    private static final class PlanFrameSpy implements TrialProgress {
+
+        private final List<PlanView> plans = new ArrayList<>();
+        private final List<StepView> steps = new ArrayList<>();
+
+        @Override
+        public void phase(String phase) {
+            // 本用例只关心计划帧
+        }
+
+        @Override
+        public void route(String summary) {
+            // 本用例只关心计划帧
+        }
+
+        @Override
+        public void reasoning(String delta) {
+            // 本用例只关心计划帧
+        }
+
+        @Override
+        public void tool(String name, String arguments, String result, boolean success) {
+            // 本用例只关心计划帧
+        }
+
+        @Override
+        public void assistant(String delta) {
+            // 本用例只关心计划帧，正文出口留空
+        }
+
+        @Override
+        public void plan(PlanView plan) {
+            plans.add(plan);
+        }
+
+        @Override
+        public void step(StepView step) {
+            steps.add(step);
+        }
     }
 
     /** 造编排根：只需 id / 名称供日志与子挂点使用。 */

@@ -11,7 +11,8 @@ import assert from 'node:assert/strict'
 import { assistantTurn } from '../src/components/runtime/trialMessages.ts'
 import type { ChatTurn, TrialPlanView } from '../src/types/runtime.ts'
 import { entryDispatchTargetOf } from '../src/components/runtime/ma/maEntryIdentity.ts'
-import { buildMaEntrySegment } from '../src/components/runtime/ma/maEntrySegment.ts'
+import { buildMaEntrySegment, withEntryGateInsights } from '../src/components/runtime/ma/maEntrySegment.ts'
+import type { ParticipantCard } from '../src/components/runtime/workbench/workbenchParticipantFeed.ts'
 
 /** 工作台从智能网关发出时，轮上带的入口身份（id 指向入口方案，不是本轮方案） */
 const ENTRY_ID = 'gw-ma-3'
@@ -66,7 +67,7 @@ test('分发行先到：不等方案身份帧就出入口卡', () => {
   assert.ok(segment)
   assert.equal(segment?.title, '智能网关')
   assert.equal(segment?.target, '游戏研发团队')
-  // 入口卡只有一句分发，没有思考 / 工具 / 选项
+  // 基础投影只有一句分发；思考 / 失败由 withEntryGateInsights 从消息流并回
   assert.deepEqual(segment?.card.lines, ['交给游戏研发团队'])
   assert.equal(segment?.card.steps.length, 0)
 })
@@ -146,4 +147,39 @@ test('方案自入口（MA 调试页 / 指定方案直进）仍没有入口段',
   turn.entryParticipantId = 'gw-ma-9'
   turn.entryParticipantName = '小游戏研发'
   assert.equal(buildMaEntrySegment({ turn, plan }), undefined)
+})
+
+test('入口分发卡并回消息流入口卡的思考与失败：不能只剩一句交给', () => {
+  const turn = entryTurn([
+    {
+      kind: 'route',
+      text: '路由到 游戏研发团队（game_team）',
+      participantKind: 'gateway',
+      participantDepth: 0
+    }
+  ])
+  const segment = buildMaEntrySegment({ turn, plan: schemePlan() })
+  assert.ok(segment)
+  // 消息流投影里同一张入口卡：带判定思考与派工前的失败说明
+  const gate: ParticipantCard = {
+    key: 'gateway-智能网关',
+    kind: 'gateway',
+    title: '智能网关',
+    lines: ['交给游戏研发团队'],
+    steps: [{ type: 'reasoning', title: '推理', text: '先判断用户要做五子棋，交给游戏研发团队' }],
+    answer: '',
+    errors: ['方案主规划缺少内置 Skill「协调规划」，请执行 sql/data-init-agent.sql 后重试'],
+    files: [],
+    pending: false
+  }
+
+  const merged = withEntryGateInsights(segment!.card, [gate])
+
+  // 内容框仍只写分发句：思考进折叠，失败留在同一张入口卡上
+  assert.deepEqual(merged.lines, ['交给游戏研发团队'])
+  assert.equal(merged.steps[0]?.text, '先判断用户要做五子棋，交给游戏研发团队')
+  assert.equal(merged.errors.length, 1)
+  assert.ok(merged.errors[0].includes('协调规划'))
+  // 没有消息流入口卡时保持原样，不凭空白造思考
+  assert.equal(withEntryGateInsights(segment!.card, []), segment!.card)
 })

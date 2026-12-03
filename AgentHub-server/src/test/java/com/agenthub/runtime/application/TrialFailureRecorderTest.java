@@ -1,0 +1,262 @@
+package com.agenthub.runtime.application;
+
+import com.agenthub.runtime.domain.model.EventType;
+import com.agenthub.runtime.domain.model.GeneratedFile;
+import com.agenthub.runtime.domain.model.ParticipantView;
+import com.agenthub.runtime.domain.model.PlanState;
+import com.agenthub.runtime.domain.model.PlanView;
+import com.agenthub.runtime.domain.model.RunEvent;
+import com.agenthub.runtime.domain.repository.RunEventRepository;
+import com.agenthub.runtime.domain.service.GeneratedFileMarker;
+import com.agenthub.runtime.domain.service.ParticipantJson;
+import com.agenthub.runtime.domain.service.TrialTexts;
+import com.agenthub.runtime.infra.agentscope.TrialProperties;
+import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * 失败补写窄测。所属域：runtime（会话运行）。
+ *
+ * <p>覆盖用户手测暴露的链路：方案主规划失败时，入口块（思考 + 交接正文）与方案失败块
+ * 已经推给页面，但库里只剩一条 ERROR；刷新后中栏停在入口卡上。
+ * 本类断言补写只搬运快照、不重复已落的计划帧与用户事件、不吞掉取消路径。
+ */
+class TrialFailureRecorderTest {
+
+    private static final long SESSION_ID = 7L;
+
+    /**
+     * 失败时应把入口与方案的过程按原顺序补落库，已落库的 USER / PLAN 不重复。
+     */
+    @Test
+    void persistsEntryAndSchemeSnapshotOnFailure() {
+        TrialLiveBuffer live = new TrialLiveBuffer();
+        live.begin(SESSION_ID, 1, "做个五子棋");
+        TrialLiveBuffer.Recorder recorder = live.recorder(SESSION_ID);
+        // 入口：先思考，再出「交给游戏研发团队」
+        recorder.beginParticipant(ParticipantView.gateway("gw-3", "智能网关"));
+        recorder.reasoning("先判断这是要做小游戏，交给游戏研发团队");
+        recorder.route("交给游戏研发团队");
+        // 方案：开跑前先出块，规划失败后收成 FAILED
+        ParticipantView scheme = ParticipantView.scheme("ma-9", "游戏研发团队", "game_team", 1);
+        recorder.beginParticipant(scheme);
+        recorder.route("本轮计划：先问实现语言");
+        // 直播里也有计划卡；库里已经由计划旁路落过一条，补写时不能再写第二份
+        recorder.plan(new PlanView("snapshot-plan", PlanState.EXECUTING, List.of()));
+        recorder.endParticipant(scheme, "failed", "方案主规划缺少内置 Skill「协调规划」");
+
+        FakeRunEventRepository repository = new FakeRunEventRepository();
+        repository.seed(1, EventType.USER, "做个五子棋", "做个五子棋");
+        repository.seed(2, EventType.PLAN, "计划执行中", "{\"planId\":\"p1\"}");
+        TrialEventWriter writer = new TrialEventWriter(repository, new TrialProperties());
+        TrialFailureRecorder failure = new TrialFailureRecorder(live, repository, writer);
+        List<RunEvent> written = new ArrayList<>(repository.rows);
+
+        int next = failure.persistPartial(SESSION_ID, written);
+
+        // 6 条快照过程按原顺序补写：入口身份 / 思考 / 交接 / 方案身份 / 分流 / 方案失败终态
+        assertEquals(8, repository.rows.size(), "只补写快照里的过程，不重复用户与计划帧");
+        assertEquals(9, next, "序号应连续推进");
+        assertEquals(
+                List.of("participant", "reasoning", "route", "participant", "route", "participant"),
+                repository.rows.subList(2, 8).stream().map(RunEvent::getEventType).toList());
+        assertEquals(1, repository.rows.stream().filter(row -> "plan".equals(row.getEventType())).count(),
+                "计划帧已由旁路落库，不能再写第二份；实际 " + repository.rows.stream().map(RunEvent::getEventType).toList());
+        assertEquals(1, repository.rows.stream().filter(row -> "user".equals(row.getEventType())).count());
+        // 方案失败终态必须带说明，刷新后能看出这一轮为什么停
+        String failedPayload = repository.rows.get(7).getContentText();
+        assertTrue(failedPayload.contains("\"state\":\"failed\""), failedPayload);
+        assertTrue(failedPayload.contains("协调规划"), failedPayload);
+        assertFalse(repository.rows.stream().anyMatch(row -> "error".equals(row.getEventType())),
+                "ERROR 只由调用方 fail() 统一写一条");
+    }
+
+    /**
+     * 续跑失败：已完成的成员回合不能重复，被打断成员的产物与失败终态必须补上。
+     *
+     * <p>手测现场：设计者已写完规则稿并落库，游戏实现写完文件后收终答空闲超时。
+     * 续跑入口只写得到设计者的回合，实现者的 begin / 工具 / 文件 / 失败终态只在快照里。
+     * 补写若按「类型 + 正文 + 摘要」去重，会把设计者的思考 / 工具 / 长正文再写一遍；
+     * 这里锁住：设计者各一条，实现者的文件与失败终态在 ERROR 之前补上。
+     */
+    @Test
+    void resumeFailureKeepsInterruptedMemberAndDoesNotRepeatCompletedTurn() {
+        ParticipantView design = ParticipantView.agent(
+                "p-1-game_team-game_play_design", "游戏玩法设计", "game_play_design", 1);
+        ParticipantView implement = ParticipantView.agent(
+                "p-1-game_team-game_implement", "游戏实现", "game_implement", 1);
+        // 长正文必须超过摘要截断长度，旧去重键才会暴露「摘要不同」的问题
+        String designAnswer = "交付了 HTML 单页五子棋规则稿：" + "规则".repeat(400);
+        String designRoute = "路由到 游戏玩法设计";
+        String designReason = "先写规则稿，再交给实现";
+        String designToolLine = TrialTexts.toolDisplay("workspaceWriteFile", "{\"path\":\"rules.html\"}");
+        GeneratedFile designFile = new GeneratedFile("rules.html", 100, design.id(), design.name());
+
+        FakeRunEventRepository repository = new FakeRunEventRepository();
+        repository.seed(1, EventType.USER, "做个五子棋小游戏", "做个五子棋小游戏");
+        // 续跑入口已经写过的设计者回合：summary 口径与快照不同
+        repository.seed(6, EventType.PARTICIPANT, design.name(), ParticipantJson.payload(design, true));
+        repository.seed(7, EventType.ROUTE, null, designRoute);
+        repository.seed(8, EventType.REASONING, null, designReason);
+        repository.seed(9, EventType.TOOL, designToolLine, designToolLine + "\n\n写入成功");
+        repository.seed(10, EventType.ASSISTANT, designAnswer, designAnswer);
+        repository.seed(11, EventType.FILE, designFile.fileName() + "（" + designFile.humanSize() + "）",
+                filePayload(designFile));
+        List<RunEvent> written = new ArrayList<>(repository.rows);
+
+        TrialLiveBuffer live = new TrialLiveBuffer();
+        live.beginAt(SESSION_ID, 12);
+        TrialLiveBuffer.Recorder recorder = live.recorder(SESSION_ID);
+        // 设计者：快照里也有同一回合，补写时必须跳过，不能重复
+        recorder.beginParticipant(design);
+        recorder.route(designRoute);
+        recorder.reasoning(designReason);
+        recorder.tool("workspaceWriteFile", "{\"path\":\"rules.html\"}", "写入成功", true);
+        recorder.assistant(designAnswer);
+        recorder.file(designFile);
+        recorder.endParticipant(design, "done", "");
+        // 实现者：文件已写，收终答时空闲超时；这些只在快照里
+        recorder.beginParticipant(implement);
+        recorder.route("路由到 游戏实现");
+        recorder.tool("workspaceWriteFile", "{\"path\":\"gobang.html\"}", "写入成功", true);
+        GeneratedFile implFile = new GeneratedFile("gobang.html", 2048, implement.id(), implement.name());
+        recorder.file(implFile);
+        recorder.endParticipant(implement, "failed", "模型流式响应超时");
+
+        TrialEventWriter writer = new TrialEventWriter(repository, new TrialProperties());
+        TrialFailureRecorder failure = new TrialFailureRecorder(live, repository, writer);
+        int next = failure.persistPartial(SESSION_ID, written);
+
+        // 设计者回合一条都不重复
+        assertEquals(1, countType(repository.rows, EventType.ROUTE, designRoute), "路由不能重复");
+        assertEquals(1, countType(repository.rows, EventType.REASONING, designReason), "思考不能重复");
+        assertEquals(1, countType(repository.rows, EventType.ASSISTANT, designAnswer), "长终答不能重复");
+        assertEquals(1, countType(repository.rows, EventType.TOOL, designToolLine + "\n\n写入成功"),
+                "工具调用不能重复");
+        assertEquals(1, countType(repository.rows, EventType.FILE, filePayload(designFile)),
+                "设计者产物不能重复");
+        // 实现者的产物与失败终态必须补上，且排在设计者之后、ERROR 之前
+        assertEquals(1, countType(repository.rows, EventType.FILE, filePayload(implFile)),
+                "被打断成员已写入的产物必须保留");
+        RunEvent implEnd = repository.rows.stream()
+                .filter(row -> EventType.PARTICIPANT.code().equals(row.getEventType()))
+                .filter(row -> row.getContentText() != null && row.getContentText().contains(implement.id()))
+                .reduce((first, second) -> second)
+                .orElseThrow();
+        assertTrue(implEnd.getContentText().contains("\"state\":\"failed\""), implEnd.getContentText());
+        assertTrue(implEnd.getContentText().contains("模型流式响应超时"), implEnd.getContentText());
+        assertFalse(repository.rows.stream().anyMatch(row -> EventType.ERROR.code().equals(row.getEventType())),
+                "ERROR 仍由调用方 fail() 统一写一条");
+        assertEquals(18, next, "跳过的重复事件不占序号，新事件从 12 连续排到 17");
+    }
+
+    /**
+     * 用户已停止时走取消封口，本类不再补写，避免同一段过程出现两份。
+     */
+    @Test
+    void skipsWhenCancelled() {
+        TrialLiveBuffer live = new TrialLiveBuffer();
+        live.begin(SESSION_ID, 1, "做个五子棋");
+        live.recorder(SESSION_ID).reasoning("已经开始思考");
+        live.sealCancelled(SESSION_ID);
+
+        FakeRunEventRepository repository = new FakeRunEventRepository();
+        repository.seed(1, EventType.USER, "做个五子棋", "做个五子棋");
+        TrialFailureRecorder failure = new TrialFailureRecorder(live, repository,
+                new TrialEventWriter(repository, new TrialProperties()));
+
+        int next = failure.persistPartial(SESSION_ID, new ArrayList<>(repository.rows));
+
+        assertEquals(2, next);
+        assertEquals(1, repository.rows.size(), "取消路径不补写");
+    }
+
+    /**
+     * 没有内存快照（窄测 / 未镜像）时只返回下一序号，不报错。
+     */
+    @Test
+    void noSnapshotIsNoop() {
+        TrialLiveBuffer live = new TrialLiveBuffer();
+        FakeRunEventRepository repository = new FakeRunEventRepository();
+        repository.seed(1, EventType.USER, "你好", "你好");
+        TrialFailureRecorder failure = new TrialFailureRecorder(live, repository,
+                new TrialEventWriter(repository, new TrialProperties()));
+
+        int next = failure.persistPartial(SESSION_ID, new ArrayList<>(repository.rows));
+
+        assertEquals(2, next);
+        assertEquals(1, repository.rows.size());
+    }
+
+    /** @return 指定类型与正文在已落库事件里的条数 */
+    private static long countType(List<RunEvent> rows, EventType type, String content) {
+        return rows.stream()
+                .filter(row -> type.code().equals(row.getEventType()))
+                .filter(row -> content.equals(row.getContentText()))
+                .count();
+    }
+
+    /** @return 文件事件正文；与落库 / 快照共用同一份字段形状 */
+    private static String filePayload(GeneratedFile file) {
+        return GeneratedFileMarker.payload(file.fileName(), file.size(),
+                file.participantId(), file.participantName());
+    }
+
+    /** 内存仓储：按 seq 自增插入，够窄测断言补写顺序与去重。 */
+    private static final class FakeRunEventRepository implements RunEventRepository {
+
+        private final List<RunEvent> rows = new ArrayList<>();
+
+        /** 预置一条已落库事件；id 用 seq 代替，窄测不关心真实主键。 */
+        private void seed(int seq, EventType type, String summary, String content) {
+            RunEvent event = new RunEvent();
+            event.setId((long) seq);
+            event.setSessionId(SESSION_ID);
+            event.setSeq(seq);
+            event.setEventType(type.code());
+            event.setSummary(summary);
+            event.setContentText(content);
+            rows.add(event);
+        }
+
+        @Override
+        public List<RunEvent> listBySessionId(Long sessionId) {
+            return List.copyOf(rows);
+        }
+
+        @Override
+        public List<RunEvent> listSummariesBySessionId(Long sessionId) {
+            return List.of();
+        }
+
+        @Override
+        public List<RunEvent> listClosureMarks(Collection<Long> sessionIds) {
+            return List.of();
+        }
+
+        @Override
+        public int nextSeq(Long sessionId) {
+            return rows.stream().mapToInt(RunEvent::getSeq).max().orElse(0) + 1;
+        }
+
+        @Override
+        public Long insert(RunEvent event) {
+            long id = rows.size() + 1L;
+            event.setId(id);
+            rows.add(event);
+            return id;
+        }
+
+        @Override
+        public void deleteBySessionId(Long sessionId) {
+            rows.clear();
+        }
+    }
+}

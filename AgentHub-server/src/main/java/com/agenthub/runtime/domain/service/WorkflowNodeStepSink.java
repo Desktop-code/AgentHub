@@ -53,6 +53,23 @@ public interface WorkflowNodeStepSink {
     void assistant(String nodeCode, String delta);
 
     /**
+     * 从节点正在流出的正文末尾撤回一段。
+     *
+     * <p>为什么需要：带工具的 ReAct 节点现在会边生成边推正文，随后若又调用工具，
+     * 这段已展示的字其实是「工具前说明」，必须从正文尾部摘掉、改记思考；
+     * 否则节点直播里会先冒出一段说明、节点完成时又被库里终答整段盖掉。
+     *
+     * <p>实现方只按尾部完全一致删除，不做前缀模糊清洗；对不上就保持原样。
+     * 默认空实现，供只关心思考 / 工具的落点跳过。
+     *
+     * @param nodeCode 节点编码
+     * @param text     需要撤回的文本；调用方保证与已追加的增量拼接一致
+     */
+    default void retractAssistant(String nodeCode, String text) {
+        // 默认忽略：不展示正文的实现无需处理
+    }
+
+    /**
      * 节点写出了一个工作区文件。
      *
      * @param nodeCode 节点编码

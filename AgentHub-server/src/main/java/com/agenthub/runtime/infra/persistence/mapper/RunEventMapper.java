@@ -33,4 +33,19 @@ public interface RunEventMapper extends BaseMapper<RunEventEntity> {
             </script>
             """)
     List<RunEventEntity> listClosureMarks(@Param("ids") List<Long> ids);
+
+    /**
+     * 方案主规划用的轻量事实行：只回类型、序号与摘要，不读正文。
+     *
+     * @param sessionId 会话主键
+     * @return 按序号升序
+     */
+    @Select("""
+            SELECT id, session_id AS sessionId, seq, event_type AS eventType, summary,
+                   create_time AS createTime
+            FROM agent_run_event
+            WHERE session_id = #{sessionId}
+            ORDER BY seq ASC, id ASC
+            """)
+    List<RunEventEntity> listSummariesBySessionId(@Param("sessionId") Long sessionId);
 }

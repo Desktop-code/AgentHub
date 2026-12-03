@@ -1167,6 +1167,17 @@ function attachLoose(cards: ParticipantCard[], collected: CollectedAnswers) {
     [...cards].reverse().find((card) => card.kind === 'actor'
       && !card.workflow && card.roleLabel !== WORKFLOW_ROLE_LABEL)
   if (!host) {
+    /*
+     * 连方案块都没有：规划在派工前就失败（或入口判定直接失败）时，
+     * 时间线上可能只剩一张入口卡。报错不能因为「找不到承接人」就整条丢掉，
+     * 否则用户只看到「交给某某」，不知道这一轮已经失败。
+     *
+     * 只把报错挂到入口块；正文与文件仍不往入口塞，入口「只出判定句」的口径不变。
+     */
+    const entry = [...cards].reverse().find((card) => card.kind === 'gateway')
+    if (entry) {
+      entry.errors.push(...looseErrors)
+    }
     return
   }
   host.files.push(...looseFiles)
@@ -1546,7 +1557,12 @@ function collectAnswers(
   }
   const rememberError = (text: string, pinned = '') => {
     const who = expertOwner(pinned || owner, lastExpert, kindOf, answerableSchemes)
-    if (!who) {
+    /*
+     * 归属名在本轮时间线里没有对应参与者时（例如入口判定的目标方案还没出块就失败），
+     * 不能把报错记到一张不存在的卡上——那样整条错误会静默消失。
+     * 留作 loose，由 attachLoose 兜到真实存在的方案 / 专家 / 入口块。
+     */
+    if (!who || !kindOf(who)) {
       looseErrors.push(text)
       return
     }
@@ -1800,7 +1816,15 @@ function toCard(step: ThinkTimelineStep, collected: CollectedAnswers): Participa
     : step.roleLabel === '方案'
       ? stepLines.filter((line) => !isSchemeShellLine(line, title))
       : stepLines.filter((line) => !isFillerLine(line, title))
-  const errors = step.kind === 'gateway' ? [] : [...(collected.errorsByName.get(title) || []), ...toolFailureLines(stepSteps)]
+  /*
+   * 入口块也要承接属于它的失败：旧口径对网关把 errors 整段清空，
+   * 规划在派工前就失败、时间线上还没有专家 / 方案块时，唯一一条报错会被吞掉，
+   * 用户只看到「交给某某」。工具失败仍只归真正调工具的节点，不塞进入口。
+   */
+  const errors = [
+    ...(collected.errorsByName.get(title) || []),
+    ...(step.kind === 'gateway' ? [] : toolFailureLines(stepSteps))
+  ]
   const files = step.kind === 'gateway' ? [] : (collected.filesByName.get(title) || [])
   // 网关永远不是「正在作答」的一方：它有判定句就是结果，不能再补一句进行态。
   // 只有一组可点选项的块同样已经是「本步结果」，不能判成还在跑

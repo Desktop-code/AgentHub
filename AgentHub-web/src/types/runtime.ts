@@ -399,6 +399,10 @@ export interface TrialPlanMember {
   title: string
   /** WORK = 执行，GATE = 闸门检查 */
   role: string
+  /** 方案主写给这一位的一句话子任务；旧计划可能没有 */
+  task?: string
+  /** 本计划内的前置成员 key；空数组表示可以立即开跑 */
+  dependsOn?: string[]
 }
 
 /** 闸门约定：本刀只落字段，回修执行器下一刀接。 */
@@ -453,6 +457,8 @@ export interface TrialStepView {
   memberKey?: string
   round?: number
   dispatchId?: string
+  /** 前置成员 key；空表示无依赖、可与同批成员并行 */
+  dependsOn?: string[]
 }
 
 /** 一轮对话。用户是右侧气泡，助手是左侧宽卡片。 */

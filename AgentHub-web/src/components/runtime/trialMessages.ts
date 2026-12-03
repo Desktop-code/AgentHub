@@ -1227,6 +1227,65 @@ export function appendText(
 }
 
 /**
+ * 从正文末尾撤回一段已经流出来的字（`assistant_retract`）。
+ *
+ * <p>为什么只按尾部删：后端撤回的是「刚才那段中途说明」，它一定是正文块的最后一段。
+ * 跨块时从后往前逐块摘（流式合批后可能已经被并进同一块）。对不上就停手，
+ * 宁可让正文多一句说明，也绝不能按前缀模糊匹配误删真正的终答。
+ *
+ * <p>身份过滤与 {@link appendText} 同一口径：并行时只摘当前这一位参与者自己的块，
+ * 不碰相邻的别人。摘空的块直接移除，避免留下只有头像的空壳。
+ *
+ * @param turn            目标助手轮
+ * @param text            需要撤回的整段文本（不是增量）
+ * @param participantId   该段归属的参与者 id；可空（单 Agent / 历史流）
+ * @param participantName 该段归属的参与者展示名；没有 id 时用于兜底匹配
+ */
+export function retractAssistantText(
+  turn: ChatTurn,
+  text: string,
+  participantId?: string,
+  participantName?: string
+) {
+  let remaining = text || ''
+  if (!remaining) {
+    return
+  }
+  const ownerId = (participantId || '').trim()
+  const ownerName = (participantName || '').trim()
+  for (let i = turn.blocks.length - 1; i >= 0 && remaining; i -= 1) {
+    const block = turn.blocks[i]
+    if (block.kind !== 'assistant') {
+      continue
+    }
+    // 有 id 就严格按 id；没有 id 时退到展示名；两者都没有才认为是本轮唯一正文
+    if (ownerId && (block.participantId || '').trim() !== ownerId) {
+      continue
+    }
+    if (!ownerId && ownerName && (block.participantName || '').trim() !== ownerName) {
+      continue
+    }
+    const body = block.text || ''
+    if (!body) {
+      continue
+    }
+    if (body.endsWith(remaining)) {
+      block.text = body.slice(0, body.length - remaining.length)
+      remaining = ''
+    } else if (remaining.endsWith(body)) {
+      // 这一整块都属于要撤回的那段：摘掉后继续往前找
+      remaining = remaining.slice(0, remaining.length - body.length)
+      block.text = ''
+    } else {
+      break
+    }
+    if (!block.text.trim()) {
+      turn.blocks.splice(i, 1)
+    }
+  }
+}
+
+/**
  * 参与者「开始」帧：该步一开始就补一条占位路由块，块随 begin 立刻出现，不等思考 / 工具。
  *
  * <p>为什么入口与汇总不在这里建块：入口块由判定推理 / 判定句建立，汇总由「方案结论：X」

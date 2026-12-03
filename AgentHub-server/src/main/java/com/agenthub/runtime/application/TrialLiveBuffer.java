@@ -293,6 +293,13 @@ public class TrialLiveBuffer {
                 delegate.assistant(delta);
             }
 
+            /** 正文撤回两边都要：快照删掉那段，出站让前端把已经画出的字摘掉。 */
+            @Override
+            public void assistantRetracted(String text) {
+                recorder.assistantRetracted(text);
+                delegate.assistantRetracted(text);
+            }
+
             @Override
             public void vision(String text) {
                 recorder.vision(text);
@@ -512,6 +519,57 @@ public class TrialLiveBuffer {
             append(type, TrialTexts.content(delta, LIVE_TEXT_LIMIT), null);
         }
 
+        /**
+         * 从末尾同类型增量里撤回一段已写下的正文。
+         *
+         * <p>口径：只按「尾部完全一致」删除，绝不按前缀做模糊清洗——撤错了会把真正的终答
+         * 从快照里抹掉。跨多条增量时从后往前逐段摘（批量合批后可能被并成一条）。
+         * 对不上就原地不动：宁可让刷新后多一句说明，也不能误删正文。
+         *
+         * @param type 事件类型（当前只用于正文）
+         * @param text 需要撤回的文本；调用方保证与已追加的增量同源
+         */
+        private synchronized void retractDelta(EventType type, String text) {
+            if (text == null || text.isEmpty() || cancelled) {
+                return;
+            }
+            // 与 appendDelta 的写入口径对齐：先脱敏，再统一换行
+            String safe = TrialTexts.redact(text);
+            if (safe.isEmpty()) {
+                return;
+            }
+            String remaining = safe.replace("\r\n", "\n").replace('\r', '\n');
+            for (int index = events.size() - 1; index >= 0 && !remaining.isEmpty(); index--) {
+                EventResp row = events.get(index);
+                if (!type.code().equals(row.getEventType())) {
+                    continue;
+                }
+                String content = row.getContentText() == null ? "" : row.getContentText();
+                if (content.isEmpty()) {
+                    continue;
+                }
+                // 这一段末尾正好是被撤回的尾巴：截掉后保留前面真正的内容
+                if (content.endsWith(remaining)) {
+                    String left = content.substring(0, content.length() - remaining.length());
+                    if (left.isEmpty()) {
+                        events.remove(index);
+                    } else {
+                        row.setContentText(left);
+                        row.setSummary(TrialTexts.summary(left));
+                    }
+                    return;
+                }
+                // 整条都落在被撤回的文本里：摘掉这一条，继续往前找
+                if (remaining.endsWith(content)) {
+                    remaining = remaining.substring(0, remaining.length() - content.length());
+                    events.remove(index);
+                    continue;
+                }
+                // 对不上（脱敏改写过片段 / 中间夹了别的事件）：不冒险继续删
+                return;
+            }
+        }
+
         /** 拷贝一份返回，避免调用方在序列化时与写入线程抢同一批对象。 */
         private synchronized List<EventResp> copy() {
             List<EventResp> out = new ArrayList<>(events.size());
@@ -612,6 +670,17 @@ public class TrialLiveBuffer {
         @Override
         public void assistant(String delta) {
             turn.appendDelta(EventType.ASSISTANT, delta);
+        }
+
+        /**
+         * 撤回已经按正文增量写进快照的一段字。
+         *
+         * <p>刷新时读的是这份镜像：不撤回的话，续跑自己刚提示过的中途说明会留在正文里，
+         * 而落库时间线把它记在推理里，同一轮刷新前后字的位置就不一致了。
+         */
+        @Override
+        public void assistantRetracted(String text) {
+            turn.retractDelta(EventType.ASSISTANT, text);
         }
 
         @Override

@@ -98,6 +98,18 @@ public final class PlanJson {
         if (step.dispatchId() != null) {
             root.put("dispatchId", step.dispatchId());
         }
+        // 依赖只为本轮计划的并行展示服务；单 Agent 计划不写，旧事件形状不变
+        if (step.dependsOn() != null && !step.dependsOn().isEmpty()) {
+            ArrayNode deps = JSON.createArrayNode();
+            for (String dep : step.dependsOn()) {
+                if (dep != null && !dep.isBlank()) {
+                    deps.add(dep.trim());
+                }
+            }
+            if (!deps.isEmpty()) {
+                root.set("dependsOn", deps);
+            }
+        }
         return root.toString();
     }
 
@@ -157,6 +169,20 @@ public final class PlanJson {
             one.put("key", member.key());
             one.put("title", member.title());
             one.put("role", member.role());
+            if (member.task() != null && !member.task().isBlank()) {
+                one.put("task", member.task());
+            }
+            if (member.dependsOn() != null && !member.dependsOn().isEmpty()) {
+                ArrayNode deps = JSON.createArrayNode();
+                for (String dep : member.dependsOn()) {
+                    if (dep != null && !dep.isBlank()) {
+                        deps.add(dep.trim());
+                    }
+                }
+                if (!deps.isEmpty()) {
+                    one.set("dependsOn", deps);
+                }
+            }
             members.add(one);
         }
         root.set("members", members);
@@ -202,7 +228,8 @@ public final class PlanJson {
         if (memberArray.isArray()) {
             for (JsonNode one : memberArray) {
                 members.add(new MaPlanMember(one.path("key").asText(""),
-                        one.path("title").asText(""), one.path("role").asText(MaPlanMember.ROLE_WORK)));
+                        one.path("title").asText(""), one.path("role").asText(MaPlanMember.ROLE_WORK),
+                        one.path("task").asText(""), readStringList(one.path("dependsOn"))));
             }
         }
         List<MaPlanGate> gates = new ArrayList<>();
@@ -227,5 +254,24 @@ public final class PlanJson {
                         cursorNode.path("state").asText(MaPlanCursor.STATE_EXECUTING))
                 : null;
         return new MaRoundPlan(planId, version, members, gates, join, cursor);
+    }
+
+    /**
+     * 读字符串数组；缺失 / 非数组时返回空列表，不抛异常打断回放。
+     *
+     * @param node JSON 节点
+     * @return 去空白后的字符串列表
+     */
+    private static List<String> readStringList(JsonNode node) {
+        if (node == null || !node.isArray()) {
+            return List.of();
+        }
+        List<String> values = new ArrayList<>();
+        for (JsonNode item : node) {
+            if (item != null && item.isTextual() && !item.asText("").isBlank()) {
+                values.add(item.asText("").trim());
+            }
+        }
+        return List.copyOf(values);
     }
 }

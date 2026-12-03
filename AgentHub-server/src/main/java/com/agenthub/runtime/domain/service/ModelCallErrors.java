@@ -47,6 +47,11 @@ public final class ModelCallErrors {
      * @return 命中时的文案；未识别返回 null
      */
     private static String match(Throwable error) {
+        // 流式空闲超时优先于通用超时：失败卡要写「流式响应超时」，不能降级成「模型调用失败」
+        if (error instanceof ModelStreamTimeoutException
+                || ModelStreamTimeoutException.isStreamTimeout(error)) {
+            return ModelStreamTimeoutException.SUMMARY;
+        }
         if (error instanceof SocketTimeoutException
                 || error instanceof TimeoutException
                 || nameContains(error, "TimeoutException")

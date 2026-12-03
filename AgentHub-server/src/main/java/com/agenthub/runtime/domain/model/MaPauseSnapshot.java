@@ -64,6 +64,17 @@ public class MaPauseSnapshot {
     private ParticipantView gateway;
     /** 入口判定 / 方案分流推理；首轮停等落库，续跑不重复 */
     private String judgeReasoning;
+    /**
+     * 入口判定模型的推理（入口卡专属，不落等待表）。
+     *
+     * <p>为什么单独一段：嵌套方案停等时，{@link #judgeReasoning} 装的是方案自己的
+     * 规划 / 分流推理，入口那一段在进入方案层前就已产生，若不带出来，停等落库只会
+     * 写方案推理，刷新后入口卡的「查看思考过程」就空了。
+     *
+     * <p>不落库：它只用于本次停等补写事件；写进 {@code agent_run_event} 后，
+     * 刷新与回放都以事件表为准，等待快照不必再存一份。
+     */
+    private String entryReasoning;
     /** 多意图决策块（机器 JSON）；与普通轮同口径，续跑不重复 */
     private String decisionBlock;
     /** 方案本轮计划 id；空表示这次停等来自未开启本轮计划的旧运行 */

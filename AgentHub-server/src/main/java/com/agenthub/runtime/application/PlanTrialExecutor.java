@@ -350,8 +350,9 @@ public class PlanTrialExecutor {
                 }
             }
         }
-        // 失败原因会进 STEP 事件与计划失败说明（用户可见）：基础设施类故障统一换成友好短句
-        String reason = UserFacingText.safeMessage(last, "该步执行失败");
+        // 失败原因会进 STEP 事件与计划失败说明（用户可见）：TrialFailure 用自己的脱敏文案（如「模型流式响应超时」），
+        // 其它基础设施类故障才换成友好短句——不能把已经映射好的真实原因再洗掉
+        String reason = TrialFailure.userText(last, "该步执行失败");
         StepView failed = new StepView(step.seq(), step.title(), StepState.FAILED, reason);
         if (progress != null) {
             progress.step(failed);

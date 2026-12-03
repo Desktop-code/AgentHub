@@ -311,6 +311,20 @@ public final class TrialChunkWriter implements TrialProgress, TrialStreamEnd {
     }
 
     /**
+     * {@inheritDoc}
+     *
+     * <p>必须**不经合批**立即出站：它要和紧随其后的 reasoning 保持先后顺序，
+     * 前端收到后立刻从正文尾部撤回那段字，再接收同一段的推理增量。
+     */
+    @Override
+    public void assistantRetracted(String text) {
+        String body = TrialTexts.redact(text);
+        if (!body.isEmpty()) {
+            writer.emitLegacy("assistant_retract", body);
+        }
+    }
+
+    /**
      * 图片文字提取结果。走独立事件名 vision，载荷是整段文本。
      * 与 tool 的区别：它没有调用行与结果的拆分，前端按「素材块」渲染即可。
      */
