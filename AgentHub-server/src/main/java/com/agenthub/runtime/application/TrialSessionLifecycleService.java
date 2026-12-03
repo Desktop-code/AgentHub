@@ -17,9 +17,12 @@ import com.agenthub.runtime.domain.model.TitleSource;
 import com.agenthub.runtime.domain.repository.RunEventRepository;
 import com.agenthub.runtime.domain.repository.RunSessionRepository;
 import com.agenthub.runtime.domain.service.TrialTexts;
+import com.agenthub.runtime.domain.service.sandbox.SessionSandboxLifecycle;
 import com.agenthub.runtime.infra.agentscope.ReActTrialExecutor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.LocalDateTime;
 
@@ -49,6 +52,8 @@ public class TrialSessionLifecycleService {
     private final MaTrialSpecLoader maSpecs;
     /** 写回后的接口映射（方案名回显、取消行状态修正）与查询共用同一份口径 */
     private final TrialSessionQueryService query;
+    /** 会话结束/删除时回收沙箱容器（只删容器，不删工作区文件） */
+    private final SessionSandboxLifecycle sandboxLifecycle;
 
     /**
      * @param sessions        会话
@@ -65,6 +70,7 @@ public class TrialSessionLifecycleService {
      * @param childApprovals  编排根下的子计划待批；清空 / 删除时一并拒绝，避免线程悬挂
      * @param maSpecs         方案读源：虚拟根建会话与执行共用同一套方案校验
      * @param query           会话 → 接口对象
+     * @param sandboxLifecycle 删除会话时回收沙箱容器（只删容器，不删工作区）
      */
     public TrialSessionLifecycleService(RunSessionRepository sessions, RunEventRepository events,
                                         AgentDefRepository agents, TrialAccess access,
@@ -72,7 +78,8 @@ public class TrialSessionLifecycleService {
                                         TrialFlight flight, ReActTrialExecutor react,
                                         TrialMemoryCoordinator memory, TrialSessionCloser closer,
                                         PlanPendingRegistry pendingPlans, ChildPlanApprovalRegistry childApprovals,
-                                        MaTrialSpecLoader maSpecs, TrialSessionQueryService query) {
+                                        MaTrialSpecLoader maSpecs, TrialSessionQueryService query,
+                                        SessionSandboxLifecycle sandboxLifecycle) {
         this.sessions = sessions;
         this.events = events;
         this.agents = agents;
@@ -87,6 +94,7 @@ public class TrialSessionLifecycleService {
         this.childApprovals = childApprovals;
         this.maSpecs = maSpecs;
         this.query = query;
+        this.sandboxLifecycle = sandboxLifecycle;
     }
 
     /**
@@ -268,7 +276,28 @@ public class TrialSessionLifecycleService {
         pendingPlans.drop(id);
         childApprovals.rejectAll(id);
         sessions.logicDelete(id);
+        // 删除即会话结束：回收沙箱容器（只删容器，不删工作区文件）。
+        // 放到事务提交后再执行，避免把 docker 调用放进数据库事务里长时间持锁。
+        runAfterCommit(() -> sandboxLifecycle.onSessionClosed("trial-" + id));
         operLogWriter.write("runtime", "remove", "agent_run_session", String.valueOf(id), "删除试跑会话 " + id);
+    }
+
+    /**
+     * 事务内注册提交后回调；没有事务时直接执行，保证单测与手动调用也能清容器。
+     *
+     * @param action 提交后要执行的动作（best-effort，异常只影响容器回收）
+     */
+    private static void runAfterCommit(Runnable action) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    action.run();
+                }
+            });
+            return;
+        }
+        action.run();
     }
 
     /**

@@ -1,7 +1,10 @@
 package com.agenthub.runtime.infra.agentscope.builtin;
 
 import com.agenthub.runtime.domain.service.GeneratedFileMarker;
-import com.agenthub.runtime.domain.service.WorkspaceAccessException;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceSandboxFacade;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceWriteMode;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceWriteResult;
+import com.agenthub.runtime.infra.sandbox.DefaultWorkspaceSandboxFacade;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.tool.Tool;
 import io.agentscope.core.tool.ToolParam;
@@ -10,9 +13,6 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
-import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Locale;
 import java.util.regex.Matcher;
@@ -40,18 +40,33 @@ public class BrowserTool {
     private static final Pattern TRIAL_AGENT = Pattern.compile("^trial-(\\d+)-agent-(\\d+)(?:-\\d+)?$");
     /** 回给专家的可见文本上限，避免整页正文挤爆下一轮上下文 */
     private static final int TEXT_LIMIT = 1500;
+    /** 单张截图落盘上限；正常网页截图远小于这个值，超过即视为异常 */
+    private static final long MAX_SHOT_BYTES = 8L * 1024 * 1024;
 
     private final BrowserSessionStore sessions;
-    private final WorkspaceSandbox sandbox;
+    /** 截图落盘走统一门面：容器模式经容器代理写挂载工作区，目录模式写宿主目录 */
+    private final WorkspaceSandboxFacade facade;
 
     /**
+     * 生产构造：截图只依赖沙箱门面，不直接操作 Docker 或宿主路径。
+     *
      * @param sessions 会话表，按专家保留浏览器
-     * @param sandbox  截图落盘；不可用时仍回提示，不把图片字节塞进对话
+     * @param facade   会话工作区门面；不可用时仍回提示，不把图片字节塞进对话
      */
     @Autowired
-    public BrowserTool(BrowserSessionStore sessions, WorkspaceSandbox sandbox) {
+    public BrowserTool(BrowserSessionStore sessions, WorkspaceSandboxFacade facade) {
         this.sessions = sessions;
-        this.sandbox = sandbox;
+        this.facade = facade;
+    }
+
+    /**
+     * 兼容旧测试的构造：用给定路径校验器构造纯目录门面。
+     *
+     * @param sessions 会话表
+     * @param sandbox  现有路径校验器
+     */
+    public BrowserTool(BrowserSessionStore sessions, WorkspaceSandbox sandbox) {
+        this(sessions, DefaultWorkspaceSandboxFacade.directoryOnly(sandbox));
     }
 
     /**
@@ -68,7 +83,7 @@ public class BrowserTool {
                 Duration.ofMinutes(5),
                 System::currentTimeMillis,
                 1,
-                false), null);
+                false), (WorkspaceSandboxFacade) null);
     }
 
     /**
@@ -187,20 +202,17 @@ public class BrowserTool {
      * @return 带虚拟路径和产物标记的说明；写不进去时返回 null
      */
     private String saveShot(RuntimeContext runtimeContext, byte[] png) {
-        if (sandbox == null || png == null || png.length == 0 || runtimeContext == null) {
+        if (facade == null || png == null || png.length == 0 || runtimeContext == null) {
             return null;
         }
         String fileName = "browser/shot-" + System.currentTimeMillis() + ".png";
         try {
-            Path root = sandbox.sessionRoot(runtimeContext.getSessionId());
-            Path target = sandbox.resolveInside(root, fileName);
-            sandbox.rejectExecutable(target.getFileName().toString());
-            Files.createDirectories(target.getParent());
-            Files.write(target, png);
-            String relative = WorkspaceSandbox.relativeOf(root, target);
-            String virtual = WorkspaceSandbox.VIRTUAL_PREFIX + relative;
-            return "已截图，路径 " + virtual + "。\n" + GeneratedFileMarker.mark(relative, png.length);
-        } catch (WorkspaceAccessException | IOException ex) {
+            WorkspaceWriteResult result = facade.write(runtimeContext.getSessionId(), fileName, png,
+                    WorkspaceWriteMode.OVERWRITE, MAX_SHOT_BYTES);
+            String virtual = WorkspaceSandbox.VIRTUAL_PREFIX + result.relativePath();
+            return "已截图，路径 " + virtual + "。\n"
+                    + GeneratedFileMarker.mark(result.relativePath(), result.totalSize());
+        } catch (RuntimeException ex) {
             log.warn("[Agent][browserUse] 截图落盘失败 type={}", ex.getClass().getSimpleName());
             return null;
         }

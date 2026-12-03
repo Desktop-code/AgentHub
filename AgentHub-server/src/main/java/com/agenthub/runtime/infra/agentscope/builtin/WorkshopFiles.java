@@ -2,14 +2,13 @@ package com.agenthub.runtime.infra.agentscope.builtin;
 
 import com.agenthub.runtime.domain.service.GeneratedFileMarker;
 import com.agenthub.runtime.domain.service.WorkspaceAccessException;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceWriteMode;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceWriteResult;
 import io.agentscope.core.agent.RuntimeContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.Locale;
 
 /**
@@ -17,11 +16,11 @@ import java.util.Locale;
  *
  * <p>为什么单独一个包内工具类：比对 / 汇总 / 扫描 / 填空这些工具都要「读整份文件」和
  * 「另存一份结果」，如果各自拼路径、各自写盘，就会出现「有的工具校验了 .. 、有的没校验」
- * 这类安全洞。这里把「过沙箱 → 判后缀 → 判是否覆盖 → 写盘 → 打产物标记」收成一条路径，
+ * 这类安全洞。这里把「过门面 → 判后缀 → 判是否覆盖 → 写盘 → 打产物标记」收成一条路径，
  * 各工具只描述自己的业务语义。
  *
- * <p>安全边界全部委托给 {@link WorkspaceSandbox}（经 {@link WorkspaceFileTool#resolveForTool}
- * 与 {@link WorkspaceFileTool#sandbox()} 取到），本类不自己解析路径。
+ * <p>安全边界全部委托给 {@link WorkspaceFileTool#facade()}，本类不自己解析路径，
+ * 也不接触 Docker / 容器生命周期。
  *
  * <p>线程安全：无状态，全部静态方法。
  */
@@ -42,7 +41,7 @@ final class WorkshopFiles {
      * 后跑的车间会把前一个车间的产出冲掉。工具层拒绝覆盖，模型才会换一个不冲突的名字，
      * 这比只在 Skill 里写一句「不要覆盖」更可靠。
      *
-     * @param files     已注入的工作区文件工具（提供沙箱）
+     * @param files     已注入的工作区文件工具（提供沙箱门面）
      * @param context   引擎注入的会话上下文
      * @param fileName  相对文件名，如 数据简报.md
      * @param content   结果正文，UTF-8
@@ -55,45 +54,29 @@ final class WorkshopFiles {
             return "写入失败：内容不能为空。";
         }
         try {
-            Path target = files.resolveForTool(context, fileName);
-            // 后缀闸门与 workspaceWriteFile 同一份实现：脚本 / 可执行体一律不许落盘
-            files.sandbox().rejectExecutable(target.getFileName().toString());
-            long incoming = content.getBytes(StandardCharsets.UTF_8).length;
-            if (incoming > MAX_RESULT_BYTES) {
+            byte[] body = content.getBytes(StandardCharsets.UTF_8);
+            if (body.length > MAX_RESULT_BYTES) {
                 return "写入失败：结果超过单文件上限 2 MB，请精简后再写。";
             }
-            if (Files.exists(target) && !overwrite) {
-                return "写入失败：/workspace/" + relative(files, context, target)
-                        + " 已存在。为避免覆盖其它车间的产出，请换一个文件名（例如加 -v2 或车间后缀）后重试。";
-            }
-            Files.createDirectories(target.getParent());
-            Files.writeString(target, content, StandardCharsets.UTF_8);
-            long total = Files.size(target);
-            String rel = relative(files, context, target);
+            WorkspaceWriteMode mode = overwrite ? WorkspaceWriteMode.OVERWRITE : WorkspaceWriteMode.CREATE_NEW;
+            WorkspaceWriteResult result = files.writeRaw(context, fileName, body, mode, MAX_RESULT_BYTES);
+            String rel = result.relativePath();
             return "文件已成功写入。你可以通过路径 /workspace/" + rel + " 在后续任务中引用它。"
-                    + "（写入 " + incoming + " 字节，当前共 " + total + " 字节）"
-                    + "\n" + GeneratedFileMarker.mark(rel, total);
+                    + "（写入 " + result.writtenBytes() + " 字节，当前共 " + result.totalSize() + " 字节）"
+                    + "\n" + GeneratedFileMarker.mark(rel, result.totalSize());
         } catch (WorkspaceAccessException rejected) {
-            return "写入失败：" + rejected.getMessage();
-        } catch (IOException e) {
+            String message = rejected.getMessage() == null ? "写入被拒绝。" : rejected.getMessage();
+            // 目标已存在时补一句「换名」的可行动指引，与改前行为一致
+            if (message.contains("已存在")) {
+                return "写入失败：" + message
+                        + " 为避免覆盖其它车间的产出，请换一个文件名（例如加 -v2 或车间后缀）后重试。";
+            }
+            return "写入失败：" + message;
+        } catch (RuntimeException ex) {
             // 原始异常可能带本机绝对路径，只进日志
-            log.warn("[Agent][workshopWrite] 写入失败 file={} err={}", fileName, e.getMessage(), e);
-            return "写入失败：磁盘写入异常，请稍后重试或换一个文件名。";
+            log.warn("[Agent][workshopWrite] 写入失败 file={} err={}", fileName, ex.getMessage(), ex);
+            return "写入失败：工作区暂不可用，请稍后重试或换一个文件名。";
         }
-    }
-
-    /**
-     * 计算相对会话工作区根的文件名，用于虚拟路径与产物标记。
-     *
-     * @param files   工作区文件工具
-     * @param context 会话上下文
-     * @param target  已经过沙箱校验的绝对路径
-     * @return 使用 / 分隔的相对路径
-     * @throws WorkspaceAccessException 会话缺失
-     */
-    static String relative(WorkspaceFileTool files, RuntimeContext context, Path target) {
-        Path root = files.sandbox().sessionRoot(context == null ? null : context.getSessionId());
-        return WorkspaceSandbox.relativeOf(root, target);
     }
 
     /**

@@ -44,7 +44,8 @@ class ToolResultOffloadTest {
 
     private final WorkspaceSandbox sandbox = new WorkspaceSandbox(TEST_ROOT.toString());
     private final TrialProperties properties = new TrialProperties();
-    private final ToolResultOffloadStore offload = new ToolResultOffloadStore(sandbox, properties);
+    private final ToolResultOffloadStore offload = new ToolResultOffloadStore(
+            com.agenthub.runtime.infra.sandbox.DefaultWorkspaceSandboxFacade.directoryOnly(sandbox), properties);
     private final PromptInjectionStats stats = new PromptInjectionStats();
 
     @AfterEach

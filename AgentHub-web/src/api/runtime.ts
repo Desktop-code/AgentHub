@@ -128,6 +128,12 @@ export interface TrialToolChunk {
   success?: boolean
   /** 工具名：前端据此把「正在调用」胶囊与结果配对 */
   name?: string
+  /**
+   * 本次调用实际走的后端；只有容器调用才带 `container`。
+   *
+   * <p>旧服务端 / 旧回放没有该字段时不显示【容器】，不能用会话 sandboxMode 反推。
+   */
+  sandbox?: 'container'
 }
 
 export interface TrialDoneChunk {

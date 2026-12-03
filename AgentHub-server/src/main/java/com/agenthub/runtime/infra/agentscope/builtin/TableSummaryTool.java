@@ -15,8 +15,6 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 import java.io.InputStream;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -56,6 +54,9 @@ public class TableSummaryTool {
     private static final int MAX_GROUPS = 60;
     /** 空分组键的展示名 */
     private static final String EMPTY_KEY = "（空）";
+
+    /** 表格解析允许的最大文件字节数：比文本解析宽，但仍挡住异常大文件进堆 */
+    private static final long MAX_TABLE_BYTES = 16L * 1024 * 1024;
 
     private final WorkspaceFileTool files;
 
@@ -100,13 +101,9 @@ public class TableSummaryTool {
             return "汇总失败：只支持 .csv / .xlsx / .xls，当前给的是「" + name + "」。";
         }
         try {
-            Path path = files.resolveForTool(context, name);
-            // 后缀闸门同样走沙箱：即便名字伪装成 .csv，可执行体也不许读
-            files.sandbox().rejectExecutable(path.getFileName().toString());
-            if (!Files.isRegularFile(path)) {
-                return "汇总失败：文件不存在 /workspace/" + name + "，请先用 workspaceListFiles 确认。";
-            }
-            Table table = lower.endsWith(".csv") ? readCsv(path) : readExcel(path);
+            // 只打门面：容器后端下由容器内代理读挂载工作区，宿主不直接拼路径
+            byte[] data = files.readWholeBytes(context, name, MAX_TABLE_BYTES);
+            Table table = lower.endsWith(".csv") ? readCsv(data) : readExcel(data);
             return summarize(name, table, valueColumn.trim(), groupColumn == null ? "" : groupColumn.trim());
         } catch (WorkspaceAccessException rejected) {
             return "汇总失败：" + rejected.getMessage();
@@ -220,12 +217,12 @@ public class TableSummaryTool {
     /**
      * 读 CSV：第一行为表头，支持双引号包裹与转义引号，跳过全空行。
      *
-     * @param path 已校验的文件路径
+     * @param data 已通过沙箱门面的文件字节
      * @return 表结构与数据行
-     * @throws Exception 读文件失败
+     * @throws Exception 解析失败
      */
-    private static Table readCsv(Path path) throws Exception {
-        String text = Files.readString(path, java.nio.charset.StandardCharsets.UTF_8);
+    private static Table readCsv(byte[] data) throws Exception {
+        String text = new String(data, java.nio.charset.StandardCharsets.UTF_8);
         // 去掉 UTF-8 BOM，否则第一列表头会带一个不可见字符导致列名匹配失败
         if (!text.isEmpty() && text.charAt(0) == '\uFEFF') {
             text = text.substring(1);
@@ -301,15 +298,15 @@ public class TableSummaryTool {
     /**
      * 读 Excel：只取第一个工作表，公式单元格按「格式化后的显示值」读取。
      *
-     * @param path 已校验的文件路径
+     * @param data 已通过沙箱门面的文件字节
      * @return 表结构与数据行
      * @throws Exception POI 解析失败
      */
-    private static Table readExcel(Path path) throws Exception {
+    private static Table readExcel(byte[] data) throws Exception {
         List<List<String>> rows = new ArrayList<>();
         // DataFormatter 让数字按单元格格式呈现（如日期、两位小数），与人在 Excel 里看到的一致
         DataFormatter formatter = new DataFormatter();
-        try (InputStream in = Files.newInputStream(path);
+        try (InputStream in = new java.io.ByteArrayInputStream(data);
              Workbook workbook = WorkbookFactory.create(in)) {
             if (workbook.getNumberOfSheets() == 0) {
                 return Table.of(rows);

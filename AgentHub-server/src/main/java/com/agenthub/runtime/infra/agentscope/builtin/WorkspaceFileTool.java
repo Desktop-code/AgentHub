@@ -5,22 +5,22 @@ import io.agentscope.core.tool.Tool;
 import io.agentscope.core.tool.ToolParam;
 import com.agenthub.runtime.domain.service.GeneratedFileMarker;
 import com.agenthub.runtime.domain.service.WorkspaceAccessException;
+import com.agenthub.runtime.domain.service.sandbox.SandboxCallMarker;
+import com.agenthub.runtime.domain.service.sandbox.SandboxCallProbe;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceFileEntry;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceSandboxFacade;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceWriteMode;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceWriteResult;
+import com.agenthub.runtime.infra.sandbox.DefaultWorkspaceSandboxFacade;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
-import java.io.BufferedReader;
-import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
-import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
-import java.util.stream.Stream;
 
 /**
  * 会话级文件读写工具，用于 Context Offloading：长文本落盘，只在对话里留路径。所属域：runtime 的 infra。
@@ -29,13 +29,12 @@ import java.util.stream.Stream;
  * 同一 Bean 的多个 @Tool 会在注册时被一起挂上（见 {@code BuiltinToolkitAssembler}），
  * 因此绑定其中任意一个即视为启用整套文件能力，种子 SQL 三行应同时启用或同时停用。
  * <p>
- * <b>安全边界不在本类</b>：路径校验、沙箱前缀、可执行后缀黑名单全部由 {@link WorkspaceSandbox} 负责。
- * 本类只做「工具语义」——参数解释、行号渲染、截断提示与中文失败文案。
- * 这样「模型主动落盘」与「运行时把超长工具结果自动落盘」共用同一套安全规则，
- * 不会出现一侧禁了脚本后缀、另一侧忘了禁的洞。
+ * <b>安全边界不在本类</b>：路径校验、沙箱前缀、可执行后缀黑名单全部由
+ * {@link WorkspaceSandboxFacade} 负责。本类只做「工具语义」——参数解释、行号渲染、
+ * 截断提示与中文失败文案，<b>不出现 Docker、不创建/销毁容器</b>。
+ * 这样「模型主动落盘」与「运行时把超长工具结果自动落盘」共用同一套安全规则与后端。
  * <p>
  * 会话标识由 {@link RuntimeContext} 隐式注入，<b>不</b>作为工具参数暴露给模型，模型无法指定别人的目录。
- * Hutool 未在本模块引入，统一用 {@code java.nio.file.Files} 实现，避免为一个小工具多引一个依赖。
  */
 @Component
 public class WorkspaceFileTool {
@@ -50,6 +49,8 @@ public class WorkspaceFileTool {
     private static final int MAX_READ_LINES = 100;
     /** 单次写入后文件总字节上限，防止模型把整个上下文反复落盘把磁盘写满 */
     private static final long MAX_WRITE_BYTES = 4L * 1024 * 1024;
+    /** 单次读取允许的最大字节数；与写入上限保持一致，避免一次把大文件读进堆 */
+    private static final long MAX_READ_BYTES = 4L * 1024 * 1024;
     /** 目录列表最多返回条数，避免一次刷屏挤爆上下文 */
     private static final int MAX_LIST_ENTRIES = 200;
     /** 目录列表递归深度：允许子目录，但禁止深层嵌套 */
@@ -60,29 +61,37 @@ public class WorkspaceFileTool {
      */
     public static final int MAX_WHOLE_CHARS = 200_000;
     /** 整文件读取前先看字节数：字符上限的 4 倍足够覆盖 UTF-8 中文，超过即判定文件过大 */
-    private static final long MAX_WHOLE_BYTES = 4L * MAX_WHOLE_CHARS;
+    public static final long MAX_WHOLE_BYTES = 4L * MAX_WHOLE_CHARS;
 
-    /** 所有落盘与读取路径的唯一闸门 */
-    private final WorkspaceSandbox sandbox;
+    /** 所有落盘与读取路径的唯一门面；它内部再选目录或容器后端 */
+    private final WorkspaceSandboxFacade facade;
 
     /**
-     * 复用已构建的沙箱（工具结果句柄化与文件工具必须指向同一个根）。
-     * <p>
-     * 只此一个构造器：沙箱是单例 Bean，两处落盘必须同一根目录，
-     * 否则「写进 A 目录、读时找 B 目录」会让模型以为文件凭空消失。
+     * 生产构造：只依赖门面，不依赖 Docker 或具体后端。
      *
-     * @param sandbox 沙箱
+     * @param facade 会话工作区沙箱门面
      */
     @Autowired
-    public WorkspaceFileTool(WorkspaceSandbox sandbox) {
-        this.sandbox = sandbox;
+    public WorkspaceFileTool(WorkspaceSandboxFacade facade) {
+        this.facade = facade;
     }
 
     /**
-     * @return 共用的沙箱，供下载接口与句柄化使用
+     * 兼容旧测试的构造：用给定路径校验器构造纯目录门面。
+     * <p>
+     * 生产环境不要走这个构造；它固定为目录隔离，无法覆盖容器后端。
+     *
+     * @param sandbox 现有路径校验器
      */
-    public WorkspaceSandbox sandbox() {
-        return sandbox;
+    public WorkspaceFileTool(WorkspaceSandbox sandbox) {
+        this(DefaultWorkspaceSandboxFacade.directoryOnly(sandbox));
+    }
+
+    /**
+     * @return 共用的沙箱门面，供车间工具复用同一套校验与后端
+     */
+    public WorkspaceSandboxFacade facade() {
+        return facade;
     }
 
     /**
@@ -92,13 +101,14 @@ public class WorkspaceFileTool {
      * @param content         要写入的文本，UTF-8；为空写空文件
      * @param append          true 追加到末尾，false 或缺省覆盖写
      * @param runtimeContext  引擎注入的会话上下文，只用于取 sessionId，不进 JSON Schema
-     * @return 给模型看的成功/失败文本；任何 IO 异常都转成可读中文，不抛给引擎
+     * @return 给模型看的成功/失败文本；任何失败都转成可读中文，不抛给引擎
      */
     @Tool(
             name = "workspaceWriteFile",
             description = "把长文本写入当前会话的工作区文件，返回可引用的虚拟路径 /workspace/文件名。"
                     + "适用于把超长的中间结果、清单、草稿落盘，避免占满对话上下文；"
-                    + "随后用 workspaceReadFile 按行号精确读取。只允许相对文件名，禁止脚本与可执行后缀。",
+                    + "随后用 workspaceReadFile 按行号精确读取。只允许相对文件名，禁止脚本与可执行后缀。"
+                    + "工作区经当前会话沙箱访问：容器可用时在容器内写入，否则为可见的目录隔离。",
             readOnly = false,
             concurrencySafe = false)
     public String writeFile(
@@ -114,44 +124,31 @@ public class WorkspaceFileTool {
         if (content == null) {
             return "写入失败：content 不能为空；确实要清空文件请传入空字符串。";
         }
+        // 只读一次调用前的沙箱模式；成功返回后再读一次，前后都是容器才加【容器】标记
+        SandboxCallProbe probe = SandboxCallProbe.beginForRawSession(facade, sessionId(runtimeContext));
         try {
-            Path root = sandbox.sessionRoot(sessionId(runtimeContext));
-            Path target = sandbox.resolveInside(root, fileName);
-            // 后缀校验放在规范化之后：先确认路径合法，再看要落盘的到底是什么类型
-            sandbox.rejectExecutable(target.getFileName().toString());
-
             boolean appending = Boolean.TRUE.equals(append);
-            // 父目录按需创建；target 已通过前缀校验，这里创建的目录必然落在沙箱内
-            Files.createDirectories(target.getParent());
+            WorkspaceWriteMode mode = appending ? WorkspaceWriteMode.APPEND : WorkspaceWriteMode.OVERWRITE;
+            byte[] body = content.getBytes(StandardCharsets.UTF_8);
+            WorkspaceWriteResult result = facade.write(sessionId(runtimeContext), fileName, body, mode, MAX_WRITE_BYTES);
 
-            long existing = Files.isRegularFile(target) ? Files.size(target) : 0L;
-            long incoming = content.getBytes(StandardCharsets.UTF_8).length;
-            if (existing + incoming > MAX_WRITE_BYTES) {
-                return "写入失败：文件会超过单文件上限 " + formatBytes(MAX_WRITE_BYTES)
-                        + "，请拆成多个文件或先精简内容。";
-            }
-
-            StandardOpenOption[] options = appending
-                    ? new StandardOpenOption[]{StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.APPEND}
-                    : new StandardOpenOption[]{StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING};
-            Files.writeString(target, content, StandardCharsets.UTF_8, options);
-
-            String virtualPath = VIRTUAL_PREFIX + WorkspaceSandbox.relativeOf(root, target);
-            long totalSize = Files.size(target);
+            String virtualPath = VIRTUAL_PREFIX + result.relativePath();
             // 首句按约定文案原样返回，附注只补「追加还是覆盖」与当前体积，便于模型判断要不要继续写
             String text = "文件已成功写入。你可以通过路径 " + virtualPath + " 在后续任务中引用它。"
-                    + "（" + (appending ? "追加" : "覆盖") + "写入 " + incoming + " 字节，当前共 "
-                    + totalSize + " 字节）";
+                    + "（" + (appending ? "追加" : "覆盖") + "写入 " + result.writtenBytes() + " 字节，当前共 "
+                    + result.totalSize() + " 字节）";
             // 产物标记：运行时会在工具返回给引擎之前物理剔除，模型看不到这段机械字符；
             // 它只是给「SSE / 事件」层识别「本轮生成了哪个文件」用的结构化信号。
-            // 体积取写入后的真实字节数，而不是 incoming：追加写入时前者才是可下载的完整大小。
-            return text + "\n" + GeneratedFileMarker.mark(WorkspaceSandbox.relativeOf(root, target), totalSize);
+            // 体积取写入后的真实字节数，而不是本次写入量：追加写入时前者才是可下载的完整大小。
+            // 容器标记放在最前：后续截断只可能发生在尾部，标记不会因为结果过长被裁掉。
+            return withSandboxMarker(text, probe) + "\n"
+                    + GeneratedFileMarker.mark(result.relativePath(), result.totalSize());
         } catch (WorkspaceAccessException rejected) {
             return "写入失败：" + rejected.getMessage();
-        } catch (IOException e) {
-            // 原始异常含本机绝对路径，只进日志；模型侧只给可行动的一句话
-            log.warn("[Agent][workspaceWriteFile] 写入失败 err={}", e.getMessage(), e);
-            return "写入失败：磁盘写入异常，请稍后重试或换一个文件名。";
+        } catch (RuntimeException ex) {
+            // 后端异常可能含本机路径，只进日志；模型侧只给可行动的一句话
+            log.warn("[Agent][workspaceWriteFile] 写入失败 err={}", ex.getMessage(), ex);
+            return "写入失败：工作区暂不可用，请稍后重试或换一个文件名。";
         }
     }
 
@@ -168,7 +165,8 @@ public class WorkspaceFileTool {
             name = "workspaceReadFile",
             description = "读取当前会话工作区文件的指定行范围，返回带行号的内容（格式：行号 | 正文）。"
                     + "单次最多返回 2000 字符或 100 行，超出会截断并提示用 startLine 继续读。"
-                    + "适用于读取之前用 workspaceWriteFile 落盘的长文本，或工具结果被截断后落盘的文件。",
+                    + "适用于读取之前用 workspaceWriteFile 落盘的长文本，或工具结果被截断后落盘的文件。"
+                    + "工作区经当前会话沙箱访问：容器可用时在容器内读取，否则为可见的目录隔离。",
             readOnly = true)
     public String readFile(
             @ToolParam(name = "fileName", description = "相对文件名，可带子目录，如 notes/plan.md") String fileName,
@@ -180,20 +178,15 @@ public class WorkspaceFileTool {
     ) {
         int from = startLine == null || startLine < 1 ? 1 : startLine;
         int limit = maxLines == null || maxLines < 1 ? MAX_READ_LINES : Math.min(maxLines, MAX_READ_LINES);
+        // 只读一次调用前的沙箱模式；成功返回后再读一次，前后都是容器才加【容器】标记
+        SandboxCallProbe probe = SandboxCallProbe.beginForRawSession(facade, sessionId(runtimeContext));
         try {
-            Path root = sandbox.sessionRoot(sessionId(runtimeContext));
-            Path target = sandbox.resolveInside(root, fileName);
-            if (!Files.isRegularFile(target)) {
-                // 区分「不存在」和「是目录」：后者多半是模型把目录名当文件名传了，提示方式不同
-                if (Files.isDirectory(target)) {
-                    return "读取失败：这是一个目录，不能当文件读取。请用 workspaceListFiles 查看其中的文件。";
-                }
-                return "读取失败：文件不存在。请先用 workspaceListFiles 确认工作区里有哪些文件。";
-            }
+            byte[] bytes = facade.read(sessionId(runtimeContext), fileName, MAX_READ_BYTES);
+            String text = new String(bytes, StandardCharsets.UTF_8);
+            List<String> lines = text.lines().toList();
 
-            String rel = WorkspaceSandbox.relativeOf(root, target);
             StringBuilder body = new StringBuilder();
-            body.append("文件 ").append(VIRTUAL_PREFIX).append(rel).append(" 的内容（行号 | 正文）：\n");
+            body.append("文件 ").append(VIRTUAL_PREFIX).append(normalized(fileName)).append(" 的内容（行号 | 正文）：\n");
 
             int lineNo = 0;
             int emitted = 0;
@@ -201,41 +194,39 @@ public class WorkspaceFileTool {
             // resumeAt 非空表示还有没读到的内容，作为下次的 startLine 回给模型
             Integer resumeAt = null;
             String oversizeNote = null;
-            try (BufferedReader reader = Files.newBufferedReader(target, StandardCharsets.UTF_8)) {
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    lineNo++;
-                    // 起始行之前的内容直接跳过，不占字符预算
-                    if (lineNo < from) {
-                        continue;
-                    }
-                    if (emitted >= limit) {
-                        resumeAt = lineNo;
-                        break;
-                    }
-                    String prefix = lineNo + " | ";
-                    int cost = prefix.length() + line.length() + 1;
-                    if (used + cost > MAX_READ_CHARS) {
-                        int room = MAX_READ_CHARS - used - prefix.length() - 1;
-                        if (room > 0) {
-                            // 整行放不下：只裁这一行，仍带出行号，并明确告知这行被裁过，避免模型以为文件内容就这么多
-                            String text = line.length() <= room ? line : line.substring(0, room);
-                            body.append(prefix).append(text).append('\n');
-                            emitted++;
-                            if (text.length() < line.length()) {
-                                oversizeNote = "第 " + lineNo + " 行过长，已截断显示前 " + text.length() + " 个字符";
-                            }
-                            resumeAt = lineNo + 1;
-                        } else {
-                            // 字符预算已耗尽：这一行整体留到下一轮，行号不推进
-                            resumeAt = lineNo;
-                        }
-                        break;
-                    }
-                    body.append(prefix).append(line).append('\n');
-                    used += cost;
-                    emitted++;
+            for (int index = 0; index < lines.size(); index++) {
+                lineNo = index + 1;
+                // 起始行之前的内容直接跳过，不占字符预算
+                if (lineNo < from) {
+                    continue;
                 }
+                if (emitted >= limit) {
+                    resumeAt = lineNo;
+                    break;
+                }
+                String line = lines.get(index);
+                String prefix = lineNo + " | ";
+                int cost = prefix.length() + line.length() + 1;
+                if (used + cost > MAX_READ_CHARS) {
+                    int room = MAX_READ_CHARS - used - prefix.length() - 1;
+                    if (room > 0) {
+                        // 整行放不下：只裁这一行，仍带出行号，并明确告知这行被裁过，避免模型以为文件内容就这么多
+                        String clipped = line.length() <= room ? line : line.substring(0, room);
+                        body.append(prefix).append(clipped).append('\n');
+                        emitted++;
+                        if (clipped.length() < line.length()) {
+                            oversizeNote = "第 " + lineNo + " 行过长，已截断显示前 " + clipped.length() + " 个字符";
+                        }
+                        resumeAt = lineNo + 1;
+                    } else {
+                        // 字符预算已耗尽：这一行整体留到下一轮，行号不推进
+                        resumeAt = lineNo;
+                    }
+                    break;
+                }
+                body.append(prefix).append(line).append('\n');
+                used += cost;
+                emitted++;
             }
 
             if (emitted == 0) {
@@ -247,11 +238,11 @@ public class WorkspaceFileTool {
             if (resumeAt != null) {
                 body.append("…（内容过长已截断，请使用 start_line=").append(resumeAt).append(" 继续读取）");
             }
-            return body.toString();
+            return withSandboxMarker(body.toString(), probe);
         } catch (WorkspaceAccessException rejected) {
             return "读取失败：" + rejected.getMessage();
-        } catch (IOException e) {
-            log.warn("[Agent][workspaceReadFile] 读取失败 err={}", e.getMessage(), e);
+        } catch (RuntimeException ex) {
+            log.warn("[Agent][workspaceReadFile] 读取失败 err={}", ex.getMessage(), ex);
             return "读取失败：文件读取异常，请稍后重试。";
         }
     }
@@ -264,75 +255,44 @@ public class WorkspaceFileTool {
      */
     @Tool(
             name = "workspaceListFiles",
-            description = "列出当前会话工作区里的所有文件及大小，用来确认之前落盘了哪些文件、该读哪个。无需参数。",
+            description = "列出当前会话工作区里的所有文件及大小，用来确认之前落盘了哪些文件、该读哪个。无需参数。"
+                    + "工作区经当前会话沙箱访问：容器可用时在容器内列出，否则为可见的目录隔离。",
             readOnly = true)
     public String listFiles(RuntimeContext runtimeContext) {
+        // 只读一次调用前的沙箱模式；成功返回后再读一次，前后都是容器才加【容器】标记
+        SandboxCallProbe probe = SandboxCallProbe.beginForRawSession(facade, sessionId(runtimeContext));
         try {
-            Path root = sandbox.sessionRoot(sessionId(runtimeContext));
-            // 只列普通文件；不跟随符号链接（walk 默认不跟随），避免把沙箱外的目录带出来
-            List<Path> files = new ArrayList<>();
-            boolean overflow = false;
-            try (Stream<Path> walk = Files.walk(root, MAX_LIST_DEPTH)) {
-                List<Path> all = walk.filter(Files::isRegularFile)
-                        .sorted(Comparator.comparing(path -> WorkspaceSandbox.relativeOf(root, path).toLowerCase(Locale.ROOT)))
-                        .toList();
-                for (Path path : all) {
-                    if (files.size() >= MAX_LIST_ENTRIES) {
-                        overflow = true;
-                        break;
-                    }
-                    files.add(path);
-                }
+            List<WorkspaceFileEntry> entries = facade.list(sessionId(runtimeContext),
+                    MAX_LIST_DEPTH, MAX_LIST_ENTRIES + 1);
+            if (entries.isEmpty()) {
+                return withSandboxMarker("当前会话工作区还没有任何文件。可以先用 workspaceWriteFile 落盘长文本。", probe);
             }
-
-            if (files.isEmpty()) {
-                return "当前会话工作区还没有任何文件。可以先用 workspaceWriteFile 落盘长文本。";
+            boolean overflow = entries.size() > MAX_LIST_ENTRIES;
+            if (overflow) {
+                entries = entries.subList(0, MAX_LIST_ENTRIES);
             }
 
             StringBuilder body = new StringBuilder();
-            body.append("当前会话工作区共 ").append(files.size()).append(" 个文件（路径前缀 ")
+            body.append("当前会话工作区共 ").append(entries.size()).append(" 个文件（路径前缀 ")
                     .append(VIRTUAL_PREFIX).append("）：\n");
-            for (Path path : files) {
-                long size;
-                try {
-                    size = Files.size(path);
-                } catch (IOException e) {
-                    // 单个文件取大小失败不影响整份清单；用占位说明，不返回异常原文
-                    size = -1L;
-                }
-                body.append("- ").append(VIRTUAL_PREFIX).append(WorkspaceSandbox.relativeOf(root, path))
-                        .append("（").append(size < 0 ? "大小未知" : formatBytes(size)).append("）\n");
+            for (WorkspaceFileEntry entry : entries) {
+                body.append("- ").append(VIRTUAL_PREFIX).append(entry.relativePath())
+                        .append("（").append(entry.size() < 0 ? "大小未知" : formatBytes(entry.size())).append("）\n");
             }
             if (overflow) {
                 body.append("…（文件过多，仅列出前 ").append(MAX_LIST_ENTRIES).append(" 个）");
             }
-            return body.toString().trim();
+            return withSandboxMarker(body.toString().trim(), probe);
         } catch (WorkspaceAccessException rejected) {
             return "列出文件失败：" + rejected.getMessage();
-        } catch (IOException e) {
-            log.warn("[Agent][workspaceListFiles] 列目录失败 err={}", e.getMessage(), e);
+        } catch (RuntimeException ex) {
+            log.warn("[Agent][workspaceListFiles] 列目录失败 err={}", ex.getMessage(), ex);
             return "列出文件失败：工作区目录读取异常，请稍后重试。";
         }
     }
 
     /**
-     * 供同目录下的车间类工具（比对 / 汇总 / 扫描 / 填空）复用沙箱闸门，<b>禁止</b>它们自己拼路径。
-     *
-     * <p>为什么开放这个方法：这些工具要读整份文件，而 {@link #readFile} 会加行号并分段截断，
-     * 不适合做结构化解析。开放解析器而不是开放沙箱实例，保证「绝对路径 / .. / 符号链接越界」
-     * 仍只有一份实现。
-     *
-     * @param runtimeContext 引擎注入的会话上下文
-     * @param fileName       相对 /workspace/ 的文件名
-     * @return 通过沙箱校验的绝对路径，调用方须自行确认它是普通文件
-     * @throws WorkspaceAccessException 会话缺失或路径越界
-     */
-    public Path resolveForTool(RuntimeContext runtimeContext, String fileName) {
-        return sandbox.resolveInside(sandbox.sessionRoot(sessionId(runtimeContext)), fileName);
-    }
-
-    /**
-     * 把整份文件读成 UTF-8 文本，供车间类工具做结构化解析。
+     * 把整份文件读成 UTF-8 文本，供车间类内置工具（比对 / 汇总 / 扫描 / 填空）做结构化解析。
      *
      * <p>与 {@link #readFile} 的分工：那个面向模型，加行号并分段截断；这个面向程序，
      * 一次读全。为避免把超大文件读进内存，超过 {@link #MAX_WHOLE_CHARS} 字符即拒绝，
@@ -344,42 +304,79 @@ public class WorkspaceFileTool {
      * @throws WorkspaceAccessException 会话缺失、路径越界、文件不存在或超过单文件上限
      */
     public String readWholeText(RuntimeContext runtimeContext, String fileName) {
-        Path target = resolveForTool(runtimeContext, fileName);
-        if (!Files.isRegularFile(target)) {
-            if (Files.isDirectory(target)) {
-                throw new WorkspaceAccessException("「" + fileName + "」是一个目录，不能当文件读取。");
-            }
-            throw new WorkspaceAccessException("文件不存在：/workspace/" + fileName + "，请先用 workspaceListFiles 确认。");
+        byte[] bytes = readWholeBytes(runtimeContext, fileName, MAX_WHOLE_BYTES);
+        String text = new String(bytes, StandardCharsets.UTF_8);
+        if (text.length() > MAX_WHOLE_CHARS) {
+            throw new WorkspaceAccessException("文件内容超过 " + MAX_WHOLE_CHARS
+                    + " 字符，超出单文件解析上限，请先拆分成多个文件。");
         }
+        return text;
+    }
+
+    /**
+     * 把整份文件读成字节，供表格等二进制解析器复用同一沙箱闸门。
+     *
+     * @param runtimeContext 会话上下文
+     * @param fileName       相对文件名
+     * @param maxBytes       允许读取的最大字节数
+     * @return 文件原始字节
+     * @throws WorkspaceAccessException 会话缺失、路径越界、文件不存在或超过上限
+     */
+    public byte[] readWholeBytes(RuntimeContext runtimeContext, String fileName, long maxBytes) {
         try {
-            // 先看字节数再读：4 倍字符上限足以覆盖中文 UTF-8，可挡住几 MB 的文件进堆
-            long size = Files.size(target);
-            if (size > MAX_WHOLE_BYTES) {
-                throw new WorkspaceAccessException("文件过大（" + formatBytes(size)
-                        + "），超出单文件解析上限，请先拆分成多个文件。");
-            }
-            String text = Files.readString(target, StandardCharsets.UTF_8);
-            if (text.length() > MAX_WHOLE_CHARS) {
-                throw new WorkspaceAccessException("文件内容超过 " + MAX_WHOLE_CHARS
-                        + " 字符，超出单文件解析上限，请先拆分成多个文件。");
-            }
-            return text;
-        } catch (IOException e) {
-            log.warn("[Agent][readWholeText] 读取失败 file={} err={}", fileName, e.getMessage(), e);
+            return facade.read(sessionId(runtimeContext), fileName, maxBytes);
+        } catch (WorkspaceAccessException ex) {
+            throw ex;
+        } catch (RuntimeException ex) {
+            log.warn("[Agent][readWholeBytes] 读取失败 file={} err={}", fileName, ex.getMessage(), ex);
             throw new WorkspaceAccessException("文件读取失败，请稍后重试。");
         }
+    }
+
+    /**
+     * 供车间工具写结果文件：走与 workspaceWriteFile 同一条门面与后缀闸门。
+     *
+     * @param runtimeContext 会话上下文
+     * @param fileName       相对文件名
+     * @param content        结果正文
+     * @param mode           覆盖 / 追加 / 仅新建
+     * @param maxBytes       单文件字节上限
+     * @return 写入结果
+     * @throws WorkspaceAccessException 校验或写入失败
+     */
+    public WorkspaceWriteResult writeRaw(RuntimeContext runtimeContext, String fileName, byte[] content,
+                                         WorkspaceWriteMode mode, long maxBytes) {
+        return facade.write(sessionId(runtimeContext), fileName, content, mode, maxBytes);
+    }
+
+    /**
+     * 供目录清单工具复用门面的列目录能力。
+     *
+     * @param runtimeContext 会话上下文
+     * @param maxDepth       递归深度
+     * @param maxEntries     最多条数
+     * @return 文件条目
+     * @throws WorkspaceAccessException 会话缺失或目录不可读
+     */
+    public List<WorkspaceFileEntry> listEntries(RuntimeContext runtimeContext, int maxDepth, int maxEntries) {
+        return facade.list(sessionId(runtimeContext), maxDepth, maxEntries);
+    }
+
+    /**
+     * @param runtimeContext 会话上下文
+     * @return 归一化会话键，供工具侧打诊断日志
+     * @throws WorkspaceAccessException 会话缺失
+     */
+    public String sessionKey(RuntimeContext runtimeContext) {
+        return facade.sessionKey(sessionId(runtimeContext));
     }
 
     /**
      * 供下载接口复用的沙箱路径解析。<b>这是本类唯一的对外安全出口</b>，
      * 下载 Controller 必须调用它，禁止另写一套路径拼接。
      *
-     * <p>为什么不复用 {@link #readFile}：读取接口面向模型，会截断、加行号、给中文提示；
-     * 下载需要原始字节流。但两者的<b>安全边界必须完全一致</b>，故共用 {@link WorkspaceSandbox#resolveInside}，
-     * 确保「能读到的文件才能下载」，反之亦然。
-     *
      * <p>与工具方法的区别在于会话标识来源：工具从引擎的 {@link RuntimeContext} 拿，
-     * 下载从 HTTP 的 sessionId 拿。归一规则仍走同一份 {@link WorkspaceSandbox#normalizeSessionKey(String)}，
+     * 下载从 HTTP 的 sessionId 拿。归一规则仍走同一份沙箱门面，
      * 因此 {@code trial-12-agent-3-987} 与 {@code trial-12} 指向同一个会话目录。
      *
      * @param sessionId 试跑会话主键（前端传来的数字串）
@@ -388,12 +385,40 @@ public class WorkspaceFileTool {
      * @throws WorkspaceAccessException 工作区不可用、文件名非法或路径越界
      */
     public Path resolveForDownload(String sessionId, String fileName) {
-        // 与工具侧同一条闸门：绝对路径、盘符、.. 与符号链接越界都在沙箱里被拦下
-        return sandbox.resolveInside(sandbox.sessionRoot("trial-" + sessionId), fileName);
+        // 与工具侧同一条闸门：绝对路径、盘符、.. 与符号链接越界都在门面里被拦下
+        return facade.resolveHostPath("trial-" + sessionId, fileName);
     }
 
     /**
-     * 从引擎上下文取 sessionId；缺失时交给沙箱拒绝，不在这里造占位值。
+     * 剥掉虚拟前缀只用于回显，不参与路径解析。
+     */
+    private static String normalized(String fileName) {
+        String value = fileName == null ? "" : fileName.trim().replace('\\', '/');
+        if (value.startsWith(VIRTUAL_PREFIX)) {
+            return value.substring(VIRTUAL_PREFIX.length());
+        }
+        if (value.startsWith("workspace/")) {
+            return value.substring("workspace/".length());
+        }
+        return value;
+    }
+
+    /**
+     * 成功结果按本次调用的真实后端补容器标记。
+     *
+     * <p>探针为空、调用前不是容器、或调用后已降级为目录，都不加标记；只影响展示文本，
+     * 不改返回给模型的业务正文（包装层会在回灌前剔除标记）。
+     *
+     * @param text  工具成功文案
+     * @param probe 本次调用探针，可空
+     * @return 容器调用带标记的文案，其余原样
+     */
+    private static String withSandboxMarker(String text, SandboxCallProbe probe) {
+        return SandboxCallMarker.markIfContainer(text, probe != null && probe.usedContainer());
+    }
+
+    /**
+     * 从引擎上下文取 sessionId；缺失时交给门面拒绝，不在这里造占位值。
      *
      * @param runtimeContext 引擎上下文，可空
      * @return 原始 sessionId，可能为 null

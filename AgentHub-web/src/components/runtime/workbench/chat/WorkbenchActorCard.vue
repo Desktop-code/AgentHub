@@ -223,7 +223,12 @@ import type {
 import { orderPreprocessItems } from '@/components/runtime/trialMessages'
 import { WORKFLOW_ROLE_LABEL } from '@/components/runtime/workbench/workbenchThinkTimeline'
 import { WORKFLOW_AVATAR_COLOR, isWorkflowAvatarCard } from '@/components/runtime/workbench/workbenchAvatar'
-import { aggregateToolPills, presentToolDetail, toolFaceName } from '@/components/runtime/workbench/workbenchToolPill'
+import {
+  aggregateToolPills,
+  presentToolDetail,
+  toolFaceName,
+  toolSandboxTag
+} from '@/components/runtime/workbench/workbenchToolPill'
 import {
   citationsFromToolSteps,
   type WorkbenchCitationView
@@ -600,16 +605,18 @@ function actorToolPills(card: ParticipantCard): ToolPillView[] {
  */
 function toolPhrase(pill: ToolPillView): string {
   const face = `【${toolFaceName(pill.name, toolTitleByName)}】`
+  // 只有本次调用确实走容器才标；目录隔离与旧回放没有该字段，保持原句
+  const tag = toolSandboxTag(pill.sandbox)
   if (pill.state === 'running') {
     const times = pill.total > 1 ? `（${pill.total}）` : ''
     return `正在调用${face}${times}…`
   }
   if (pill.state === 'done') {
     const times = pill.total > 1 ? `（${pill.total} 次）` : ''
-    return `已调用${face}${times}`
+    return `已调用${face}${times}${tag}`
   }
   const error = pill.firstError ? ` · ${pill.firstError}` : ''
-  return `${face}：成功 ${pill.ok} / 失败 ${pill.failed}${error}`
+  return `${face}：成功 ${pill.ok} / 失败 ${pill.failed}${error}${tag}`
 }
 
 /**

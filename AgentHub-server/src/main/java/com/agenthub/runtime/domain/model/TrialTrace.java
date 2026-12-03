@@ -1,5 +1,6 @@
 package com.agenthub.runtime.domain.model;
 
+import com.agenthub.runtime.domain.service.sandbox.SandboxMode;
 import lombok.Data;
 
 /**
@@ -19,4 +20,12 @@ public class TrialTrace {
     private String arguments;
     /** 推理全文或工具结果。调用方写入前再脱敏 */
     private String content;
+    /**
+     * 本次工具调用实际落的后端；仅 TOOL 有效，老数据 / 未采集时为 null。
+     *
+     * <p>它是「这一次调用」的结果，不是会话当前模式；中途降级时，已完成的容器调用仍保留
+     * {@link SandboxMode#CONTAINER}，之后的目录调用为 {@link SandboxMode#DIRECTORY}。
+     * 前端只在 CONTAINER 时显示【容器】，null 一律不显示，避免旧回放被臆补。
+     */
+    private SandboxMode sandboxMode;
 }

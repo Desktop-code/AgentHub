@@ -25,6 +25,7 @@ import com.agenthub.runtime.domain.service.TextToolCallGuard;
 import com.agenthub.runtime.domain.service.TrialFailure;
 import com.agenthub.runtime.domain.service.TrialProgress;
 import com.agenthub.runtime.domain.service.WorkbenchChoiceCollector;
+import com.agenthub.runtime.domain.service.sandbox.SandboxCallSignals;
 import com.agenthub.runtime.infra.agentscope.builtin.MaScratchTool;
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.RuntimeContext;
@@ -216,9 +217,11 @@ public class ReActTrialExecutor {
         // 超长结果在这里就落盘：出站时只看到一堆 messages，已经分不清「哪条结果来自哪个工具」，
         // 也无法把落盘路径写回时间线给用户看。工具返回那一刻落盘，信息最全。
         // 统计对象随包装一起注入：工具跑在 boundedElastic 上，ThreadLocal 取不到。
+        // 容器调用信号：工具包装层按调用 id 记，事件采集层按同一 id 取；只服务展示，不改隔离
+        SandboxCallSignals sandboxSignals = new SandboxCallSignals();
         toolkit = ToolkitFileMarker.wrap(toolkit, generated, offload,
                 trialProperties.offloadChars(),
-                plan.getInjection());
+                plan.getInjection(), sandboxSignals);
         // 最外层重绑 RagToolContext：ToolExecutor 在 boundedElastic 上跑工具，主线程 ThreadLocal 不可见。
         // 带上本轮会话与用户：查询改写的出站要按这一轮记账（计量与 Trace 关联）。
         toolkit = ToolkitRagContext.wrap(toolkit, plan.getAgentId(), sessionId, userId);
@@ -292,7 +295,7 @@ public class ReActTrialExecutor {
                     .userId(Long.toString(userId))
                     .sessionId("trial-" + sessionId + "-agent-" + plan.getAgentId() + "-" + System.nanoTime())
                     .build();
-            TrialEventCollector collector = new TrialEventCollector(progress, budget, true);
+            TrialEventCollector collector = new TrialEventCollector(progress, budget, true, sandboxSignals);
             // 终答源码回显守卫只在本轮真的写过文件时生效
             collector.watchGeneratedFiles(() -> generated.snapshot().size());
             List<AgentEvent> events = agent.streamEvents(List.of(new UserMessage(userText)), context)

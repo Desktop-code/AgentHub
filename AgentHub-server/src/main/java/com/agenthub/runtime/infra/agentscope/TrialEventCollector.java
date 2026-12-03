@@ -8,6 +8,9 @@ import com.agenthub.runtime.domain.service.InternalToolNames;
 import com.agenthub.runtime.domain.service.RunBudget;
 import com.agenthub.runtime.domain.service.TrialProgress;
 import com.agenthub.runtime.domain.service.TrialTraceAccumulator;
+import com.agenthub.runtime.domain.service.sandbox.SandboxCallMarker;
+import com.agenthub.runtime.domain.service.sandbox.SandboxCallSignals;
+import com.agenthub.runtime.domain.service.sandbox.SandboxMode;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentResultEvent;
 import io.agentscope.core.event.ExceedMaxItersEvent;
@@ -41,6 +44,13 @@ public final class TrialEventCollector {
     private final TrialTraceAccumulator traces = new TrialTraceAccumulator();
     private final TrialProgress progress;
     private final RunBudget budget;
+    /**
+     * 本轮容器调用信号；可空。
+     *
+     * <p>工具结果包装层按 toolCallId 记下「这条调用走了容器」，这里在结果结束时取走，
+     * 落到本次 trace 并决定调用行是否带【容器】。为空时按「未采集」处理，不显示标记。
+     */
+    private final SandboxCallSignals sandboxSignals;
     /**
      * true：ReAct 多轮。正文同样边生成边推，但一旦开始调工具就把已推那段撤回、改记推理。
      * false：无工具单轮调用，正文按增量直接当终答推。
@@ -125,9 +135,21 @@ public final class TrialEventCollector {
      *                            确认要调工具就整段进思考，确认是终答再按真实增量放出
      */
     public TrialEventCollector(TrialProgress progress, RunBudget budget, boolean narrationBeforeTool) {
+        this(progress, budget, narrationBeforeTool, null);
+    }
+
+    /**
+     * @param progress            边收边推。可空
+     * @param budget              可空；有则把超轮事件记成撞限
+     * @param narrationBeforeTool true 表示这一轮带工具：工具前的中途说明先压住
+     * @param sandboxSignals      本轮容器调用信号表，可空；空时所有调用行都不显示【容器】
+     */
+    public TrialEventCollector(TrialProgress progress, RunBudget budget, boolean narrationBeforeTool,
+                               SandboxCallSignals sandboxSignals) {
         this.progress = progress;
         this.budget = budget;
         this.narrationBeforeTool = narrationBeforeTool;
+        this.sandboxSignals = sandboxSignals;
     }
 
     /**
@@ -326,13 +348,19 @@ public final class TrialEventCollector {
         if (InternalToolNames.isQuiet(end.getToolCallName())) {
             return;
         }
+        // 信号只对这一条调用有效：取走即删除，后续同名但已降级为目录的调用不会被误标
+        boolean container = sandboxSignals != null && sandboxSignals.takeContainer(end.getToolCallId());
+        if (tool != null) {
+            tool.setSandboxMode(container ? SandboxMode.CONTAINER : null);
+        }
         obsSpans.onEnd(end.getToolCallId(), end.getToolCallName(), tool);
         emittedTools++;
         if (progress != null && tool != null) {
             progress.phase("tool");
             // 时间线与回灌同截，避免暗示模型看见了未回灌全文；obs span 仍用 traces 原文
             String body = displayToolResult(tool.getContent());
-            progress.tool(tool.getName(), tool.getArguments(), withFirstFailure(body, tool.isSuccess()),
+            progress.tool(tool.getName(), tool.getArguments(),
+                    SandboxCallMarker.markIfContainer(withFirstFailure(body, tool.isSuccess()), container),
                     tool.isSuccess());
         }
     }
@@ -547,8 +575,11 @@ public final class TrialEventCollector {
             }
             progress.phase("tool");
             // 补推的这条也要带首错：熔断短路常从这条路进来，不带就只剩一句「撞限」
+            // 容器标记只认这条 trace 自己的 sandboxMode；未采集到（null）就按不标处理
+            boolean container = trace.getSandboxMode() == SandboxMode.CONTAINER;
             progress.tool(trace.getName(), trace.getArguments(),
-                    withFirstFailure(displayToolResult(trace.getContent()), trace.isSuccess()),
+                    SandboxCallMarker.markIfContainer(
+                            withFirstFailure(displayToolResult(trace.getContent()), trace.isSuccess()), container),
                     trace.isSuccess());
         }
         emittedTools = seen;

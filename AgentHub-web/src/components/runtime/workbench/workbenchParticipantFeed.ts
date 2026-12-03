@@ -1457,7 +1457,8 @@ function summarizePhaseSteps(blocks: AssistantBlock[]): ProcessStep[] {
       steps.push({
         type: 'tool_call',
         title: failed ? `${name} · 失败` : name,
-        text: body || '（无参数）'
+        text: body || '（无参数）',
+        ...(block.sandbox === 'container' ? { sandbox: 'container' as const } : {})
       })
     }
     if (detail) {
