@@ -105,6 +105,19 @@ public final class GateReworkTexts {
     }
 
     /**
+     * 缺结论停等后用户选「让检查重新检查」的机械短交接。
+     *
+     * <p>不写「修复完成」：这一轮没有交付者补课，只是检查自己再跑一次。
+     * 前端按「重新检查」认新访次，把上一张停等卡和这次结论卡分开。
+     *
+     * @param gateLabel 闸门角色展示名
+     * @return 如「重新检查 · 游戏体验检查」
+     */
+    public static String retryCheckLine(String gateLabel) {
+        return "重新检查 · " + labelOr(gateLabel, "检查");
+    }
+
+    /**
      * @param unmet 未满足条件
      * @return 带序号的逐条清单；空时给一句明确占位
      */

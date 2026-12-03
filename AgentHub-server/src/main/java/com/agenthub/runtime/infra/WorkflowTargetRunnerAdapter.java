@@ -101,7 +101,8 @@ public class WorkflowTargetRunnerAdapter implements WorkflowTargetRunner {
             } catch (RuntimeException ex) {
                 log.warn("工作台工作流执行异常 workflowId={} sessionId={} type={} cause={}",
                         target.workflowId(), sessionId, ex.getClass().getSimpleName(), ex);
-                String reason = UserFacingText.safeMessage(ex, "工作流运行失败");
+                // 真实原因优先（如「模型流式响应超时」），其它基础设施异常才退回友好短句
+                String reason = TrialFailure.userText(ex, "工作流运行失败");
                 return withFiles(failedResult(collector, progress, "工作流" + label + "运行失败：" + reason));
             }
             // 出工作流后再看一次墙钟：超时按失败终态处理（run 本身已由引擎收口）

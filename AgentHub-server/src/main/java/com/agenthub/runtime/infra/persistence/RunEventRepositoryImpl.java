@@ -64,6 +64,17 @@ public class RunEventRepositoryImpl implements RunEventRepository {
 
     /** {@inheritDoc} */
     @Override
+    public List<RunEvent> listSummariesBySessionId(Long sessionId) {
+        if (sessionId == null) {
+            return List.of();
+        }
+        return mapper.listSummariesBySessionId(sessionId).stream()
+                .map(this::toDomain)
+                .toList();
+    }
+
+    /** {@inheritDoc} */
+    @Override
     public int nextSeq(Long sessionId) {
         RunEventEntity last = mapper.selectOne(new LambdaQueryWrapper<RunEventEntity>()
                 .eq(RunEventEntity::getSessionId, sessionId)

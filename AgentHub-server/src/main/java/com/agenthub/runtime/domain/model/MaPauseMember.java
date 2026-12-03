@@ -57,10 +57,18 @@ public class MaPauseMember {
     /** 目标方案汇总模型的推理 */
     private String conclusionReasoning;
     /**
-     * 串行队列步骤类型：NORMAL / REWORK / RECHECK / MAIN_FIX。
+     * 串行队列步骤类型：NORMAL / REWORK / RECHECK / CHECK_RETRY / MAIN_FIX。
      * 可空：老快照缺字段时按普通步续跑，不启动报错。
      */
     private String stepKind;
+
+    /**
+     * 缺结论停等后用户选「让检查重新检查」的续跑步类型。
+     *
+     * <p>单独标记：这次重检要按新访次投影（新机械路由行、新卡），
+     * 不能把新结论追加到上一轮的停等卡里。
+     */
+    public static final String STEP_CHECK_RETRY = "CHECK_RETRY";
     /** 所属闸门路由键；普通步为空 */
     private String gateKey;
     /** 被打回的交付者 / 主纠错对象路由键；普通步为空 */
@@ -69,6 +77,20 @@ public class MaPauseMember {
     private List<String> unmet = new ArrayList<>();
     /** 检查上一轮成文结论；复检对照用；主纠错时亦可夹带上一版产物 */
     private String previousGateText;
+    /**
+     * 本轮计划里的前置成员 key；空表示无依赖。
+     *
+     * <p>续跑时按原计划顺序恢复：依赖只指向更早成员，因此已完成的前置一定在 done 或
+     * remaining 的更前位置，串行续跑不会把有依赖的步骤提前派出去。
+     */
+    private List<String> dependsOn = new ArrayList<>();
+    /**
+     * 该成员在原计划里的步序号（从 1 开始）；旧等待行 / 非计划停等为空。
+     *
+     * <p>并行波次可能让「计划序号在停等成员之后」的独立步骤先完成；续跑按这个序号
+     * 重排 done + paused + remaining，计划卡与依赖顺序才不会因为完成先后被打乱。
+     */
+    private Integer planIndex;
 
     /**
      * 还原成参与者身份。

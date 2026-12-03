@@ -27,12 +27,11 @@ import java.util.Map;
  * <p>职责边界：
  * <ul>
  *   <li>只在业务方案（非智能网关、非嵌套层）打开本轮计划时创建；</li>
- *   <li>成员来自 {@link SchemePlanRoster} 按方案候选生成的第一版计划（先确认 → 交付，
- *       询问在前、实现在后）；判路由命中只作参考 / 兜底。key 恒为候选 route_key，
- *       不自由写 Agent 名字；</li>
+ *   <li>成员来自方案主产出的合法计划（{@link #startPlanned}），key 恒为候选 route_key，
+ *       依赖 / 并行 / 闸门声明都按方案主写出的那份计划锁定；旧入口 {@link #start} 仅作兼容；</li>
  *   <li>计划卡与 STEP 走现有 {@link TrialProgress#plan} / {@link TrialProgress#step}，
  *       前端沿用同一张卡按 planId 原位更新，不另开时间线；</li>
- *   <li>成员按现有角色标记写成 WORK / GATE；闸门声明仍为空，回修 / 并行 / 动态加人只留字段。</li>
+ *   <li>成员按方案主校验后的角色写成 WORK / GATE；闸门回修仍消费锁定计划里的闸门声明。</li>
  * </ul>
  *
  * <p>派工身份：{@link MaRoundPlan#dispatchId(int, int)} 由 planId + 步序号 + 轮次组成，
@@ -73,6 +72,13 @@ public final class SchemeRoundPlanTracker {
     private boolean maMainCorrection;
     /** 某一步当前应展示的轮次；首轮为 1，交回补课与复检用回修轮次覆盖。 */
     private final Map<String, Integer> stepRounds = new HashMap<>();
+    /**
+     * 本轮计划是否已经按失败收口。
+     *
+     * <p>失败可能从执行器（知道具体步）与拓扑入口（只知道最后一步）各上抛一次；
+     * 计划卡与步骤只能收一次，否则刷新后会出现两张互相矛盾的 FAILED 卡。
+     */
+    private boolean failed;
 
     private SchemeRoundPlanTracker(TrialProgress progress, MaRoundPlan plan, int offset, int depth) {
         this.progress = progress;
@@ -82,13 +88,15 @@ public final class SchemeRoundPlanTracker {
     }
 
     /**
-     * 首次执行：把已定稿的第一版计划成员落成计划卡。
+     * 首次执行（兼容入口）：把已定稿的第一版计划成员落成计划卡。
+     *
+     * <p>新链路由方案主规划走 {@link #startPlanned}；本方法保留给旧调用与窄测。
      *
      * @param maDefId  方案 id
      * @param depth    嵌套层级（本刀只允许 0）
      * @param parentKey 当前层方案路由键；根层为空
      * @param turnKey  本轮稳定键（事件序号）
-     * @param intents  已由 {@link SchemePlanRoster} 按方案候选排好的第一版计划成员（顺序即派工顺序）
+     * @param intents  已定稿的第一版计划成员（顺序即派工顺序）
      * @param progress 计划 / 步骤出口；可空（空则不展示，但落库包装器仍会收到）
      * @return 跟踪器；intents 为空时返回 null
      */
@@ -98,13 +106,13 @@ public final class SchemeRoundPlanTracker {
     }
 
     /**
-     * 首次执行，并带上本轮闸门声明（检查 / 验收等角色与回修目标）。
+     * 首次执行（兼容入口），并带上本轮闸门声明。
      *
      * @param maDefId   方案 id
      * @param depth     嵌套层级（本刀只允许 0）
      * @param parentKey 当前层方案路由键；根层为空
      * @param turnKey   本轮稳定键（事件序号）
-     * @param intents   已由 {@link SchemePlanRoster} 按方案候选排好的第一版计划成员
+     * @param intents   已定稿的第一版计划成员
      * @param gates     闸门声明；为空表示本轮没有闸门，行为与改前一致
      * @param progress  计划 / 步骤出口；可空
      * @return 跟踪器；intents 为空时返回 null
@@ -126,6 +134,38 @@ public final class SchemeRoundPlanTracker {
             members.add(member);
         }
         MaRoundPlan plan = new MaRoundPlan(planId, 1, members, gates, MaPlanJoin.DEFAULT, null);
+        return new SchemeRoundPlanTracker(progress, plan, 0, depth);
+    }
+
+    /**
+     * 首次执行：直接使用方案主产出的合法计划成员（已按计划顺序排好）。
+     *
+     * <p>与 {@link #start(Long, int, String, String, List, List, TrialProgress)} 的区别：
+     * 成员不再从 intents 反推，而是保留方案主写出的 task / dependsOn / role；
+     * 闸门声明由平台校验后的交回目标生成，执行与停等继续消费这份锁定计划。
+     *
+     * @param maDefId   方案 id
+     * @param depth     嵌套层级
+     * @param parentKey 当前层方案路由键；根层为空
+     * @param turnKey   本轮稳定键（事件序号）
+     * @param members   方案主计划成员（顺序即执行顺序）
+     * @param gates     闸门声明；可为空
+     * @param progress  计划 / 步骤出口；可空
+     * @return 跟踪器；成员为空时返回 null
+     */
+    public static SchemeRoundPlanTracker startPlanned(Long maDefId, int depth, String parentKey, String turnKey,
+                                                      List<MaPlanMember> members, List<MaPlanGate> gates,
+                                                      TrialProgress progress) {
+        if (members == null || members.isEmpty()) {
+            return null;
+        }
+        for (MaPlanMember member : members) {
+            if (member == null || member.key().isEmpty()) {
+                throw new TrialFailure("本轮计划无法锁定成员：方案主计划里有成员缺少 route_key");
+            }
+        }
+        String planId = planId(maDefId, depth, parentKey, turnKey);
+        MaRoundPlan plan = new MaRoundPlan(planId, 1, List.copyOf(members), gates, MaPlanJoin.DEFAULT, null);
         return new SchemeRoundPlanTracker(progress, plan, 0, depth);
     }
 
@@ -179,6 +219,31 @@ public final class SchemeRoundPlanTracker {
     }
 
     /**
+     * 停等续跑：直接按快照恢复出的完整计划顺序重建计划卡。
+     *
+     * <p>并行波次里可能「计划序号靠后的成员先完成、靠前的成员停在缺结论」，此时不能再用
+     * 「已完成数量」当 offset；成员按原计划顺序锁定，执行仍只跑 intents，光标按 key 定位。
+     *
+     * @param planId  原计划 id
+     * @param version 原计划版本
+     * @param depth   嵌套层级
+     * @param members 完整计划成员（顺序即原计划顺序）
+     * @param gates   已锁定的闸门声明
+     * @param progress 计划 / 步骤出口
+     * @return 跟踪器；planId 为空或 members 为空时返回 null
+     */
+    public static SchemeRoundPlanTracker resumePlanned(String planId, int version, int depth,
+                                                       List<MaPlanMember> members, List<MaPlanGate> gates,
+                                                       TrialProgress progress) {
+        if (planId == null || planId.isBlank() || members == null || members.isEmpty()) {
+            return null;
+        }
+        MaRoundPlan plan = new MaRoundPlan(planId.trim(), version, List.copyOf(members),
+                gates == null ? List.of() : List.copyOf(gates), MaPlanJoin.DEFAULT, null);
+        return new SchemeRoundPlanTracker(progress, plan, 0, depth);
+    }
+
+    /**
      * @return 本轮计划稳定 id
      */
     public String planId() {
@@ -226,9 +291,17 @@ public final class SchemeRoundPlanTracker {
         List<PlanStep> steps = new ArrayList<>(plan.size());
         for (int i = 0; i < plan.size(); i++) {
             MaPlanMember member = plan.members().get(i);
+            StringBuilder detail = new StringBuilder("角色：")
+                    .append(MaPlanMember.ROLE_GATE.equals(member.role()) ? "检查" : "执行")
+                    .append(" · 顺序 ").append(i + 1).append("/").append(plan.size());
+            if (!member.dependsOn().isEmpty()) {
+                detail.append(" · 等待 ").append(String.join("、", member.dependsOn()));
+            }
+            if (!member.task().isBlank()) {
+                detail.append(" · ").append(member.task());
+            }
             steps.add(new PlanStep(i + 1, member.title().isEmpty() ? member.key() : member.title(),
-                    "角色：" + (MaPlanMember.ROLE_GATE.equals(member.role()) ? "检查" : "执行")
-                            + " · 顺序 " + (i + 1) + "/" + plan.size()));
+                    detail.toString()));
         }
         emit(new PlanView(plan.planId(), PlanState.EXECUTING, steps, plan));
     }
@@ -240,6 +313,13 @@ public final class SchemeRoundPlanTracker {
      * @param intent     该步意图
      */
     public void beforeStep(int localIndex, RoutedIntent intent) {
+        // 续跑快照可能让「已完成成员」夹在停等成员之后：按 key 定位原计划步序号，
+        // 不用队列下标硬推，计划卡的 STEP / 光标才能原位更新。
+        String key = intent == null || intent.candidate() == null || intent.candidate().route() == null
+                ? "" : intent.candidate().route().getRouteKey();
+        if (key != null && !key.isBlank() && beginStepAt(key.trim()) > 0) {
+            return;
+        }
         int stepIndex = offset + localIndex + 1;
         MaPlanMember member = memberAt(stepIndex);
         if (member == null) {
@@ -335,8 +415,20 @@ public final class SchemeRoundPlanTracker {
      * @param text 步骤结果短文案（进计划卡，不承载完整正文）
      */
     public void closeAnsweredStep(String text) {
-        // offset 就是「已完成成员」的数量：最后一位已完成成员即被答复的询问者
-        int stepIndex = offset;
+        closeAnsweredStep(null, text);
+    }
+
+    /**
+     * 按路由键收口被答复的询问步：续跑计划顺序与「已完成数量」解耦后，不能再拿 offset 猜。
+     *
+     * @param key  被答复成员路由键；空则退回旧的 offset 规则
+     * @param text 步骤结果短文案
+     */
+    public void closeAnsweredStep(String key, String text) {
+        int stepIndex = key == null || key.isBlank() ? offset : plan.indexOf(key.trim());
+        if (stepIndex <= 0) {
+            stepIndex = offset;
+        }
         MaPlanMember member = stepIndex <= 0 ? null : memberAt(stepIndex);
         if (member == null) {
             return;
@@ -360,11 +452,45 @@ public final class SchemeRoundPlanTracker {
     /**
      * 整轮失败收口：光标停在最后一步，计划状态 FAILED；不伪装已通过。
      *
-     * @param cause 失败原因（只记日志，不进计划正文）
+     * @param cause 失败原因（只记日志与步骤短文案，不把整段堆栈写进计划正文）
      */
     public void fail(Throwable cause) {
-        log.warn("方案本轮计划失败 planId={} step={} cause={}", plan.planId(), lastStepIndex,
-                cause == null ? "unknown" : cause.getClass().getSimpleName());
+        failAt(null, cause);
+    }
+
+    /**
+     * 按成员失败收口：计划 FAILED，光标停在真正被打断的那一步，并把该 STEP 收成 FAILED。
+     *
+     * <p>为什么需要按 key：并行波次会先把同批成员的 STEP 都推成 RUNNING，
+     * 光看 {@link #lastStepIndex} 只能拿到最后一个 begin 的成员，超时就可能记错人。
+     * 串行链由执行器传入实际失败的 stepKey，入口拓扑再调 {@link #fail(Throwable)} 时只做幂等跳过。
+     *
+     * <p>已流出的正文和已写入的产物不在这里处理：它们归参与者卡与 FILE 事件，
+     * 本方法只收计划卡，不重写、不补造成员正文。
+     *
+     * @param memberKey 失败成员的路由键；空则退回最后一步
+     * @param cause     失败原因；空时步骤短文案用「未完成」
+     */
+    public void failAt(String memberKey, Throwable cause) {
+        // 执行器与拓扑可能各调一次：同一计划只收一次，避免重复 PLAN / STEP 帧
+        if (failed) {
+            return;
+        }
+        int stepIndex = memberKey == null || memberKey.isBlank()
+                ? lastStepIndex : plan.indexOf(memberKey.trim());
+        if (stepIndex <= 0) {
+            stepIndex = lastStepIndex;
+        }
+        String reason = TrialFailure.userText(cause, "未完成");
+        MaPlanMember member = memberAt(stepIndex);
+        if (stepIndex > 0 && member != null) {
+            // 步骤必须与计划一起收成 FAILED：只改计划状态会留下一条永远 RUNNING 的进度行
+            emitStep(stepIndex, member, StepState.FAILED, reason);
+            lastStepIndex = stepIndex;
+        }
+        failed = true;
+        log.warn("方案本轮计划失败 planId={} step={} member={} cause={}", plan.planId(), stepIndex,
+                member == null ? "" : member.key(), cause == null ? "unknown" : cause.getClass().getSimpleName());
         finishCursor(MaPlanCursor.STATE_FAILED, plan.size());
     }
 
@@ -643,7 +769,7 @@ public final class SchemeRoundPlanTracker {
     private void emitStep(int stepIndex, MaPlanMember member, StepState state, String text) {
         emitStepView(new StepView(stepIndex, member.title().isEmpty() ? member.key() : member.title(),
                 state, text, plan.planId(), member.key(), plan.cursor().round(),
-                plan.dispatchId(stepIndex, plan.cursor().round())));
+                plan.dispatchId(stepIndex, plan.cursor().round()), member.dependsOn()));
     }
 
     private void emit(PlanView view) {

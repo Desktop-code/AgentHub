@@ -35,6 +35,7 @@ import com.agenthub.runtime.domain.service.ChoiceCaptureHolder;
 import com.agenthub.runtime.domain.service.LeafChoiceHolder;
 import com.agenthub.runtime.domain.service.MaWaitStopIntent;
 import com.agenthub.runtime.domain.service.PlanJson;
+import com.agenthub.runtime.domain.service.TrialFailure;
 import com.agenthub.runtime.domain.service.TrialProgress;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -202,7 +203,7 @@ public class MaReplyResumer {
         int freshFrom = Math.max(0, Math.min(state.getSeedDoneSize(), done.size()));
         for (int i = freshFrom; i < done.size(); i++) {
             MaPauseMember member = done.get(i);
-            if (alreadyWritten.contains(keyOf(member))) {
+            if (alreadyWritten.contains(keyOf(member)) && !isCheckRetryVisit(member)) {
                 turnOnly.add(member);
             } else {
                 RouterTrialExecutor.RouteSegment segment = segmentOf(member);
@@ -213,7 +214,7 @@ public class MaReplyResumer {
         }
         MaPauseMember paused = state.getPausedMember();
         if (paused != null) {
-            if (alreadyWritten.contains(keyOf(paused))) {
+            if (alreadyWritten.contains(keyOf(paused)) && !isCheckRetryVisit(paused)) {
                 turnOnly.add(paused);
             } else {
                 RouterTrialExecutor.RouteSegment segment = segmentOf(paused);
@@ -236,6 +237,15 @@ public class MaReplyResumer {
              */
             if (firstWrite && state.getDepth() > 0) {
                 seq = timeline.appendParticipantRow(sessionId, seq, entryGateway(), written);
+                /*
+                 * 入口判定推理必须排在入口卡之后、方案卡之前：前端按「入口行之后、方案身份行之前
+                 * 的无身份 reasoning」归回入口卡；放到方案卡之后会被误认成方案主规划思考。
+                 * 这段只在首轮停等有值；重复停等已落过，不再写第二遍。
+                 */
+                if (state.getEntryReasoning() != null && !state.getEntryReasoning().isBlank()) {
+                    written.add(writer.append(sessionId, seq++, EventType.REASONING,
+                            state.getEntryReasoning(), null, null));
+                }
                 seq = timeline.appendParticipantRow(sessionId, seq, schemeCardOf(state), written);
             }
             // 首次停等补入口身份 / 判定推理 / 决策块；重复停等只补新成员段
@@ -552,7 +562,7 @@ public class MaReplyResumer {
             seq = timeline.appendPlanFrames(sessionId, seq, MaRoundPlanJournal.drain(), written);
             seq = appendOutcomes(sessionId, state, seq, MaRoundOutcomeJournal.drain(), written);
             timeline.appendRoundClosings(sessionId, seq, RoundPlanClosing.drain(), written);
-            String reason = UserFacingText.safeMessage(ex, "方案续跑失败");
+            String reason = TrialFailure.userText(ex, "方案续跑失败");
             log.warn("方案续跑失败，已落库已产生的过程 sessionId={} type={} reason={}",
                     sessionId, ex.getClass().getSimpleName(), reason);
             return Optional.of(new Resumed(failureTurn(reason), written, reason));
@@ -583,24 +593,25 @@ public class MaReplyResumer {
         if (outcomes == null || outcomes.isEmpty()) {
             return seq;
         }
+        List<RouterTrialExecutor.RouteSegment> allSegments = segmentsOf(outcomes);
+        if (allSegments.isEmpty()) {
+            return seq;
+        }
+        /*
+         * 检查缺结论后用户选了「让检查重新检查」：这次重检是同一成员的新访次，
+         * 必须整段补写新的机械路由行，前端才会另起一张结论卡；旧卡的停等问句与用户选择
+         * 已经在上方落库，保留为已结束的询问记录，不能和新结论叠在一起。
+         */
+        boolean checkRetry = state != null && state.getPausedMember() != null
+                && MaPauseMember.STEP_CHECK_RETRY.equals(state.getPausedMember().getStepKind());
         /*
          * 交接给下一位时，本轮所有 outcome 都是新上场的成员（询问者已收口、不再重跑），
          * 身份 / 路由都还没写过，按分段整段补写；否则第 0 位是被回复的那位，
          * 身份 / 路由已经写过，只追加它这次续跑新产生的思考与正文，卡片仍是同一张。
          */
-        if (handOffToNext(state, outcomes)) {
-            List<RouterTrialExecutor.RouteSegment> segments = new ArrayList<>();
-            for (ChildOutcome outcome : outcomes) {
-                RouterTrialExecutor.RouteSegment segment = segmentOf(outcome);
-                if (segment != null) {
-                    segments.add(segment);
-                }
-            }
-            if (segments.isEmpty()) {
-                return seq;
-            }
+        if (checkRetry || handOffToNext(state, outcomes)) {
             RouterTrialExecutor.RoutedTurn routed = new RouterTrialExecutor.RoutedTurn(
-                    "", null, segments, List.of(), null, null, null, null, null, null);
+                    "", null, allSegments, List.of(), null, null, null, null, null, null);
             return timeline.appendRouterSegments(sessionId, seq, routed, written);
         }
         ChildOutcome first = outcomes.get(0);
@@ -609,13 +620,7 @@ public class MaReplyResumer {
          * 卡片仍是同一张；回复行已在上方落库，这里不再重复写。
          */
         int next = timeline.appendParticipantTurn(sessionId, seq, first.turn(), written);
-        List<RouterTrialExecutor.RouteSegment> rest = new ArrayList<>();
-        for (int i = 1; i < outcomes.size(); i++) {
-            RouterTrialExecutor.RouteSegment segment = segmentOf(outcomes.get(i));
-            if (segment != null) {
-                rest.add(segment);
-            }
-        }
+        List<RouterTrialExecutor.RouteSegment> rest = segmentsOf(outcomes.subList(1, outcomes.size()));
         if (rest.isEmpty()) {
             return next;
         }
@@ -891,6 +896,26 @@ public class MaReplyResumer {
     }
 
     /**
+     * 一批成员结果 → 时间线分段；没有身份的行跳过（不建空卡）。
+     *
+     * @param outcomes 成员结果；可空
+     * @return 分段列表；不会为 null
+     */
+    private static List<RouterTrialExecutor.RouteSegment> segmentsOf(List<ChildOutcome> outcomes) {
+        if (outcomes == null || outcomes.isEmpty()) {
+            return List.of();
+        }
+        List<RouterTrialExecutor.RouteSegment> segments = new ArrayList<>();
+        for (ChildOutcome outcome : outcomes) {
+            RouterTrialExecutor.RouteSegment segment = segmentOf(outcome);
+            if (segment != null) {
+                segments.add(segment);
+            }
+        }
+        return segments;
+    }
+
+    /**
      * 本轮响应正文：优先最后一位有正文的成员，其次被回复成员，最后用一句明确的说明。
      *
      * @param outcomes 续跑结果
@@ -923,6 +948,28 @@ public class MaReplyResumer {
             return EventType.ASSISTANT.code().equalsIgnoreCase(event.getEventType());
         }
         return false;
+    }
+
+    /**
+     * 判断该成员是否是「让检查重新检查」之后的按新访次续跑。
+     *
+     * <p>重检沿用上一张停等卡的 routeKey，这个键一定已经进过 writtenKeys；
+     * 若再按旧口径走 turnOnly，新结论 / 新问句会被追加到旧停等卡上。
+     * 因此只要标记了 CHECK_RETRY，或路由行是平台机械生成的「重新检查 · …」，
+     * 都按新成员段写入，旧卡保留为已结束的询问记录。
+     *
+     * @param member 停等快照里的成员
+     * @return true 表示按新访次写路由行
+     */
+    private static boolean isCheckRetryVisit(MaPauseMember member) {
+        if (member == null) {
+            return false;
+        }
+        if (MaPauseMember.STEP_CHECK_RETRY.equals(member.getStepKind())) {
+            return true;
+        }
+        String line = member.getRouteLine();
+        return line != null && line.trim().startsWith("重新检查");
     }
 
     /**

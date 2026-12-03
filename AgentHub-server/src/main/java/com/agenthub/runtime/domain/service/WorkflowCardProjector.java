@@ -498,6 +498,38 @@ public final class WorkflowCardProjector implements WorkflowRunListener, Workflo
     }
 
     /**
+     * 从节点正文末尾撤回一段已经流出去的中途说明。
+     *
+     * <p>带工具的节点现在会把正文边生成边推；随后若又调用工具，这段其实是工具前说明，
+     * 必须从正文尾部摘掉（同一段会由 {@link #reasoning} 补进思考步），
+     * 否则节点完成时会被库里终答整段替换，看起来像「先出一段、再被吞掉重写」。
+     *
+     * <p>只按尾部完全一致删除：对不上（脱敏改写 / 超长截断 / 已被终答覆盖）就保持原样，
+     * 宁可多留一句说明，也不能误删真正的节点产出。
+     *
+     * @param nodeCode 节点编码
+     * @param text     需要撤回的文本；调用方保证与已追加的增量同源
+     */
+    @Override
+    public void retractAssistant(String nodeCode, String text) {
+        if (nodeCode == null || nodeCode.isBlank() || text == null || text.isEmpty()) {
+            return;
+        }
+        synchronized (this) {
+            StringBuilder buffer = liveOutput.get(liveKey(nodeCode));
+            if (buffer == null || buffer.length() < text.length()) {
+                return;
+            }
+            String tail = buffer.substring(buffer.length() - text.length());
+            if (!tail.equals(text)) {
+                return;
+            }
+            buffer.setLength(buffer.length() - text.length());
+        }
+        emitLiveThrottled();
+    }
+
+    /**
      * 节点写出文件：只记文件名与体积，不把文件正文塞进卡片；同名文件只留一份。
      *
      * @param nodeCode 节点编码

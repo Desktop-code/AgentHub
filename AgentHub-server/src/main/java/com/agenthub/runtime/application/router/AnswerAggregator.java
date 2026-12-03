@@ -773,5 +773,17 @@ public class AnswerAggregator {
             begin();
             delegate.assistant(delta);
         }
+
+        /**
+         * 正文撤回：原样转发给下游。
+         *
+         * <p>这里不建立汇总记录、也不回滚「已投递」：撤回后终答若由流式补上会再次走
+         * {@link #assistant(String)}；若终答整段走收尾（模型没走流式），
+         * {@code ReActTrialExecutor} 会在 finish 里自行补推，不需要本层改判。
+         */
+        @Override
+        public void assistantRetracted(String text) {
+            delegate.assistantRetracted(text);
+        }
     }
 }

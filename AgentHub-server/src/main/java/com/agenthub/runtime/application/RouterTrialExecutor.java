@@ -38,11 +38,13 @@ import com.agenthub.runtime.application.router.RouterClock;
 import com.agenthub.runtime.application.router.RouterObs;
 import com.agenthub.runtime.application.router.RouterTexts;
 import com.agenthub.runtime.application.router.WorkflowTargetRunner;
+import com.agenthub.runtime.application.router.GateReworkTexts;
 import com.agenthub.runtime.domain.model.EffectiveLimits;
 import com.agenthub.runtime.domain.model.AgentChoice;
 import com.agenthub.runtime.domain.model.ChildPlanPendingView;
 import com.agenthub.runtime.domain.model.GeneratedFile;
 import com.agenthub.runtime.application.router.MaRoundPlanScope;
+import com.agenthub.runtime.application.router.SchemePlanCoordinator;
 import com.agenthub.runtime.application.router.SchemePlanRoster;
 import com.agenthub.runtime.application.router.SchemeRoundPlanTracker;
 import com.agenthub.runtime.domain.model.MaPauseMember;
@@ -76,6 +78,7 @@ import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -190,6 +193,8 @@ public class RouterTrialExecutor {
     private final CriticLoopTopology criticLoopTopology;
     /** 竞争模板拓扑：跳过判路由的同题并行 → 选优，评委提示词与降级口径都在拓扑类里 */
     private final CompeteTopology competeTopology;
+    /** 方案主本轮计划生成；未装配 / 旧方案 / 智能网关为空，行为与改前一致 */
+    private final SchemePlanCoordinator schemePlanCoordinator;
 
     /**
      * 兼容构造：未装配工作流委托（窄测沿用）。
@@ -211,10 +216,37 @@ public class RouterTrialExecutor {
                                PlanTrialExecutor planRunner, ChildPlanApprovalRegistry childApprovals,
                                ThreadPoolTaskExecutor routerTaskExecutor) {
         this(routes, agents, loader, react, prompts, limitResolver, memory, planRunner, childApprovals,
-                routerTaskExecutor, null);
+                routerTaskExecutor, null, null);
     }
 
     /**
+     * 兼容构造：装配本轮计划规划器，但不装配工作流委托（窄测用）。
+     *
+     * @param routes                子路由
+     * @param agents                子 Agent 定义
+     * @param loader                ReAct 装配
+     * @param react                 官方 ReAct 执行
+     * @param prompts               父 Agent 判定/汇总也要带平台前缀
+     * @param limitResolver         父墙钟与子轮次
+     * @param memory                子 Agent 补记忆段并公布注入统计
+     * @param planRunner            PLAN_AND_EXECUTE 子执行（规划/逐步/汇总）
+     * @param childApprovals        子计划批准槽与待批登记（进程内）
+     * @param routerTaskExecutor    并行子执行池（有界队列 + CallerRuns），见 AsyncConfig
+     * @param schemePlanCoordinator 方案主本轮计划生成；可空表示不启用
+     */
+    public RouterTrialExecutor(AgentRouteRepository routes, AgentDefRepository agents,
+                               TrialBindingLoader loader, ReActTrialExecutor react, SystemPromptAssembler prompts,
+                               RuntimeLimitResolver limitResolver, TrialMemoryCoordinator memory,
+                               PlanTrialExecutor planRunner, ChildPlanApprovalRegistry childApprovals,
+                               ThreadPoolTaskExecutor routerTaskExecutor,
+                               SchemePlanCoordinator schemePlanCoordinator) {
+        this(routes, agents, loader, react, prompts, limitResolver, memory, planRunner, childApprovals,
+                routerTaskExecutor, null, schemePlanCoordinator);
+    }
+
+    /**
+     * 兼容构造：装配工作流委托，但本轮计划规划器为空（旧窄测 / 未启用本轮计划）。
+     *
      * @param routes             子路由
      * @param agents             子 Agent 定义
      * @param loader             ReAct 装配
@@ -227,13 +259,40 @@ public class RouterTrialExecutor {
      * @param routerTaskExecutor 并行子执行池（有界队列 + CallerRuns），见 AsyncConfig
      * @param workflowTargets    工作流目标执行委托（刀5B）；为空时工作流候选按「已跳过」处理
      */
+    public RouterTrialExecutor(AgentRouteRepository routes, AgentDefRepository agents,
+                               TrialBindingLoader loader, ReActTrialExecutor react, SystemPromptAssembler prompts,
+                               RuntimeLimitResolver limitResolver, TrialMemoryCoordinator memory,
+                               PlanTrialExecutor planRunner, ChildPlanApprovalRegistry childApprovals,
+                               ThreadPoolTaskExecutor routerTaskExecutor,
+                               WorkflowTargetRunner workflowTargets) {
+        this(routes, agents, loader, react, prompts, limitResolver, memory, planRunner, childApprovals,
+                routerTaskExecutor, workflowTargets, null);
+    }
+
+    /**
+     * 生产构造：全部执行拓扑 + 工作流委托 + 方案主本轮计划规划器。
+     *
+     * @param routes                 子路由
+     * @param agents                 子 Agent 定义
+     * @param loader                 ReAct 装配
+     * @param react                  官方 ReAct 执行
+     * @param prompts                父 Agent 判定/汇总也要带平台前缀
+     * @param limitResolver          父墙钟与子轮次
+     * @param memory                 子 Agent 补记忆段并公布注入统计
+     * @param planRunner             PLAN_AND_EXECUTE 子执行（规划/逐步/汇总）
+     * @param childApprovals         子计划批准槽与待批登记（进程内）
+     * @param routerTaskExecutor     并行子执行池（有界队列 + CallerRuns），见 AsyncConfig
+     * @param workflowTargets        工作流目标执行委托（刀5B）；为空时工作流候选按「已跳过」处理
+     * @param schemePlanCoordinator  方案主本轮计划生成；Spring 装配非空
+     */
     @Autowired
     public RouterTrialExecutor(AgentRouteRepository routes, AgentDefRepository agents,
                                TrialBindingLoader loader, ReActTrialExecutor react, SystemPromptAssembler prompts,
                                RuntimeLimitResolver limitResolver, TrialMemoryCoordinator memory,
                                PlanTrialExecutor planRunner, ChildPlanApprovalRegistry childApprovals,
                                @Qualifier("routerTaskExecutor") ThreadPoolTaskExecutor routerTaskExecutor,
-                               WorkflowTargetRunner workflowTargets) {
+                               WorkflowTargetRunner workflowTargets,
+                               SchemePlanCoordinator schemePlanCoordinator) {
         this.routes = routes;
         this.agents = agents;
         this.candidateLoader = new RouterCandidateLoader(routes, agents);
@@ -247,7 +306,8 @@ public class RouterTrialExecutor {
         this.childApprovals = childApprovals;
         this.routerTaskExecutor = routerTaskExecutor;
         this.workflowTargets = workflowTargets;
-        // 汇总（CONCAT/SUMMARIZE/VOTE）与判路由模型解析由协作者承担；构造器签名保持 10 参不变
+        this.schemePlanCoordinator = schemePlanCoordinator;
+        // 汇总（CONCAT/SUMMARIZE/VOTE）与判路由模型解析由协作者承担；构造参数只做装配，不在这里分派
         this.answers = new AnswerAggregator(loader, prompts, react);
         // 判路由决策独立成 RouterJudge：模板拓扑只依赖一个「选谁 / 按什么顺序」的结果，
         // 提示词仍走已装配的 RouterJudgePromptFactory，执行器不再内联单问 / 多问 / 入口偏好
@@ -268,7 +328,7 @@ public class RouterTrialExecutor {
         // 直播出口 / 停等边界 / 根解析都留在本执行器，评审环的阶段正文用静音版出口
         this.routerThenSequenceTopology = new RouterThenSequenceTopology(candidateLoader, children, answers,
                 assembler, outlet -> childBodyOutlet(outlet, true), RouterTrialExecutor::pauseScopeAllowed,
-                judge::chooseOrdered);
+                judge::chooseOrdered, schemePlanCoordinator);
         this.criticLoopTopology = new CriticLoopTopology(candidateLoader, children, answers, assembler,
                 outlet -> childBodyOutlet(outlet, false), agents);
         // 竞争模板：同题并行 + 选优；本模板不判路由，评委提示词与降级顺序随拓扑一起搬，
@@ -505,7 +565,7 @@ public class RouterTrialExecutor {
              * 本轮计划续跑：只认停等快照里已有的 planId，旧停等（无计划卡）不补造。
              * 已完成成员（含已答复的询问者）进计划卡补全，STEP 接着往下编号；同一 planId 原位更新。
              */
-            roundPlan = resumeRoundPlan(state, handOffToNext ? paused : null, intents, progress, byKey);
+            roundPlan = resumeRoundPlan(state, handOffToNext ? paused : null, progress, byKey);
             if (roundPlan != null) {
                 MaRoundPlanScope.bind(roundPlan);
                 // 回修计数随快照恢复：同一闸门沿用已用掉的打回次数，续跑后不会重新获得自动补课名额
@@ -523,7 +583,7 @@ public class RouterTrialExecutor {
                         ? java.util.Map.of() : state.getMainReworks());
                 // 询问者不再重跑：原位把它的 STEP 收成完成，计划卡才不会一直停在第 N 步 RUNNING
                 if (handOffToNext) {
-                    roundPlan.closeAnsweredStep("已答复");
+                    roundPlan.closeAnsweredStep(paused == null ? null : paused.getRouteKey(), "已答复");
                 }
             }
             MaPauseScope resumeScope = handOffToNext
@@ -546,6 +606,18 @@ public class RouterTrialExecutor {
             GateReworkPolicy gatePolicy = roundPlan == null
                     ? null
                     : GateReworkPolicy.ofLocked(lockedGates, gatePool);
+            /*
+             * 缺结论停等后用户选了「让检查重新检查」：本次重检是同一成员的新访次。
+             * 替换成一条新的机械路由行，前端才会另起一张检查卡，而不是把新结论追加到
+             * 上一张「没有给出可执行结论」的停等卡里；上一轮的停等与用户选择保留在旧卡。
+             */
+            if (!handOffToNext && paused != null && pausedIntent != null
+                    && MaPauseMember.STEP_CHECK_RETRY.equals(paused.getStepKind())
+                    && !intents.isEmpty()) {
+                intents.set(0, new RoutedIntent(pausedIntent.candidate(), pausedIntent.subQuery(),
+                        pausedIntent.reason(), GateReworkTexts.retryCheckLine(paused.getParticipantName())));
+                log.info("检查重新检查按新访次续跑 sessionId={} key={}", sessionId, paused.getRouteKey());
+            }
             /*
              * 步骤元数据与 intents 同序：非交接时第一位是 paused（可能是补课/复检/主纠错），
              * 其后是 remaining；交接给下一位时 intents 全来自 remaining。
@@ -702,40 +774,46 @@ public class RouterTrialExecutor {
     /**
      * 停等续跑时恢复本轮计划：只认快照里已落库的 planId，旧停等不补造计划卡。
      *
-     * <p>已完成成员按原顺序补回计划成员，已答复的询问者紧随其后（它不再重跑，但仍是计划里的一步），
-     * 待续跑成员追加在后；STEP 编号由跟踪器按「已完成数」偏移，因此刷新与续跑不会出现两张卡，
-     * 计划成员也不会缩水。
+     * <p>并行波次可能让计划序号靠后的成员先完成；快照成员带 {@code planIndex} 时按原序号
+     * 重排 done + paused + remaining，计划卡、依赖顺序与续跑赋值都不会被完成先后打乱。
+     * 老快照没有序号时退回 done → answered → paused → remaining 的旧顺序。
      *
      * @param state    已落库的停等快照
      * @param answered 已被用户答复、不再重跑的询问者；为空表示由第一位续跑成员自己接手
-     * @param intents  续跑成员
      * @param progress 计划 / 步骤出口
      * @param byKey    当前候选池（按 route_key），用于恢复已完成成员的执行 / 闸门角色
      * @return 恢复后的跟踪器；快照无计划或配置已关时为空
      */
     private static SchemeRoundPlanTracker resumeRoundPlan(MaPauseSnapshot state, MaPauseMember answered,
-                                                          List<RoutedIntent> intents, TrialProgress progress,
+                                                          TrialProgress progress,
                                                           Map<String, Candidate> byKey) {
         String planId = state.getMaPlanId();
         if (planId == null || planId.isBlank()) {
             return null;
         }
-        List<MaPlanMember> done = new ArrayList<>();
-        Set<String> seen = new LinkedHashSet<>();
-        List<MaPauseMember> members = state.getDone() == null ? List.of() : state.getDone();
-        // 已完成成员按快照顺序补回计划卡；某位不可用只跳过该位，不得清空全部门禁
+        // 先把快照里能定位的成员按 key 收齐：done / answered / paused / remaining 可能有重叠
+        Map<String, MaPauseMember> snapshotByKey = new LinkedHashMap<>();
+        collectSnapshotMembers(snapshotByKey, state.getDone());
+        collectSnapshotMember(snapshotByKey, answered);
+        collectSnapshotMember(snapshotByKey, state.getPausedMember());
+        collectSnapshotMembers(snapshotByKey, state.getRemaining());
+        List<MaPauseMember> ordered = new ArrayList<>(snapshotByKey.values());
+        // planIndex 为空的老快照统一排到最后，保留收集顺序；新快照按原计划步序号重排
+        ordered.sort(Comparator.comparingInt(member -> member.getPlanIndex() == null
+                ? Integer.MAX_VALUE : member.getPlanIndex()));
+        List<MaPlanMember> fullMembers = new ArrayList<>();
         List<RoutedIntent> roster = new ArrayList<>();
         Set<String> rosterKeys = new LinkedHashSet<>();
         boolean rosterComplete = byKey != null;
-        for (MaPauseMember member : members) {
-            addDoneMember(done, seen, member, byKey);
+        for (MaPauseMember member : ordered) {
+            if (member == null || member.getRouteKey() == null || member.getRouteKey().isBlank()) {
+                continue;
+            }
+            Candidate candidate = byKey == null ? null : byKey.get(member.getRouteKey().trim());
+            String role = SchemePlanRoster.isGate(candidate) ? MaPlanMember.ROLE_GATE : MaPlanMember.ROLE_WORK;
+            fullMembers.add(new MaPlanMember(member.getRouteKey(), member.getParticipantName(), role,
+                    member.getSubQuery(), member.getDependsOn()));
             rosterComplete &= addRosterIntent(roster, rosterKeys, member, byKey);
-        }
-        // 已答复的询问者并入已完成：少了这一位，计划成员与 STEP 编号都会缩水
-        addDoneMember(done, seen, answered, byKey);
-        rosterComplete &= addRosterIntent(roster, rosterKeys, answered, byKey);
-        if (intents != null) {
-            roster.addAll(intents);
         }
         /*
          * 门禁声明优先用停等快照锁定的那一份（与 GateReworkPolicy.ofLocked 同一份）。
@@ -749,8 +827,39 @@ public class RouterTrialExecutor {
             gates = rosterComplete ? SchemePlanRoster.gatesOf(roster) : List.of();
         }
         // 续跑这里不重发首版计划成员：计划卡已在库里，由 beforeStep / finish 原位推进光标与状态
-        return SchemeRoundPlanTracker.resume(planId, state.getMaPlanVersion(), state.getDepth(),
-                done, intents, gates, progress);
+        if (fullMembers.isEmpty()) {
+            return null;
+        }
+        return SchemeRoundPlanTracker.resumePlanned(planId, state.getMaPlanVersion(), state.getDepth(),
+                fullMembers, gates, progress);
+    }
+
+    /**
+     * 收集单个快照成员；空值直接忽略，避免 List.of(null) 抛 NPE。
+     *
+     * @param target 收集表
+     * @param member 快照成员
+     */
+    private static void collectSnapshotMember(Map<String, MaPauseMember> target, MaPauseMember member) {
+        if (member == null || member.getRouteKey() == null || member.getRouteKey().isBlank()) {
+            return;
+        }
+        target.putIfAbsent(member.getRouteKey().trim(), member);
+    }
+
+    /**
+     * 收集快照成员：同一 key 只留第一次出现的，避免 done 与 remaining 重复。
+     *
+     * @param target 收集表
+     * @param members 快照成员
+     */
+    private static void collectSnapshotMembers(Map<String, MaPauseMember> target, List<MaPauseMember> members) {
+        if (members == null) {
+            return;
+        }
+        for (MaPauseMember member : members) {
+            collectSnapshotMember(target, member);
+        }
     }
 
     /**
@@ -804,31 +913,6 @@ public class RouterTrialExecutor {
         }
         roster.add(intent);
         return true;
-    }
-
-    /**
-     * 把一位已完成成员补进计划成员表；键为空或重复时跳过。
-     *
-     * @param done   计划成员表
-     * @param seen   已加入的路由键
-     * @param member 停等快照成员
-     * @param byKey  当前候选池；用于按同一角色标记恢复闸门身份
-     */
-    private static void addDoneMember(List<MaPlanMember> done, Set<String> seen, MaPauseMember member,
-                                      Map<String, Candidate> byKey) {
-        if (member == null) {
-            return;
-        }
-        String key = member.getRouteKey() == null ? "" : member.getRouteKey().trim();
-        if (key.isEmpty() || !seen.add(key)) {
-            return;
-        }
-        String title = member.getParticipantName() == null || member.getParticipantName().isBlank()
-                ? key : member.getParticipantName();
-        // 快照只存展示信息；角色回到当前候选重新判断，刷新后续跑不会把闸门退回「执行」
-        String role = SchemePlanRoster.isGate(byKey == null ? null : byKey.get(key))
-                ? MaPlanMember.ROLE_GATE : MaPlanMember.ROLE_WORK;
-        done.add(new MaPlanMember(key, title, role));
     }
 
     /**
@@ -960,6 +1044,13 @@ public class RouterTrialExecutor {
         // 否则两层方案都分同名 route_key 时会被 putIfAbsent 认成同一个人，第二张卡不出。
         String schemeRouteKey = intent == null || intent.candidate() == null || intent.candidate().route() == null
                 ? "" : intent.candidate().route().getRouteKey();
+        /*
+         * 入口判定推理在进入方案层之前就写进了外层 TurnNotes；进入方案层后 execute 会换上一份
+         * 新的 TurnNotes，嵌套成员再触发停等时只带得走方案自己那份，入口那份会被换出线程上下文。
+         * 因此先抓住外层笔记，停等抛上来时补回快照，供 pauseRun 在入口卡之后落一条 reasoning。
+         */
+        TurnNotes outerNotes = TurnNotes.current();
+        boolean outermostEntry = MaNestedContext.depth() == 0;
         MaNestedContext.enter(schemeRouteKey);
         try {
             // parent 传 null：目标方案不需要任何 Agent 根，执行器按 spec 装配。
@@ -981,6 +1072,18 @@ public class RouterTrialExecutor {
             }
             return new MaTargetRunner.MaTargetResult(nested.turn(), notices, children, nested.judgeReasoning(),
                     nested.conclusionName(), nested.conclusionReasoning());
+        } catch (MaPauseSignal pause) {
+            /*
+             * 只有最外层入口这一趟才把外层笔记补进入口推理：更深层的停等，外层笔记属于
+             * 上一层方案，补进去会让入口卡拿到别人的思考。已有值时也不覆盖（续跑可能已带）。
+             */
+            if (outermostEntry && pause.state() != null
+                    && (pause.state().getEntryReasoning() == null
+                    || pause.state().getEntryReasoning().isBlank())
+                    && outerNotes != null && !outerNotes.judgeReasoning.toString().isBlank()) {
+                pause.state().setEntryReasoning(outerNotes.judgeReasoning.toString());
+            }
+            throw pause;
         } finally {
             MaNestedContext.exit();
             if (trace != null) {
@@ -1197,6 +1300,25 @@ public class RouterTrialExecutor {
                 }
                 bodyStreamed.set(Boolean.TRUE);
                 progress.assistant(delta);
+            }
+
+            /**
+             * 撤回本线程这一位刚流出去的正文候选（其实是工具前的中途说明）。
+             *
+             * <p>必须同时撤销「已出正文」登记：这段字已经从卡片上摘掉了，
+             * 收尾若没有新的终答，仍按现有口径补一句终态说明，不能留半截卡。
+             */
+            @Override
+            public void assistantRetracted(String text) {
+                if (text == null || text.isEmpty() || !liveBody) {
+                    return;
+                }
+                String id = current.get();
+                if (id != null && !id.isBlank()) {
+                    streamed.remove(id);
+                }
+                bodyStreamed.set(Boolean.FALSE);
+                progress.assistantRetracted(text);
             }
 
             /**

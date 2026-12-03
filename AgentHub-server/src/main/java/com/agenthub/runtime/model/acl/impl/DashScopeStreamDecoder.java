@@ -164,6 +164,15 @@ final class DashScopeStreamDecoder implements VendorStreamDecoder {
     }
 
     /**
+     * {@inheritDoc}
+     * 原生接口可能只给 finish_reason、不给 EOF；已收到且不是 error 时按说完处理。
+     */
+    @Override
+    public boolean completed() {
+        return finishReason != null && finishReason != UnifiedFinishReason.ERROR;
+    }
+
+    /**
      * @return 诊断用扩展字段；上游给了非常规 finish_reason 时带上原文
      */
     private Map<String, Object> diagnostics() {

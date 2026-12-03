@@ -16,6 +16,7 @@ import com.agenthub.runtime.domain.service.GateResultCaptureHolder;
 import com.agenthub.runtime.domain.service.MemberConclusionCaptureHolder;
 import com.agenthub.runtime.domain.service.LimitHitReasons;
 import com.agenthub.runtime.domain.service.ModelCallErrors;
+import com.agenthub.runtime.domain.service.ModelStreamTimeoutException;
 import com.agenthub.runtime.domain.service.RequiredToolArgs;
 import com.agenthub.runtime.domain.service.RunBudget;
 import com.agenthub.runtime.domain.service.RuntimeLimitResolver;
@@ -292,6 +293,8 @@ public class ReActTrialExecutor {
                     .sessionId("trial-" + sessionId + "-agent-" + plan.getAgentId() + "-" + System.nanoTime())
                     .build();
             TrialEventCollector collector = new TrialEventCollector(progress, budget, true);
+            // 终答源码回显守卫只在本轮真的写过文件时生效
+            collector.watchGeneratedFiles(() -> generated.snapshot().size());
             List<AgentEvent> events = agent.streamEvents(List.of(new UserMessage(userText)), context)
                     .doOnNext(event -> {
                         throwIfCancelled(sessionId);
@@ -336,8 +339,12 @@ public class ReActTrialExecutor {
             // 带 Throwable 打全栈：上层只会看到「模型调用失败」一类人话，真实 cause 只在这里可见
             log.warn("ReAct 执行失败 agentId={} type={} root={} cause={}",
                     plan.getAgentId(), ex.getClass().getSimpleName(), rootType(ex), CauseDigest.of(ex), ex);
+            if (ModelStreamTimeoutException.isStreamTimeout(ex)) {
+                // 流式空闲超时：失败卡与串行链都要认得出「流式响应超时」，不能降级成通用失败
+                throw new TrialFailure(ModelStreamTimeoutException.SUMMARY, LimitHitReasons.TIMEOUT, ex);
+            }
             if (isTimeout(ex) || System.nanoTime() >= budget.deadlineNanos()) {
-                throw new TrialFailure("撞限：timeout（试跑超时）", LimitHitReasons.TIMEOUT, ex);
+                throw new TrialFailure("撞限：timeout（运行超时）", LimitHitReasons.TIMEOUT, ex);
             }
             Throwable cause = ex;
             while (cause != null) {
@@ -641,6 +648,9 @@ public class ReActTrialExecutor {
             // 单轮调用（判路由 / 规划 / 汇总）失败：同样带栈，否则父模型这步只会剩一句人话
             log.warn("{} type={} root={} cause={}", failLabel, ex.getClass().getSimpleName(),
                     rootType(ex), CauseDigest.of(ex), ex);
+            if (ModelStreamTimeoutException.isStreamTimeout(ex)) {
+                throw new TrialFailure(ModelStreamTimeoutException.SUMMARY, LimitHitReasons.TIMEOUT, ex);
+            }
             if (isTimeout(ex)) {
                 throw new TrialFailure("撞限：timeout（" + timeoutLabel + "）", LimitHitReasons.TIMEOUT, ex);
             }
@@ -726,6 +736,9 @@ public class ReActTrialExecutor {
             // 与 oneShot 同口径：带栈记录真实的出站失败点
             log.warn("{} type={} root={} cause={}", failLabel, ex.getClass().getSimpleName(),
                     rootType(ex), CauseDigest.of(ex), ex);
+            if (ModelStreamTimeoutException.isStreamTimeout(ex)) {
+                throw new TrialFailure(ModelStreamTimeoutException.SUMMARY, LimitHitReasons.TIMEOUT, ex);
+            }
             if (isTimeout(ex) || System.nanoTime() >= budget.deadlineNanos()) {
                 throw new TrialFailure("撞限：timeout（" + timeoutLabel + "）", LimitHitReasons.TIMEOUT, ex);
             }
@@ -771,24 +784,26 @@ public class ReActTrialExecutor {
     }
 
     /**
-     * 判定 / 选优调用的进度出口：正文、推理、路由、工具一律不转发给用户。
+     * 判定 / 选优调用的进度出口：只放行思考，正文、路由、工具一律不转发给用户。
      *
-     * <p>这类单轮调用的正文是给解析器读的机器 JSON。推理通道里则是模型复述的路由草稿
-     * （条数上限、reason 字数、内部禁语、排序步骤），不是给用户看的思考。
-     * 用户可见的依据只留在真正分发时写出的路由行 reason 里。
-     * 若把推理原样推进时间线，方案思考框就会漏出这些草稿，回放又会把同一份再画一遍。
+     * <p>这类单轮调用的正文是给解析器读的机器 JSON，绝不能进消息流；但模型的思考属于
+     * 「这一步怎么判的」，入口块与方案分流块都要先出可折叠思考、再出结果句。
+     * 因此 phase 只透传 reasoning，reasoning 原样透传；路由行仍只由真正分发的那一步写。
      *
      * @param progress 下游出口；可空
-     * @return 丢弃判定草稿的出口；入参为空时返回 null
+     * @return 只放行思考的出口；入参为空时返回 null
      */
-    private static TrialProgress thinkingOnly(TrialProgress progress) {
+    static TrialProgress thinkingOnly(TrialProgress progress) {
         if (progress == null) {
             return null;
         }
         return new TrialProgress() {
             @Override
             public void phase(String phase) {
-                // 判定没有用户可见思考，也不转发「思考中」：否则状态条会空转一拍
+                // 只转发「思考中」：判定调用没有可见正文，answering 会让状态条空转
+                if ("reasoning".equals(phase)) {
+                    progress.phase(phase);
+                }
             }
 
             @Override
@@ -798,7 +813,8 @@ public class ReActTrialExecutor {
 
             @Override
             public void reasoning(String delta) {
-                // 路由草稿不进用户思考通道，见本方法说明
+                // 入口 / 方案分流的真实思考：直播与「刷新后仍在」都靠这一段
+                progress.reasoning(delta);
             }
 
             @Override

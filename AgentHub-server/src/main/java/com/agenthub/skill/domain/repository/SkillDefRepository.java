@@ -26,6 +26,17 @@ public interface SkillDefRepository {
     Optional<SkillDef> findById(Long id);
 
     /**
+     * 按调用名查 Skill（未删除范围内）。
+     *
+     * <p>用于平台内置能力按业务键取正文（如方案主「协调规划」Skill），
+     * 不经过列表分页，也不读遗留 content_md 列。
+     *
+     * @param name 调用名（业务键）
+     * @return Skill；不存在时为空。contentMd 为当前生效已发布版本正文
+     */
+    Optional<SkillDef> findByName(String name);
+
+    /**
      * 未删除范围内名称是否已被占用。逻辑删除行不占名。
      *
      * @param name      调用名

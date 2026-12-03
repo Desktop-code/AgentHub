@@ -91,6 +91,16 @@ final class ReasoningMemo implements TrialProgress {
         delegate.assistant(delta);
     }
 
+    /**
+     * 正文撤回：原样透传。本类只抄推理，不维护正文，因此没有可撤回的本地副本。
+     *
+     * @param text 已按正文推出去、现在要撤回的文本
+     */
+    @Override
+    public void assistantRetracted(String text) {
+        delegate.assistantRetracted(text);
+    }
+
     @Override
     public void deliverParticipantConclusion(String routeLine, String text) {
         delegate.deliverParticipantConclusion(routeLine, text);

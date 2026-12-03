@@ -354,6 +354,24 @@ public final class WorkflowAgentFileScope {
             }
         }
 
+        /**
+         * 撤回节点刚按正文推出的中途说明：从节点正文尾部摘掉。
+         *
+         * <p>紧随其后的 {@link #reasoning(String)} 会把同一段补进该节点的思考步，
+         * 与落库时间线保持一致，不会先当正文、完成时又被整段终答盖掉。
+         */
+        @Override
+        public void assistantRetracted(String text) {
+            if (text == null || text.isEmpty()) {
+                return;
+            }
+            try {
+                scope.stepSink.retractAssistant(nodeCode, text);
+            } catch (RuntimeException ex) {
+                // 展示旁路异常不打断 Agent 执行
+            }
+        }
+
         @Override
         public void file(GeneratedFile file) {
             if (file == null) {

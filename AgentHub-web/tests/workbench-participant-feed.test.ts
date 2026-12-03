@@ -845,6 +845,40 @@ test('文件和报错跟到当时的专家，不挂到方案或消息流底部',
   assert.equal(expert.steps.some((step) => step.type === 'tool_call'), true)
 })
 
+test('入口点名后规划即失败：没有专家 / 方案卡时，失败仍要挂在入口卡上', () => {
+  /*
+   * 用户手测：经智能网关提「做个五子棋」，方案主在派工前规划失败。
+   * 时间线上只有入口卡，ERROR 若按「必须找到专家卡」的口径丢弃，就只剩「交给某某」，
+   * 看不到这一轮已经失败。这里守住：没有可承接的专家 / 方案卡时，报错落到入口块；
+   * 入口的正文仍只放判定句，不把失败改写成入口结论。
+   */
+  const blocks: AssistantBlock[] = [
+    { kind: 'reasoning', text: '用户要做五子棋，先判断交给游戏研发团队', participantId: 'gw-ma-3' },
+    { kind: 'route', text: '路由到 游戏研发团队（game_team）', participantId: 'gw-ma-3' },
+    { kind: 'error', text: '方案主规划缺少内置 Skill「协调规划」，请执行 sql/data-init-agent.sql 后重试' }
+  ]
+  const cards = projectParticipantFeed({
+    routeTexts: ['路由到 游戏研发团队（game_team）'],
+    lanes: [
+      {
+        kind: 'agent',
+        title: '执行',
+        participantId: 'gw-ma-3',
+        participantKind: 'gateway',
+        steps: [{ type: 'reasoning', title: '推理', text: '用户要做五子棋，先判断交给游戏研发团队' }]
+      }
+    ],
+    blocks,
+    streaming: false,
+    fallbackName: '智能网关',
+    entryName: '智能网关',
+    entryParticipantId: 'gw-ma-3'
+  })
+  assert.deepEqual(cards.map((card) => `${card.kind}:${card.title}`), ['gateway:智能网关'])
+  assert.equal(cards[0].lines.some((line) => line.includes('游戏研发团队')), true)
+  assert.ok(cards[0].errors.some((line) => line.includes('协调规划')), '失败说明不能丢')
+})
+
 test('入口点名的方案没有子专家时自己作答，网关块下面不再空白', () => {
   // 用户点名方案、方案没有再分下去：它自己就是作答方，不能按「分流空壳」删掉
   const blocks: AssistantBlock[] = [

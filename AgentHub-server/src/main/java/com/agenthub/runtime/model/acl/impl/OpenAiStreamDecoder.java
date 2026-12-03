@@ -147,6 +147,16 @@ final class OpenAiStreamDecoder implements VendorStreamDecoder {
     }
 
     /**
+     * {@inheritDoc}
+     * finish_reason 已到且不是 error，说明模型这一轮已经说完；
+     * 连接若只是没走 [DONE] / EOF，空闲超时不应把完整终答改判成超时。
+     */
+    @Override
+    public boolean completed() {
+        return finishReason != null && finishReason != UnifiedFinishReason.ERROR;
+    }
+
+    /**
      * @return 诊断用扩展字段；上游给了非常规 finish_reason 时带上原文
      */
     Map<String, Object> diagnostics() {

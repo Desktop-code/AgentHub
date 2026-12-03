@@ -17,7 +17,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * 1. 上游正常结束（读到 [DONE] 或自然 EOF）→ 补 completed + done；
  * 2. 上游缺结束标识直接断流 → 同上，结束原因按已观察到的状态推导；
  * 3. 上游报错（非 2xx / 解析崩溃）→ 先补 completed，再 error，再 done；
- * 4. 读空闲超时 → error(TIMEOUT) + done(TIMEOUT)；
+ * 4. 读空闲超时 → 未收到结束信号时 error(TIMEOUT) + done(TIMEOUT)；
+ *    若上游已给出 finish_reason / message_stop，只是连接不收尾，则按正常完成补 completed + done；
  * 5. 客户端取消 → 下游已无接收方，无法投递事件，只能标记并让 Reactor 释放上游连接。
  * 线程约束：无状态；所有可变状态都在 {@link #complete} 的单次订阅闭包内新建。
  */
@@ -59,9 +60,19 @@ final class StreamAssembler {
 
             return events
                     .concatWith(closing)
-                    // 异常收尾：先发 error 摘要再发 done，保证前端能结束 Loading
-                    .onErrorResume(error -> Flux.defer(() ->
-                            Flux.fromIterable(UpstreamFailures.errorEvents(error, decoder, doneSent))))
+                    /*
+                     * 异常收尾：先发 error 摘要再发 done，保证前端能结束 Loading。
+                     *
+                     * <p>唯一例外：上游已经给出 finish_reason / message_stop，只是连接迟迟不走
+                     * [DONE] 或 EOF，随后空闲超时。这时活已经干完，按正常收尾补 completed + done，
+                     * 不能把完整终答改判成「模型流式响应超时」；没有结束信号的静默仍是真超时。
+                     */
+                    .onErrorResume(error -> Flux.defer(() -> {
+                        if (error instanceof UpstreamIdleTimeoutException && decoder.completed()) {
+                            return closing;
+                        }
+                        return Flux.fromIterable(UpstreamFailures.errorEvents(error, decoder, doneSent));
+                    }))
                     // 客户端取消：下游已断开，无法再投递事件，只能标记并让 Reactor 释放上游连接
                     .doOnCancel(() -> doneSent.set(true))
                     // 最终兜底：任何路径都没发过 done 时补一个，杜绝「流结束了但前端还在 Loading」

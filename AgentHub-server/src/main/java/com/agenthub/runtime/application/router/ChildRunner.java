@@ -3,7 +3,6 @@ package com.agenthub.runtime.application.router;
 import com.agenthub.agent.domain.model.AgentDef;
 import com.agenthub.agent.domain.model.AgentRunMode;
 import com.agenthub.agent.domain.model.AgentRuntimeConfig;
-import com.agenthub.common.text.UserFacingText;
 import com.agenthub.obs.domain.ObsTraceHolder;
 import com.agenthub.obs.domain.ObsTraceScope;
 import com.agenthub.obs.domain.model.ObsStatus;
@@ -32,8 +31,10 @@ import com.agenthub.runtime.domain.model.MaRunSpec;
 import com.agenthub.runtime.domain.model.ParticipantView;
 import com.agenthub.runtime.domain.model.PendingPlan;
 import com.agenthub.runtime.domain.model.PlanState;
+import com.agenthub.runtime.domain.model.PlanView;
 import com.agenthub.runtime.domain.model.RunSession;
 import com.agenthub.runtime.domain.model.ScratchBoard;
+import com.agenthub.runtime.domain.model.StepView;
 import com.agenthub.runtime.domain.model.TrialPlan;
 import com.agenthub.runtime.domain.model.TrialTurn;
 import com.agenthub.runtime.domain.model.WorkflowRunView;
@@ -44,6 +45,7 @@ import com.agenthub.runtime.domain.service.ChoiceCaptureHolder;
 import com.agenthub.runtime.domain.service.EntryMaterialHolder;
 import com.agenthub.runtime.domain.service.FixedSequenceContext;
 import com.agenthub.runtime.domain.service.GateResultCaptureHolder;
+import com.agenthub.runtime.domain.service.GateVerdictText;
 import com.agenthub.runtime.domain.service.MemberConclusionCaptureHolder;
 import com.agenthub.runtime.domain.service.LimitHitReasons;
 import com.agenthub.runtime.domain.service.PromptInjectionHolder;
@@ -245,6 +247,24 @@ public class ChildRunner {
                                           String userText, long userId, long sessionId, long deadlineNanos,
                                           TrialProgress progress, ObsTraceScope trace, Long childParent,
                                           boolean isolateChild, boolean leafChoice) {
+        return runChildren(parent, intents, modelUser, userText, userId, sessionId, deadlineNanos, progress,
+                trace, childParent, isolateChild, leafChoice, false);
+    }
+
+    /**
+     * 同 {@link #runChildren(AgentDef, List, String, String, long, long, long, TrialProgress, ObsTraceScope,
+     * Long, boolean, boolean)}；{@code requireConclusion} 决定是否为每个并行子安装成员结论工具。
+     *
+     * <p>本轮计划的并行波次用 true：每位正常成员都要交一句话结论，缺了由外层挂停等；
+     * 其它并行模板保持 false，行为与改前一致。
+     *
+     * @param requireConclusion true 表示每个子安装结论工具并把结论写回 turn
+     * @return 与 intents 同序的子结果
+     */
+    public List<ChildOutcome> runChildren(AgentDef parent, List<RoutedIntent> intents, String modelUser,
+                                          String userText, long userId, long sessionId, long deadlineNanos,
+                                          TrialProgress progress, ObsTraceScope trace, Long childParent,
+                                          boolean isolateChild, boolean leafChoice, boolean requireConclusion) {
         if (intents.size() == 1) {
             /*
              * 单意图内联执行，不经过线程池；submitter 传当前线程即可（清理分支本就不会走到）。
@@ -254,9 +274,9 @@ public class ChildRunner {
             boolean previousSole = SoleChainHolder.allows();
             SoleChainHolder.set(true);
             try {
-                return List.of(runOneChild(parent, intents.get(0), modelUser, userText, userId, sessionId,
+                return List.of(runOneChildCaptured(parent, intents.get(0), modelUser, userText, userId, sessionId,
                         deadlineNanos, progress, trace, childParent, false, isolateChild, Thread.currentThread(),
-                        null, null, leafChoice));
+                        null, null, leafChoice, requireConclusion));
             } finally {
                 SoleChainHolder.restore(previousSole);
             }
@@ -265,7 +285,7 @@ public class ChildRunner {
         // 避免「池线程等子任务、子任务排队等线程」的自等待；结果与顺序与并行一致
         if (MaNestedContext.inside()) {
             return runChildrenInline(parent, intents, modelUser, userText, userId, sessionId, deadlineNanos,
-                    progress, trace, childParent, isolateChild);
+                    progress, trace, childParent, isolateChild, requireConclusion);
         }
         List<Future<ChildOutcome>> futures = new ArrayList<>(intents.size());
         // 并行子跑池线程：ThreadLocal 不跨线程继承，必须由提交线程把同一块草稿板带进 worker
@@ -278,9 +298,9 @@ public class ChildRunner {
                 futures.add(routerTaskExecutor.submit(
                         () -> ScratchContext.callAs(scratch, scratchOwner(intent), () ->
                                 EntryMaterialHolder.callAs(material, () ->
-                                        runOneChild(parent, intent, modelUser, userText, userId, sessionId,
+                                        runOneChildCaptured(parent, intent, modelUser, userText, userId, sessionId,
                                                 deadlineNanos, progress, trace, childParent, true, isolateChild,
-                                                submitter, null)))));
+                                                submitter, null, null, false, requireConclusion)))));
             }
             List<ChildOutcome> outcomes = new ArrayList<>(intents.size());
             for (int i = 0; i < futures.size(); i++) {
@@ -314,12 +334,27 @@ public class ChildRunner {
                         cancelPending(futures);
                         throw pause;
                     }
+                    /*
+                     * 时限失败不是「一子失败其它继续」：串行链撞限已停链，并行波次也必须同口径。
+                     * 先把已跑完的成员步骤收口，再把失败记到真正被打断的那一位，最后原样上抛，
+                     * 让入口按失败收口，不再开下一波、不再交下一位。
+                     */
+                    if (TrialFailure.isTimeout(cause) || TrialFailure.isCancelled(cause)) {
+                        cancelPending(futures);
+                        markCompletedPlanSteps(outcomes);
+                        failPlanAt(intents.get(i), cause);
+                        if (cause instanceof RuntimeException runtime) {
+                            throw runtime;
+                        }
+                        throw new TrialFailure(TrialFailure.userText(cause, "子 Agent 执行失败"),
+                                LimitHitReasons.TIMEOUT);
+                    }
                     // 包装层会吞掉原始栈，这里带 Throwable 打一次，保证并行子失败也有全栈
                     log.warn("并行子 Agent 执行失败 sessionId={} index={} type={} cause={}",
                             sessionId, i, cause.getClass().getSimpleName(), CauseDigest.of(cause), cause);
                     // 失败段正文会进终答拼接（用户可见）：统一走边界清洗，不给路径/端口/异常码
                     outcomes.add(ChildOutcome.failed(intents.get(i),
-                            UserFacingText.safeMessage(cause, "子 Agent 执行失败"))
+                            TrialFailure.userText(cause, "子 Agent 执行失败"))
                             .withParticipant(viewOf(intents.get(i))));
                 }
             }
@@ -356,7 +391,7 @@ public class ChildRunner {
     private List<ChildOutcome> runChildrenInline(AgentDef parent, List<RoutedIntent> intents, String modelUser,
                                                  String userText, long userId, long sessionId, long deadlineNanos,
                                                  TrialProgress progress, ObsTraceScope trace, Long childParent,
-                                                 boolean isolateChild) {
+                                                 boolean isolateChild, boolean requireConclusion) {
         /*
          * 只并行、不换道：目标方案的子必须真正并发（否则「路由并行」名不副实）。
          * 用独立线程池而不是外层 routerTaskExecutor，避免父线程占池 + 子任务排队 = 自等待。
@@ -364,7 +399,7 @@ public class ChildRunner {
          */
         if (intents.size() <= 1) {
             return runSequentialInline(parent, intents, modelUser, userText, userId, sessionId, deadlineNanos,
-                    progress, trace, childParent, isolateChild);
+                    progress, trace, childParent, isolateChild, requireConclusion);
         }
         ExecutorService lane = Executors.newFixedThreadPool(
                 Math.min(intents.size(), INLINE_PARALLELISM), inlineWorkerFactory());
@@ -387,9 +422,9 @@ public class ChildRunner {
                 futures.add(lane.submit(() -> MaNestedContext.callAt(nestedDepth, nestedParentKey, () ->
                         ScratchContext.callAs(scratch, scratchOwner(intent), () ->
                                 EntryMaterialHolder.callAs(material, () ->
-                                        runOneChild(parent, intent, modelUser, userText, userId, sessionId,
+                                        runOneChildCaptured(parent, intent, modelUser, userText, userId, sessionId,
                                                 deadlineNanos, progress, trace, childParent, true, isolateChild,
-                                                submitter, null))))));
+                                                submitter, null, null, false, requireConclusion))))));
             }
             List<ChildOutcome> outcomes = new ArrayList<>(intents.size());
             for (int i = 0; i < futures.size(); i++) {
@@ -404,10 +439,21 @@ public class ChildRunner {
                             .withParticipant(viewOf(intents.get(i))));
                 } catch (Exception ex) {
                     Throwable cause = ex instanceof ExecutionException && ex.getCause() != null ? ex.getCause() : ex;
+                    // 与并行链同口径：时限 / 中断立即停链，不能把被打断成员压成失败段继续下一波
+                    if (TrialFailure.isTimeout(cause) || TrialFailure.isCancelled(cause)) {
+                        cancelPending(futures);
+                        markCompletedPlanSteps(outcomes);
+                        failPlanAt(intents.get(i), cause);
+                        if (cause instanceof RuntimeException runtime) {
+                            throw runtime;
+                        }
+                        throw new TrialFailure(TrialFailure.userText(cause, "子 Agent 执行失败"),
+                                LimitHitReasons.TIMEOUT);
+                    }
                     log.warn("嵌套并行子执行失败 sessionId={} index={} type={} cause={}",
                             sessionId, i, cause.getClass().getSimpleName(), CauseDigest.of(cause), cause);
                     outcomes.add(ChildOutcome.failed(intents.get(i),
-                            UserFacingText.safeMessage(cause, "子 Agent 执行失败"))
+                            TrialFailure.userText(cause, "子 Agent 执行失败"))
                             .withParticipant(viewOf(intents.get(i))));
                 }
             }
@@ -436,25 +482,307 @@ public class ChildRunner {
     private List<ChildOutcome> runSequentialInline(AgentDef parent, List<RoutedIntent> intents, String modelUser,
                                                    String userText, long userId, long sessionId, long deadlineNanos,
                                                    TrialProgress progress, ObsTraceScope trace, Long childParent,
-                                                   boolean isolateChild) {
+                                                   boolean isolateChild, boolean requireConclusion) {
         List<ChildOutcome> outcomes = new ArrayList<>(intents.size());
         for (RoutedIntent intent : intents) {
             RouterClock.assertBefore(deadlineNanos);
             try {
-                outcomes.add(runOneChild(parent, intent, modelUser, userText, userId, sessionId, deadlineNanos,
-                        progress, trace, childParent, false, isolateChild, Thread.currentThread(), null));
+                outcomes.add(runOneChildCaptured(parent, intent, modelUser, userText, userId, sessionId,
+                        deadlineNanos, progress, trace, childParent, false, isolateChild,
+                        Thread.currentThread(), null, null, false, requireConclusion));
             } catch (MaPauseSignal pause) {
                 // 停等不是失败：单链停止由入口落等待态，这里不能压成「子 Agent 执行失败」
                 throw pause;
             } catch (RuntimeException ex) {
-                // 与并行链同口径：单子失败不打断其它子，正文走边界清洗
+                // 时限 / 中断与并行链同口径：立即停链，不能把被打断成员当成失败段继续
+                if (TrialFailure.isTimeout(ex) || TrialFailure.isCancelled(ex)) {
+                    markCompletedPlanSteps(outcomes);
+                    failPlanAt(intent, ex);
+                    throw ex;
+                }
+                // 其余单子失败不打断其它子，正文走边界清洗
                 log.warn("嵌套编排子执行失败 agentId={} type={} cause={}",
                         rootId(parent), ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
-                outcomes.add(ChildOutcome.failed(intent, UserFacingText.safeMessage(ex, "子 Agent 执行失败"))
+                outcomes.add(ChildOutcome.failed(intent, TrialFailure.userText(ex, "子 Agent 执行失败"))
                         .withParticipant(viewOf(intent)));
             }
         }
         return outcomes;
+    }
+
+    /**
+     * 按方案主锁定的本轮计划执行 DAG：依赖已满足且彼此独立的 WORK 步骤并发派工，
+     * 询问 / 闸门 / 委托目标 / 有依赖的步骤作为串行屏障，等齐后再推进。
+     *
+     * <p>计划卡仍走同一 {@link SchemeRoundPlanTracker}：并行波次逐个推 STEP RUNNING，
+     * 收口时原位改 DONE / FAILED，不把并行假排成 1→2→3。屏障步骤复用
+     * {@link #runFixedSequenceInternal}，闸门打回、缺结论停等、主及时纠错口径不变。
+     *
+     * @param intents  已按计划选出的候选意图（key 与计划成员一致）
+     * @param members  方案主写出的计划成员（顺序即展示 / 派工顺序）
+     * @param runtime  运行配置
+     * @param pauseScope 停等边界；可空
+     * @param leafChoice 本链是否允许停等
+     * @param gatePolicy 闸门回修策略；可空
+     * @param spec     方案执行来源；可空
+     * @return 本轮全部成员结果，按实际完成顺序
+     */
+    public List<ChildOutcome> runPlanSteps(AgentDef parent, String modelUser, String userText, long userId,
+                                           long sessionId, long deadlineNanos, TrialProgress progress,
+                                           ObsTraceScope trace, Long childParent, List<RoutedIntent> intents,
+                                           List<MaPlanMember> members, AgentRuntimeConfig runtime,
+                                           MaPauseScope pauseScope, boolean leafChoice,
+                                           GateReworkPolicy gatePolicy, MaRunSpec spec) {
+        if (members == null || members.isEmpty()) {
+            return List.of();
+        }
+        SchemeRoundPlanTracker roundPlan = MaRoundPlanScope.current();
+        if (roundPlan == null) {
+            throw new TrialFailure("本轮计划已锁定，但执行器没有拿到计划坐标，无法按计划派工");
+        }
+        // 计划成员必须能映射到本轮候选意图：缺人就明确失败，不从平台任意拉人
+        Map<String, RoutedIntent> intentByKey = new LinkedHashMap<>();
+        if (intents != null) {
+            for (RoutedIntent intent : intents) {
+                String key = intentKey(intent);
+                if (!key.isEmpty()) {
+                    intentByKey.put(key, intent);
+                }
+            }
+        }
+        for (MaPlanMember member : members) {
+            if (!intentByKey.containsKey(member.key())) {
+                throw new TrialFailure("本轮计划成员「" + member.key() + "」不在已选候选中，无法派工");
+            }
+        }
+        Set<String> done = new LinkedHashSet<>();
+        List<ChildOutcome> all = new ArrayList<>();
+        List<FixedSequenceContext.PriorStep> prior = new ArrayList<>();
+        Map<String, Integer> priorIndex = new LinkedHashMap<>();
+        boolean previousSole = SoleChainHolder.allows();
+        SoleChainHolder.set(members.size() == 1);
+        try {
+            while (done.size() < members.size()) {
+                // 用户中断要在下一波派工前生效：停止标记落下后不再开新成员
+                if (Thread.currentThread().isInterrupted()) {
+                    Thread.interrupted();
+                    throw new TrialFailure("已中断", LimitHitReasons.CANCELLED);
+                }
+                List<MaPlanMember> ready = readyPlanMembers(members, done);
+                if (ready.isEmpty()) {
+                    // 校验阶段本应拦住成环 / 指向计划外；这里兜底为明确失败，绝不偷偷改名单
+                    throw new TrialFailure("本轮计划存在无法满足的依赖或成环，无法继续执行");
+                }
+                MaPlanMember head = ready.get(0);
+                RoutedIntent headIntent = intentByKey.get(head.key());
+                if (planNeedsSerial(head, headIntent)) {
+                    // 屏障 / 有依赖的步骤：走原串行核心，拿到前置摘要与闸门回修能力
+                    List<ChildOutcome> stepOutcomes = runFixedSequenceInternal(parent, modelUser, userText,
+                            userId, sessionId, deadlineNanos, progress, trace, childParent,
+                            List.of(headIntent), runtime, pauseScope, prior, null, leafChoice, gatePolicy, spec,
+                            null, false, all, true, intents);
+                    all.addAll(stepOutcomes);
+                    for (ChildOutcome outcome : stepOutcomes) {
+                        RoutedIntent stepIntent = intentOfOutcome(outcome, intentByKey);
+                        if (stepIntent != null) {
+                            updatePrior(prior, priorIndex, normalSequenceStep(stepIntent), outcome,
+                                    gatePolicy != null);
+                        }
+                    }
+                    done.add(head.key());
+                    continue;
+                }
+                // 收集连续可并行的独立 WORK：遇到屏障或有依赖的步骤就停，保证汇合点不被越过
+                List<MaPlanMember> batchMembers = new ArrayList<>();
+                List<RoutedIntent> batchIntents = new ArrayList<>();
+                for (MaPlanMember member : ready) {
+                    RoutedIntent intent = intentByKey.get(member.key());
+                    if (planNeedsSerial(member, intent)) {
+                        break;
+                    }
+                    batchMembers.add(member);
+                    batchIntents.add(intent);
+                }
+                // 逐个推 STEP RUNNING：直播 / 回放能同时看到多位成员正在跑，而不是假串行进度
+                for (MaPlanMember member : batchMembers) {
+                    roundPlan.beginStepAt(member.key());
+                }
+                List<ChildOutcome> stepOutcomes = runChildren(parent, batchIntents, modelUser, userText, userId,
+                        sessionId, deadlineNanos, progress, trace, childParent, true, false, true);
+                all.addAll(stepOutcomes);
+                /*
+                 * 先收口所有有结论的成员，再处理缺结论停等：
+                 * 并行波次里某一位缺结论时，同批其它已完成的成员不能被重置成未完成，
+                 * 否则续跑会把它们再派一遍，重复副作用。
+                 */
+                Set<String> completed = new LinkedHashSet<>();
+                List<Integer> missing = new ArrayList<>();
+                for (int i = 0; i < stepOutcomes.size(); i++) {
+                    ChildOutcome outcome = stepOutcomes.get(i);
+                    if (outcome != null && outcome.turn() != null && !outcome.skipped()
+                            && isBlankMemberConclusion(outcome)) {
+                        missing.add(i);
+                        continue;
+                    }
+                    completed.add(batchMembers.get(i).key());
+                }
+                for (int i = 0; i < stepOutcomes.size(); i++) {
+                    if (missing.contains(i)) {
+                        continue;
+                    }
+                    ChildOutcome outcome = stepOutcomes.get(i);
+                    MaPlanMember member = batchMembers.get(i);
+                    done.add(member.key());
+                    roundPlan.afterStepAt(member.key(), outcome);
+                    updatePrior(prior, priorIndex, normalSequenceStep(batchIntents.get(i)), outcome,
+                            gatePolicy != null);
+                    // 与串行同口径：真正跑完的成员才写结果旁路；停等中的成员由快照统一补写
+                    MaRoundOutcomeJournal.record(outcome);
+                }
+                if (!missing.isEmpty()) {
+                    // 缺结论属于执行期停等，不在生成阶段用代码改写计划
+                    int at = missing.get(0);
+                    MaPlanMember member = batchMembers.get(at);
+                    RoutedIntent intent = batchIntents.get(at);
+                    AgentChoice choice = MemberConclusionTexts.missingChoice(labelOf(intent),
+                            roundPlan.missingVerdictCount(member.key()));
+                    publishChoice(choice);
+                    if (pauseScope == null || !leafChoice) {
+                        throw new TrialFailure("成员没有给出结论，但当前运行不允许停等");
+                    }
+                    throw buildPlanPauseSnapshot(pauseScope, roundPlan, gatePolicy, intents,
+                            normalSequenceStep(intent), List.of(), stepOutcomes.get(at), choice, all,
+                            sessionId, completed);
+                }
+                // 本波收口后用户可能已经点停止：下一波开跑前统一在中断检查处结束
+                if (Thread.currentThread().isInterrupted()) {
+                    Thread.interrupted();
+                    throw new TrialFailure("已中断", LimitHitReasons.CANCELLED);
+                }
+            }
+            return all;
+        } finally {
+            SoleChainHolder.restore(previousSole);
+        }
+    }
+
+    /**
+     * @param members 本轮计划成员
+     * @param done    已完成成员键
+     * @return 依赖已满足、尚未完成的成员（保持计划顺序）
+     */
+    private static List<MaPlanMember> readyPlanMembers(List<MaPlanMember> members, Set<String> done) {
+        List<MaPlanMember> ready = new ArrayList<>();
+        for (MaPlanMember member : members) {
+            if (done.contains(member.key())) {
+                continue;
+            }
+            boolean satisfied = true;
+            for (String dependency : member.dependsOn()) {
+                if (!done.contains(dependency)) {
+                    satisfied = false;
+                    break;
+                }
+            }
+            if (satisfied) {
+                ready.add(member);
+            }
+        }
+        return ready;
+    }
+
+    /**
+     * @param member 计划成员
+     * @param intent 对应意图
+     * @return true 表示必须串行执行：询问 / 闸门 / 委托目标 / 有依赖
+     */
+    private static boolean planNeedsSerial(MaPlanMember member, RoutedIntent intent) {
+        return !member.dependsOn().isEmpty() || planBarrier(intent);
+    }
+
+    /**
+     * @param intent 候选意图
+     * @return true 表示该成员要等前面结果，不能与并行波次一起跑
+     */
+    private static boolean planBarrier(RoutedIntent intent) {
+        Candidate candidate = intent == null ? null : intent.candidate();
+        return candidate != null && (SchemePlanRoster.isAskOnly(candidate) || SchemePlanRoster.isGate(candidate)
+                || candidate.delegatedTarget());
+    }
+
+    /**
+     * @param outcome 成员结果
+     * @param intents 候选意图表
+     * @return 对应意图；找不到时 null
+     */
+    private static RoutedIntent intentOfOutcome(ChildOutcome outcome, Map<String, RoutedIntent> intents) {
+        if (outcome == null || outcome.key() == null) {
+            return null;
+        }
+        return intents.get(outcome.key());
+    }
+
+    /**
+     * @param intent 成员意图
+     * @return 普通步（用于前置摘要与计划步骤收口）
+     */
+    private static SequenceStep normalSequenceStep(RoutedIntent intent) {
+        return new SequenceStep(intent, intentKey(intent), SequenceKind.NORMAL, "", "", List.of(), "", false);
+    }
+
+    /**
+     * 把失败收口到真正被打断的那一位成员的计划步骤上。
+     *
+     * <p>只在有本轮计划坐标时生效；单 Agent / 普通路由没有计划卡，不必造一步。
+     *
+     * @param intent 被打断的成员意图；空则只按最后一步收口
+     * @param cause  失败原因
+     */
+    private static void failPlanAt(RoutedIntent intent, Throwable cause) {
+        SchemeRoundPlanTracker plan = MaRoundPlanScope.current();
+        if (plan != null) {
+            plan.failAt(intent == null ? null : intentKey(intent), cause);
+        }
+    }
+
+    /**
+     * 停链前把已经跑完的成员步骤原地收口。
+     *
+     * <p>并行波次里某一位撞限时，同批其它成员可能已经完成；若不补收口，
+     * 计划卡上会留下永远 RUNNING 的进度行，刷新后与失败终态矛盾。
+     * 只写 STEP 状态，不重写成员正文与产物。
+     *
+     * @param outcomes 已经取到的成员结果（与提交顺序一致）
+     */
+    private static void markCompletedPlanSteps(List<ChildOutcome> outcomes) {
+        SchemeRoundPlanTracker plan = MaRoundPlanScope.current();
+        if (plan == null || outcomes == null || outcomes.isEmpty()) {
+            return;
+        }
+        for (ChildOutcome outcome : outcomes) {
+            if (outcome == null || outcome.intent() == null) {
+                continue;
+            }
+            plan.afterStepAt(intentKey(outcome.intent()), outcome);
+        }
+    }
+
+    /**
+     * @param outcome 成员结果
+     * @return true 表示正常成员没交出一句话结论
+     */
+    private static boolean isBlankMemberConclusion(ChildOutcome outcome) {
+        String line = outcome == null || outcome.turn() == null ? "" : outcome.turn().getMemberConclusion();
+        return line == null || line.isBlank();
+    }
+
+    /**
+     * @param intent 候选意图
+     * @return 候选 route_key；缺失时为空串
+     */
+    private static String intentKey(RoutedIntent intent) {
+        return intent == null || intent.candidate() == null || intent.candidate().route() == null
+                ? "" : intent.candidate().route().getRouteKey();
     }
 
     /**
@@ -556,12 +884,50 @@ public class ChildRunner {
                                                String firstModelTextOverride, boolean leafChoice,
                                                GateReworkPolicy gatePolicy, MaRunSpec spec,
                                                List<MaPauseMember> stepSources, boolean resumePassFirst) {
+        return runFixedSequenceInternal(parent, modelUser, userText, userId, sessionId, deadlineNanos, progress,
+                trace, childParent, intents, runtime, pauseScope, seedPrior, firstModelTextOverride, leafChoice,
+                gatePolicy, spec, stepSources, resumePassFirst, null, false, null);
+    }
+
+    /**
+     * 串行执行核心（供原串行链与本轮计划的闸门 / 询问屏障复用）。
+     *
+     * <p>本轮计划的并行波次由 {@link #runPlanSteps} 负责；屏障步骤仍走这里，保证
+     * 闸门打回、缺结论停等、主及时纠错的口径与改前逐字一致。分段执行时用
+     * {@code seedOutcomes} 把此前成员结果带进来定位回修目标，用 {@code forceHandoff}
+     * 让单步屏障仍按「多步串行」拼前置摘要，用 {@code pauseRoster} 让停等快照拿到完整候选表。
+     *
+     * @param seedOutcomes 分段执行前已完成的结果；只用于回修 / 复检定位，不重复返回
+     * @param forceHandoff true 表示即使本次只跑一步，也按多步串行拼交接输入
+     * @param pauseRoster  停等快照可用的完整候选意图；空则沿用 {@code intents}
+     * @return 本次新增的成员结果，按实际执行顺序
+     */
+    private List<ChildOutcome> runFixedSequenceInternal(AgentDef parent, String modelUser, String userText,
+                                                        long userId, long sessionId, long deadlineNanos,
+                                                        TrialProgress progress, ObsTraceScope trace, Long childParent,
+                                                        List<RoutedIntent> intents, AgentRuntimeConfig runtime,
+                                                        MaPauseScope pauseScope,
+                                                        List<FixedSequenceContext.PriorStep> seedPrior,
+                                                        String firstModelTextOverride, boolean leafChoice,
+                                                        GateReworkPolicy gatePolicy, MaRunSpec spec,
+                                                        List<MaPauseMember> stepSources, boolean resumePassFirst,
+                                                        List<ChildOutcome> seedOutcomes, boolean forceHandoff,
+                                                        List<RoutedIntent> pauseRoster) {
         List<SequenceStep> queue = buildResumeQueue(intents, stepSources, resumePassFirst);
-        List<ChildOutcome> outcomes = new ArrayList<>(intents.size());
+        List<ChildOutcome> outcomes = new ArrayList<>();
+        // 分段执行时把历史结果带进来：闸门回修要按成员键找到上一版交付物；
+        // 返回时只截取本次新增段，避免上层把同一成员的结果重复汇总
+        int outcomeBase = 0;
+        if (seedOutcomes != null && !seedOutcomes.isEmpty()) {
+            outcomes.addAll(seedOutcomes);
+            outcomeBase = outcomes.size();
+        }
         List<FixedSequenceContext.PriorStep> prior = new ArrayList<>(
                 seedPrior == null ? List.of() : seedPrior);
         // 单子串行没有「前置」，与现网单意图对齐：允许继承父历史，否则硬隔离
         boolean single = intents.size() == 1;
+        // 计划屏障即使只跑一步，也要把此前成员的结论拼进输入；单 Agent 路径 forceHandoff 恒为 false
+        boolean handoffMulti = !single || forceHandoff;
         /*
          * 本层是不是单链：只有单链才允许下一层（目标方案）建停等边界。
          * 多子串行一旦停在某一位，快照里没有兄弟步的坐标，续跑只会把被停住的那条链跑完，
@@ -612,7 +978,7 @@ public class ChildRunner {
                 // 多步串行的输入固定为「本步子问 + 前面专家的成文结论」，不看上下文策略开关，
                 // 也不把工具 JSON / 父历史灌进去；并行不走本方法。单步交回既有解析。
                 String stepModelText = stepModelTextOf(step, userText, prior, outcomes, gatePolicy,
-                        single, firstModelTextOverride, index);
+                        handoffMulti, firstModelTextOverride, index);
                 boolean isolate;
                 if (step.isRework()) {
                     // 补课 / 复检只给结构化缺口与上一轮产出，不允许再吃父历史
@@ -668,10 +1034,28 @@ public class ChildRunner {
                                 rootId(parent), step.stepKey());
                         throw ex;
                     }
-                    // 默认「失败继续」：压成占位段，后续步仍能看到「该步未完成」而不是整条序列中断
-                    log.warn("固定串行第 {} 步失败 agentId={} type={} cause={}", outcomes.size() + 1,
+                    /*
+                     * 时限（流式空闲超时 / 墙钟超时）也不是「失败继续」：
+                     * 这一位终答已经写不完，继续跑会把它当「已完成」交给检查，甚至再交回一张空白卡。
+                     * 已流出的正文保留在卡上，串行在本步停下，由入口按失败收口。
+                     */
+                    if (TrialFailure.isTimeout(ex)) {
+                        /*
+                         * 先把计划卡收在真正被打断的这一步：入口拓扑只能拿到 lastStepIndex，
+                         * 并行波次里那个值可能是同批最后 begin 的成员，不在这里按 stepKey 定位就会记错人。
+                         */
+                        if (planBound && !step.stepKey().isEmpty()) {
+                            roundPlan.failAt(step.stepKey(), ex);
+                        }
+                        log.warn("固定串行撞限，立即结束本轮 agentId={} step={} type={} cause={}",
+                                rootId(parent), step.stepKey(), ex.getClass().getSimpleName(),
+                                CauseDigest.of(ex), ex);
+                        throw ex;
+                    }
+                    // 其余执行失败保留「失败继续」：压成占位段，后续步仍能看到「该步未完成」而不是整条序列中断
+                    log.warn("固定串行第 {} 步失败 agentId={} type={} cause={}", index + 1,
                             rootId(parent), ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
-                    outcome = ChildOutcome.failed(intent, UserFacingText.safeMessage(ex, "子 Agent 执行失败"))
+                    outcome = ChildOutcome.failed(intent, TrialFailure.userText(ex, "子 Agent 执行失败"))
                             .withParticipant(viewOf(intent));
                 } finally {
                     if (gateStep) {
@@ -683,6 +1067,21 @@ public class ChildRunner {
                 }
                 MaGateResult gateResult = gateCapture == null ? null : gateCapture.take();
                 MemberConclusion memberLine = memberCapture == null ? null : memberCapture.take();
+                /*
+                 * 结论工具是首选来源，但检查也可能把「通过：/不通过：」直接写在结论字段或正文开头。
+                 * 这种已经写出规范结论的检查不能再当成「没给可执行结论」停等；只认行首前缀与原因，
+                 * 不在长文中间捞，也不把任意长文当通过。
+                 */
+                if (gateResult == null && gateStep && outcome != null && outcome.turn() != null) {
+                    String conclusionField = memberLine != null
+                            ? memberLine.text() : outcome.turn().getMemberConclusion();
+                    MaGateResult textual = GateVerdictText.parse(conclusionField,
+                            outcome.turn().getAssistantText());
+                    if (textual != null) {
+                        gateResult = textual;
+                        log.info("闸门文本结论已识别 step={} verdict={}", step.stepKey(), textual.verdict());
+                    }
+                }
                 outcomes.add(outcome);
                 /*
                  * 停止可能刚好落在这一位模型返回之后：模型已经正常收卷，但用户已经点了停止。
@@ -816,7 +1215,8 @@ public class ChildRunner {
                         List<SequenceStep> remainingSteps = index + 1 < queue.size()
                                 ? new ArrayList<>(queue.subList(index + 1, queue.size()))
                                 : List.of();
-                        throw buildPlanPauseSnapshot(pauseScope, roundPlan, gatePolicy, intents, step,
+                        throw buildPlanPauseSnapshot(pauseScope, roundPlan, gatePolicy,
+                                pauseRoster != null ? pauseRoster : intents, step,
                                 remainingSteps, outcome, capturedChoice(), outcomes, sessionId);
                     }
                     throw buildPauseSnapshot(pauseScope, intentsOf(queue), index, outcomes, capturedChoice(), sessionId);
@@ -893,7 +1293,8 @@ public class ChildRunner {
                             gateResult == null ? 0 : gateResult.unmet().size());
                 }
             }
-            return outcomes;
+            // 分段执行只把本次新增段交回上层；历史结果已经由调用方掌握
+            return new ArrayList<>(outcomes.subList(outcomeBase, outcomes.size()));
         } finally {
             SoleChainHolder.restore(previousSole);
         }
@@ -936,6 +1337,14 @@ public class ChildRunner {
         REWORK,
         /** 补课后回闸门复检 */
         RECHECK,
+        /**
+         * 缺结论停等后用户选「让检查重新检查」：同一检查再跑一次。
+         *
+         * <p>不是闸门打回、也不是补课后的复检：不消耗回修次数，输入仍是用户这次答复。
+         * 单独成一种步骤，是为了让续跑入口给这次重检一条新的机械路由行，
+         * 上一轮停等卡和新结论卡才能分开投影。
+         */
+        CHECK_RETRY,
         /**
          * 主及时纠错把刚交卷的成员交回补偏离。
          *
@@ -1016,7 +1425,7 @@ public class ChildRunner {
      * @param prior                 前置摘要
      * @param outcomes              已执行结果（含本次回修的补课产出）
      * @param gatePolicy            闸门策略
-     * @param single                本层是否单步
+     * @param multiHandoff true 表示按「本步问题 + 前置结论」拼输入；false 表示普通单步，沿用既有父历史解析
      * @param firstModelTextOverride 续跑第一位覆盖
      * @param index                 队列下标
      * @return 模型输入；普通单步返回 null（沿用既有父历史解析）
@@ -1024,7 +1433,7 @@ public class ChildRunner {
     private static String stepModelTextOf(SequenceStep step, String userText,
                                           List<FixedSequenceContext.PriorStep> prior,
                                           List<ChildOutcome> outcomes, GateReworkPolicy gatePolicy,
-                                          boolean single, String firstModelTextOverride, int index) {
+                                          boolean multiHandoff, String firstModelTextOverride, int index) {
         if (step.kind() == SequenceKind.REWORK) {
             ChildOutcome before = latestOutcome(outcomes, step.stepKey());
             RoutedIntent gate = gatePolicy == null ? null : gatePolicy.intentOf(step.gateKey());
@@ -1058,7 +1467,7 @@ public class ChildRunner {
         if (index == 0 && firstModelTextOverride != null && !firstModelTextOverride.isBlank()) {
             return firstModelTextOverride;
         }
-        if (!single) {
+        if (multiHandoff) {
             /*
              * 本步的问题基座取 intent.subQuery()：
              * - 固定串行里 sub_query 恒等于用户原问（不做切分）；
@@ -1321,6 +1730,24 @@ public class ChildRunner {
                                                         List<SequenceStep> remainingSteps,
                                                         ChildOutcome pausedOutcome, AgentChoice choice,
                                                         List<ChildOutcome> outcomes, long sessionId) {
+        return buildPlanPauseSnapshot(scope, roundPlan, gatePolicy, roster, pausedStep, remainingSteps,
+                pausedOutcome, choice, outcomes, sessionId, null);
+    }
+
+    /**
+     * 同 {@link #buildPlanPauseSnapshot(MaPauseScope, SchemeRoundPlanTracker, GateReworkPolicy,
+     * List, SequenceStep, List, ChildOutcome, AgentChoice, List, long)}；
+     * 并行波次停等时额外带上「已真正完成」的成员键，避免把同批未完成 / 缺结论的成员误记成 done。
+     *
+     * @param completedKeys 已真正完成的成员键；空表示按 outcomes 反推（串行链沿用旧口径）
+     */
+    private static MaPauseSignal buildPlanPauseSnapshot(MaPauseScope scope, SchemeRoundPlanTracker roundPlan,
+                                                        GateReworkPolicy gatePolicy, List<RoutedIntent> roster,
+                                                        SequenceStep pausedStep,
+                                                        List<SequenceStep> remainingSteps,
+                                                        ChildOutcome pausedOutcome, AgentChoice choice,
+                                                        List<ChildOutcome> outcomes, long sessionId,
+                                                        Set<String> completedKeys) {
         String pausedKey = pausedStep.stepKey();
         MaPauseSnapshot state = baseSnapshot(scope, sessionId);
         List<MaPauseMember> done = new ArrayList<>(scope.seedDone());
@@ -1329,9 +1756,19 @@ public class ChildRunner {
             addKey(doneKeys, member.getRouteKey());
         }
         int pausedPlanIndex = roundPlan.stepIndexOf(pausedKey);
-        for (int i = 1; i < pausedPlanIndex; i++) {
+        /*
+         * 并行波次可能让「计划序号在停等成员之后」的独立步骤先完成，
+         * 因此 done 不能只扫停等位之前：按计划顺序扫全表，只收真正完成的成员。
+         */
+        for (int i = 1; i <= roundPlan.plan().size(); i++) {
             MaPlanMember member = roundPlan.plan().memberAt(i);
-            if (member == null || doneKeys.contains(member.key())) {
+            if (member == null || i == pausedPlanIndex || doneKeys.contains(member.key())) {
+                continue;
+            }
+            boolean completed = completedKeys == null
+                    ? latestOutcome(outcomes, member.key()) != null
+                    : completedKeys.contains(member.key());
+            if (!completed) {
                 continue;
             }
             ChildOutcome outcome = latestOutcome(outcomes, member.key());
@@ -1343,12 +1780,14 @@ public class ChildRunner {
             doneKeys.add(member.key());
         }
         state.setDone(done);
+        stampPlanIndexes(roundPlan, done);
         state.setSeedDoneSize(scope.seedDone().size());
         RoutedIntent pausedIntent = pausedStep.intent() != null
                 ? pausedStep.intent() : planIntentOf(gatePolicy, roster, pausedKey);
         MaPauseMember paused = pauseMemberOf(pausedOutcome, pausedIntent);
         // 补课 / 复检 / 主纠错的类型与输入必须随 paused 落库，续跑不能一律建成普通步
         stampStep(paused, pausedStep);
+        stampPlanIndex(roundPlan, paused);
         state.setPausedMember(paused);
         state.setPausedAnswer(assistantOf(pausedOutcome));
         state.setChoice(choice.awaiting());
@@ -1376,7 +1815,8 @@ public class ChildRunner {
         }
         for (int i = pausedPlanIndex + 1; i <= roundPlan.plan().size(); i++) {
             MaPlanMember member = roundPlan.plan().memberAt(i);
-            if (member == null || skippedKeys.contains(member.key()) || remainingKeys.contains(member.key())) {
+            if (member == null || skippedKeys.contains(member.key())
+                    || remainingKeys.contains(member.key()) || doneKeys.contains(member.key())) {
                 continue;
             }
             RoutedIntent intent = planIntentOf(gatePolicy, roster, member.key());
@@ -1386,6 +1826,7 @@ public class ChildRunner {
             }
         }
         state.setRemaining(remaining);
+        stampPlanIndexes(roundPlan, remaining);
         Set<String> written = new LinkedHashSet<>(scope.writtenKeys());
         for (MaPauseMember member : done) {
             addKey(written, member.getRouteKey());
@@ -1570,6 +2011,37 @@ public class ChildRunner {
     }
 
     /**
+     * 给停等成员标上原计划步序号，供续跑按计划顺序重排；不在计划里的成员跳过。
+     *
+     * @param roundPlan 本轮计划跟踪器
+     * @param members   快照成员
+     */
+    private static void stampPlanIndexes(SchemeRoundPlanTracker roundPlan, List<MaPauseMember> members) {
+        if (members == null || members.isEmpty()) {
+            return;
+        }
+        for (MaPauseMember member : members) {
+            stampPlanIndex(roundPlan, member);
+        }
+    }
+
+    /**
+     * 给单个停等成员标上原计划步序号；找不到时保持空，老快照行为不变。
+     *
+     * @param roundPlan 本轮计划跟踪器
+     * @param member    快照成员
+     */
+    private static void stampPlanIndex(SchemeRoundPlanTracker roundPlan, MaPauseMember member) {
+        if (roundPlan == null || member == null || member.getRouteKey() == null) {
+            return;
+        }
+        int index = roundPlan.stepIndexOf(member.getRouteKey());
+        if (index > 0) {
+            member.setPlanIndex(index);
+        }
+    }
+
+    /**
      * 只收非空路由键；空键不参与去重（否则所有无名成员会被当成同一位）。
      *
      * @param keys 集合
@@ -1637,6 +2109,38 @@ public class ChildRunner {
     }
 
     /**
+     * 在 {@link #runOneChild} 外包一层成员结论采集：并行子线程各自开槽、各自读走，
+     * 不依赖调用方在线程外补写，也不改串行链已有的采集口径。
+     *
+     * @param requireConclusion true 表示安装结论工具并把结果写回 turn
+     * @return 子结果；结论已写进 {@code turn.memberConclusion}
+     */
+    private ChildOutcome runOneChildCaptured(AgentDef parent, RoutedIntent intent, String modelUser,
+                                             String userText, long userId, long sessionId, long deadlineNanos,
+                                             TrialProgress progress, ObsTraceScope trace, Long childParent,
+                                             boolean parallelWorker, boolean isolateChild, Thread submitter,
+                                             String modelTextOverride, Map<String, Object> extraSpanAttrs,
+                                             boolean leafChoice, boolean requireConclusion) {
+        MemberConclusionCapture capture = requireConclusion ? MemberConclusionCaptureHolder.begin() : null;
+        try {
+            ChildOutcome outcome = runOneChild(parent, intent, modelUser, userText, userId, sessionId, deadlineNanos,
+                    progress, trace, childParent, parallelWorker, isolateChild, submitter, modelTextOverride,
+                    extraSpanAttrs, leafChoice, false, false, false, requireConclusion);
+            if (capture != null) {
+                MemberConclusion line = capture.take();
+                if (line != null && outcome != null && outcome.turn() != null) {
+                    outcome.turn().setMemberConclusion(line.text());
+                }
+            }
+            return outcome;
+        } finally {
+            if (capture != null) {
+                MemberConclusionCaptureHolder.end();
+            }
+        }
+    }
+
+    /**
      * 同 {@link #runOneChild(AgentDef, RoutedIntent, String, String, long, long, long, TrialProgress,
      * ObsTraceScope, Long, boolean, boolean, Thread, String, Map, boolean)}；
      * 额外决定本子产出的选项是否标成「运行正停在这里等用户」。
@@ -1683,12 +2187,16 @@ public class ChildRunner {
         Long agentSpan = null;
         // 共享草稿区：本子用同一个 route_key 作为写入归属（并行时谁先写谁占位）
         ScratchContext.bindOwner(scratchOwner(intent));
-        // 参与者身份与已包装的出口必须活到 catch：失败 / 中止也要给这条 begin 收口
-        ParticipantView self = null;
+        /*
+         * 参与者身份与已包装的出口必须活到 catch：失败 / 中止也要给这条 begin 收口。
+         *
+         * <p>身份在进入 try 之前就算好：墙钟超时可能在「推完本步路由行、还没开始跑」之间触发，
+         * 若那时 self 仍是 null，catch 里收不了口，页面就会留下一张只有头像和名称、一直转的空白卡。
+         */
+        Candidate hit = intent.candidate();
+        ParticipantView self = hit == null ? null : participantOf(intent, hit);
         TrialProgress childProgress = null;
         try {
-            RouterClock.assertBefore(deadlineNanos);
-            Candidate hit = intent.candidate();
             // 本轮入口预处理素材（识图 / 抽字 / 转写）。没有预处理的轮次为空串，下面各处的行为与原来逐字一致
             String material = EntryMaterialHolder.current();
             // 多意图：仅 sub_query；单意图：可保留父历史前缀。span 展示一律只用 sub_query
@@ -1715,8 +2223,7 @@ public class ChildRunner {
              * 身份必须在开跑前算好：没装配进度出口（工作流节点 / 窄测）时也要用它给产物署名，
              * 不能等到「有 progress 才认人」。同一套 id 同时用于直播 begin、落库与回放。
              */
-            ParticipantView selfView = participantOf(intent, hit);
-            self = selfView;
+            ParticipantView selfView = self;
             TrialProgress childProgressView = progress;
             if (progress != null) {
                 if (hit.isMaTarget()) {
@@ -1744,6 +2251,11 @@ public class ChildRunner {
                 childProgressView.route(childRouteLine);
             }
             childProgress = childProgressView;
+            /*
+             * 墙钟检查放在 begin 之后：到点也必须先把已开的卡收口（catch 走 aborted + 原因），
+             * 不能在「路由行已出、卡片已建」之后直接中断，留下空白上场卡。
+             */
+            RouterClock.assertBefore(deadlineNanos);
             // 每子显式带 childParent（判路由 LLM）；并行发 N.1/N.2；禁写成根/null、禁靠共享 ThreadLocal
             agentSpan = trace == null ? null
                     : trace.open(SpanType.AGENT, hit.agent().getName(), hit.agent().getId(), childParent,
@@ -1921,16 +2433,25 @@ public class ChildRunner {
                 trace.close(agentSpan, agentErr);
             }
             // 并行时单子失败不抛出，写成失败段；单子路径保持抛出（与现网一致）
-            String failText = UserFacingText.safeMessage(ex, "子 Agent 执行失败");
+            String failText = TrialFailure.userText(ex, "子 Agent 执行失败");
             /*
              * 失败 / 中止也要收口：没有这一帧，前端只能等整轮结束才把这张卡从「进行中」放下来，
              * 中途一直是转圈的空壳。状态区分「自身错误」与「被外部打断」。
              */
-            String failState = Thread.currentThread().isInterrupted()
-                    || TrialFailure.isCancelled(ex)
-                    || (ex instanceof TrialFailure failure && LimitHitReasons.TIMEOUT.equals(failure.getFinishReason()))
+            /*
+             * 只有用户中断才算 aborted；流式空闲 / 墙钟超时是有原因的失败，
+             * 卡片必须收成 failed，才能与计划 FAILED、输入框可发下一条同源。
+             */
+            String failState = Thread.currentThread().isInterrupted() || TrialFailure.isCancelled(ex)
                     ? TrialProgress.PARTICIPANT_ABORTED : TrialProgress.PARTICIPANT_FAILED;
             closeParticipant(childProgress != null ? childProgress : progress, self, failState, failText);
+            /*
+             * 时限失败不走「并行单子失败继续」：串行已停链，并行也必须停。
+             * 已写出的正文与文件已经随 closeParticipant / 快照留下，这里只上抛。
+             */
+            if (TrialFailure.isTimeout(ex) || TrialFailure.isCancelled(ex)) {
+                throw ex;
+            }
             if (parallelWorker) {
                 // 失败段正文会进终答拼接：边界处清洗，避免路径/端口/异常码被复述给用户
                 return ChildOutcome.failed(intent, failText).withParticipant(self);
@@ -2244,6 +2765,8 @@ public class ChildRunner {
         // 先声明「这一步开始」：前端据此立刻出块，先于任何思考 / 工具
         progress.beginParticipant(participant);
         String id = participant.id();
+        // 只有「再跑一层业务方案」才有本轮计划 / 步骤；计划帧是方案段与成员卡的触发点
+        boolean schemeLayer = ParticipantView.KIND_SCHEME.equals(participant.kind());
         return new TrialProgress() {
             /**
              * 这次增量归本包装器。内层已经声明过时只转发，不再改挂成自己。
@@ -2281,6 +2804,35 @@ public class ChildRunner {
                 progress.beginParticipant(nested);
             }
 
+            /**
+             * 内层方案的本轮计划：必须原样转发给直播出口。
+             *
+             * <p>为什么必须覆写：默认实现是空操作。内层方案的计划帧只走
+             * {@code MaRoundPlanJournal} 落库，实时画面完全依赖这一路；漏掉后入口卡之后
+             * 不再出本轮方案段，正在跑的成员卡也跟着消失，而刷新回放（读落库事件）却完整——
+             * 正是「直播丢段、回放却有」。只对方案参与者转发，单 Agent / 工作流保持原口径。
+             *
+             * @param plan 计划快照
+             */
+            @Override
+            public void plan(PlanView plan) {
+                if (schemeLayer) {
+                    progress.plan(plan);
+                }
+            }
+
+            /**
+             * 内层方案的单步推进：与计划同一路，直播里的计划光标与步骤状态才会前进。
+             *
+             * @param step 单步快照
+             */
+            @Override
+            public void step(StepView step) {
+                if (schemeLayer) {
+                    progress.step(step);
+                }
+            }
+
             /** 更深一层的归属切换：原样透传，重叠的 id 由下游实现去重。 */
             @Override
             public void attributeParticipant(String participantId) {
@@ -2300,6 +2852,19 @@ public class ChildRunner {
             @Override
             public void assistant(String delta) {
                 emit(() -> progress.assistant(delta));
+            }
+
+            /**
+             * 撤回一段已按正文推出去的字：同样先切回本子，前端才知道从哪张卡上抹。
+             *
+             * <p>漏掉这个覆写，静音包装/参与者包装就会把撤回吞掉，
+             * 中途说明会一直留在成员卡正文里，直到收尾才被整段结论盖住。
+             *
+             * @param text 需要从正文尾部撤回的文本
+             */
+            @Override
+            public void assistantRetracted(String text) {
+                emit(() -> progress.assistantRetracted(text));
             }
 
             /** 参与者整段结论：先切回本子，正文才会挂到这个名字下。 */

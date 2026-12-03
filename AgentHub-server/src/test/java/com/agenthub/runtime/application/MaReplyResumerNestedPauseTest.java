@@ -87,6 +87,27 @@ class MaReplyResumerNestedPauseTest {
     }
 
     /**
+     * 入口判定推理必须落在入口卡之后、方案卡之前，刷新后入口卡才有思考可展开。
+     */
+    @Test
+    void nestedPauseWritesEntryReasoningBetweenGatewayAndScheme() {
+        MaPauseSnapshot state = nestedState();
+        state.setEntryReasoning("入口识别：用户要做五子棋，交给游戏研发团队。");
+        List<RunEvent> written = new ArrayList<>();
+
+        resumer.pauseRun(51L, state, 10, written);
+
+        int gateway = indexOfType(written, EventType.PARTICIPANT, "智能网关");
+        int entryThinking = indexOfType(written, EventType.REASONING,
+                "入口识别：用户要做五子棋，交给游戏研发团队。");
+        int scheme = indexOfType(written, EventType.PARTICIPANT, "游戏研发团队");
+
+        assertTrue(gateway >= 0, "入口卡必须存在");
+        assertTrue(entryThinking > gateway, "入口推理必须排在入口卡之后");
+        assertTrue(scheme > entryThinking, "入口推理必须排在方案卡之前，否则会被认成方案主规划思考");
+    }
+
+    /**
      * 重复停等（已有已写键）：不再补入口 / 方案卡，避免同一轮出现两张方案卡。
      */
     @Test
@@ -99,6 +120,38 @@ class MaReplyResumerNestedPauseTest {
 
         assertEquals(-1, indexOfType(written, EventType.PARTICIPANT, "智能网关"));
         assertEquals(-1, indexOfType(written, EventType.PARTICIPANT, "游戏研发团队"));
+    }
+
+    /**
+     * 重检后的已跑完检查必须按新访次补写身份行和路由行：
+     * 它的 routeKey 在上一张停等卡里已经进过 writtenKeys，不能再退化成 turnOnly
+     * 追加到旧卡。只有写出「重新检查 · …」这一行，前端才会另起一张结论卡。
+     */
+    @Test
+    void checkRetryDoneMemberWritesNewRowEvenWhenKeyWasPreWritten() {
+        MaPauseSnapshot state = nestedState();
+        MaPauseMember check = new MaPauseMember();
+        check.setRouteKey("game_experience_check");
+        check.setParticipantId("p-1-game_team-game_experience_check");
+        check.setParticipantName("体验检查");
+        check.setParticipantKind("agent");
+        check.setParticipantDepth(1);
+        check.setRouteLine("重新检查 · 体验检查");
+        TrialTurn turn = new TrialTurn();
+        turn.setAssistantText("通过：落子声音已接入，交互正常。");
+        turn.setMemberConclusion("通过：落子声音已接入，交互正常。");
+        check.setTurn(turn);
+        state.setDone(List.of(check));
+        state.setSeedDoneSize(0);
+        state.setPreWrittenKeys(new java.util.LinkedHashSet<>(List.of("game_experience_check")));
+        List<RunEvent> written = new ArrayList<>();
+
+        resumer.pauseRun(51L, state, 20, written);
+
+        assertTrue(indexOfType(written, EventType.PARTICIPANT, "体验检查") >= 0,
+                "重检的检查卡必须重新写身份行：" + written);
+        assertTrue(indexOfType(written, EventType.ROUTE, "重新检查 · 体验检查") >= 0,
+                "重检必须写新的机械路由行：" + written);
     }
 
     /** 默认接待方案：id=3 名称即入口卡展示名。 */

@@ -36,6 +36,23 @@ interface VendorStreamDecoder {
     UnifiedUsage usage();
 
     /**
+     * 上游是否已经给出「这一轮正文结束」的明确信号。
+     *
+     * <p>用于区分两种空闲超时：
+     * <ul>
+     *   <li>已收到 finish_reason / message_stop，只是连接迟迟不走 [DONE] 或 EOF——活已经干完，
+     *       按正常收尾，不把完整终答改判成「模型流式响应超时」；</li>
+     *   <li>没有任何结束信号就静默——真的没写完，仍按超时失败收尾。</li>
+     * </ul>
+     * 结束原因本身是 ERROR 的不算完成，错误不能被空闲超时吞掉。
+     *
+     * @return true 表示结束帧已到且不是错误结束
+     */
+    default boolean completed() {
+        return false;
+    }
+
+    /**
      * 组装正常的 done 事件。实现需保证 finishReason 非 null。
      *
      * @return done 事件

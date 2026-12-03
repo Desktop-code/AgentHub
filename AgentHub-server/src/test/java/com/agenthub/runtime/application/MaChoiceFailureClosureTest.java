@@ -7,7 +7,9 @@ import com.agenthub.common.web.OperatorContext;
 import com.agenthub.runtime.api.dto.MessageResp;
 import com.agenthub.runtime.domain.model.AgentChoice;
 import com.agenthub.runtime.domain.model.EventType;
+import com.agenthub.runtime.domain.model.GeneratedFile;
 import com.agenthub.runtime.domain.model.MaPauseSnapshot;
+import com.agenthub.runtime.domain.model.ParticipantView;
 import com.agenthub.runtime.domain.model.RunEvent;
 import com.agenthub.runtime.domain.model.RunSession;
 import com.agenthub.runtime.domain.model.RunStatus;
@@ -169,6 +171,51 @@ class MaChoiceFailureClosureTest {
     }
 
     /**
+     * 续跑失败时，被打断成员的过程与产物要先于 ERROR 补落库。
+     *
+     * <p>手测现场：设计者已写完规则稿，游戏实现写完文件后收终答超时。
+     * 续跑入口只写得到设计者回合；实现者的 begin / 工具 / 文件 / 失败终态若不补写，
+     * 刷新后整段消失，全局 ERROR 会被投影挂到设计者卡上。这里锁住补写必须发生。
+     */
+    @Test
+    void maChoiceTimeoutPersistsInterruptedMemberBeforeError() {
+        String reason = "模型流式响应超时";
+        when(maReplies.waitingRun(SESSION_ID)).thenReturn(Optional.of(waitingState()));
+        when(maReplies.resumeWaiting(any(), any(), anyString(), any())).thenAnswer(invocation -> {
+            TrialProgress sink = invocation.getArgument(3);
+            ParticipantView implement = ParticipantView.agent(
+                    "p-1-game_team-game_implement", "游戏实现", "game_implement", 1);
+            sink.beginParticipant(implement);
+            sink.route("路由到 游戏实现");
+            sink.tool("workspaceWriteFile", "{\"path\":\"gobang.html\"}", "写入成功", true);
+            sink.file(new GeneratedFile("gobang.html", 2048, implement.id(), implement.name()));
+            sink.endParticipant(implement, TrialProgress.PARTICIPANT_FAILED, reason);
+            return Optional.of(new MaReplyResumer.Resumed(turn(reason),
+                    List.of(event(6, EventType.ASSISTANT, "交付了 HTML 单页五子棋规则稿")), reason));
+        });
+
+        CapturingEnd end = new CapturingEnd();
+        service.chooseStream(SESSION_ID, "html", null, noopProgress(), end);
+        MessageResp resp = end.resp;
+
+        assertNotNull(resp, "续跑结束必须回传本轮响应");
+        assertEquals(RunStatus.FAILED.name(), resp.getStatus());
+        List<String> types = resp.getEvents().stream().map(item -> item.getEventType()).toList();
+        assertTrue(types.contains(EventType.FILE.code()), "已写入的产物必须随失败轮留下：" + types);
+        assertTrue(types.contains(EventType.TOOL.code()), "工具调用必须随失败轮留下：" + types);
+        assertTrue(types.contains(EventType.PARTICIPANT.code()), "被打断成员的终态必须留下：" + types);
+        assertEquals(EventType.ERROR.code(), types.get(types.size() - 1), "ERROR 仍是最后一条收口");
+        // 顺序必须是「设计者回合 → 实现者过程 → ERROR」：补写不能把实现者塞到设计者之前
+        int designAt = indexOfType(resp.getEvents(), EventType.ASSISTANT);
+        int implementAt = indexOfType(resp.getEvents(), EventType.FILE);
+        assertTrue(designAt >= 0 && implementAt > designAt,
+                "实现者过程必须排在设计者已落库回合之后：" + types);
+        String fileSummary = resp.getEvents().get(implementAt).getSummary();
+        assertTrue(fileSummary.contains("gobang.html"),
+                "被打断成员已写入的产物必须保留：" + fileSummary);
+    }
+
+    /**
      * 续跑成功：trace 必须 OK 收口，状态与轮次按成功轮走。
      */
     @Test
@@ -183,6 +230,57 @@ class MaChoiceFailureClosureTest {
         assertEquals(RunStatus.SUCCESS.name(), resp.getStatus());
         verify(obs).begin(session, "HTML/CSS/JavaScript 单页");
         verify(obs).finishOk(isNull());
+    }
+
+    /** @return 指定类型在返回事件里的第一条下标；没有则 -1 */
+    private static int indexOfType(List<com.agenthub.runtime.api.dto.EventResp> rows, EventType type) {
+        for (int i = 0; i < rows.size(); i++) {
+            if (type.code().equals(rows.get(i).getEventType())) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /** 捕获流式结束回调：同步测试里最终响应只从这里回来。 */
+    private static final class CapturingEnd implements TrialStreamEnd {
+        private MessageResp resp;
+        private String error;
+
+        @Override
+        public void done(MessageResp resp) {
+            this.resp = resp;
+        }
+
+        @Override
+        public void fail(String message) {
+            this.error = message;
+        }
+    }
+
+    /** 只满足续跑镜像的出口；内容全部由 mock 写进 tee 的快照侧。 */
+    private static TrialProgress noopProgress() {
+        return new TrialProgress() {
+            @Override
+            public void phase(String phase) {
+            }
+
+            @Override
+            public void route(String summary) {
+            }
+
+            @Override
+            public void reasoning(String delta) {
+            }
+
+            @Override
+            public void tool(String name, String arguments, String result, boolean success) {
+            }
+
+            @Override
+            public void assistant(String delta) {
+            }
+        };
     }
 
     /** 等待中的方案询问：只要一位可点选项，续跑本身被 mock，不碰快照内部。 */

@@ -1,7 +1,7 @@
 package com.agenthub.runtime.domain.service;
 
 /**
- * 试跑执行失败。所属域：runtime。文案会进 error_summary，禁止携带密钥和堆栈。
+ * 运行执行失败。所属域：runtime。文案会进 error_summary，禁止携带密钥和堆栈。
  * finishReason 供 obs 写入，撞限时用 timeout / max_rounds 等明确值。
  */
 public class TrialFailure extends RuntimeException {
@@ -41,6 +41,27 @@ public class TrialFailure extends RuntimeException {
     }
 
     /**
+     * 失败异常的展示文案：已映射的 {@link TrialFailure} 用它自己的脱敏口径，
+     * 其它引擎 / 网络异常再走一次边界清洗。
+     *
+     * <p>为什么不能一律走 {@code UserFacingText.safeMessage}：它会把「链上含超时类异常」
+     * 判成基础设施故障并换成固定兜底句，{@code TrialFailure("模型流式响应超时")} 会被
+     * 改写成「子 Agent 执行失败」，失败卡上就再也看不到真实原因。TrialFailure 的文案
+     * 在构造时已经按「可进 error_summary」的纪律脱敏，这里直接采用。
+     *
+     * @param error    原始异常；可空
+     * @param fallback 清洗后仍无实义时的兜底句
+     * @return 可直接展示的一句中文说明
+     */
+    public static String userText(Throwable error, String fallback) {
+        if (error instanceof TrialFailure failure
+                && failure.getMessage() != null && !failure.getMessage().isBlank()) {
+            return failure.getMessage().trim();
+        }
+        return com.agenthub.common.text.UserFacingText.safeMessage(error, fallback);
+    }
+
+    /**
      * @return 写入观测的结束原因
      */
     public String getFinishReason() {
@@ -70,8 +91,32 @@ public class TrialFailure extends RuntimeException {
      */
     public static boolean isCancelled(Throwable error) {
         Throwable cause = error;
-        while (cause != null) {
+        int guard = 0;
+        while (cause != null && guard++ < 16) {
             if (cause instanceof TrialFailure failure && failure.isCancelled()) {
+                return true;
+            }
+            cause = cause.getCause() == cause ? null : cause.getCause();
+        }
+        return false;
+    }
+
+    /**
+     * 沿 cause 链判断一个运行时异常是否是撞限超时。
+     *
+     * <p>与 {@link #isCancelled()} 同一套「中间可以再包一层」的口径：执行器把
+     * 流式超时 / 墙钟超时映射成 {@code TrialFailure(..., timeout)}，串行编排据此停链，
+     * 不能把没写完的终答当成「已完成」交给下一位成员。
+     *
+     * @param error 运行中抛出的异常；可空
+     * @return true 表示这次异常源于时限
+     */
+    public static boolean isTimeout(Throwable error) {
+        Throwable cause = error;
+        int guard = 0;
+        while (cause != null && guard++ < 16) {
+            if (cause instanceof TrialFailure failure
+                    && LimitHitReasons.TIMEOUT.equals(failure.finishReason)) {
                 return true;
             }
             cause = cause.getCause();

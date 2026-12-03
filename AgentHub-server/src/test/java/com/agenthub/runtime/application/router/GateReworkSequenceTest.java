@@ -16,11 +16,15 @@ import com.agenthub.runtime.domain.model.MemberConclusion;
 import com.agenthub.runtime.domain.model.MemberConclusionCapture;
 import com.agenthub.runtime.domain.model.MaPauseMember;
 import com.agenthub.runtime.domain.model.MaPauseSnapshot;
+import com.agenthub.runtime.domain.model.PlanState;
 import com.agenthub.runtime.domain.model.PlanView;
+import com.agenthub.runtime.domain.model.StepState;
+import com.agenthub.runtime.domain.model.StepView;
 import com.agenthub.runtime.domain.model.TrialPlan;
 import com.agenthub.runtime.domain.model.TrialTurn;
 import com.agenthub.runtime.domain.service.ChoiceCaptureHolder;
 import com.agenthub.runtime.domain.service.GateResultCaptureHolder;
+import com.agenthub.runtime.domain.service.LimitHitReasons;
 import com.agenthub.runtime.domain.service.MemberConclusionCaptureHolder;
 import com.agenthub.runtime.domain.service.TrialFailure;
 import com.agenthub.runtime.domain.service.TrialProgress;
@@ -159,6 +163,139 @@ class GateReworkSequenceTest {
     }
 
     /**
+     * 检查没有调用结论工具，但正文第一行是「通过：原因」：必须结算为结论并继续，
+     * 不能因为只认结构化字段就进入缺结论停等。
+     */
+    @Test
+    void textualPassSettlesWithoutGateTool() {
+        List<RoutedIntent> intents = roster();
+        Capture progress = new Capture();
+        SchemeRoundPlanTracker tracker = startTracker(intents, progress);
+        MaRoundPlanScope.bind(tracker);
+        stubAnswers((plan, visit) -> "通过：棋盘、落子、胜负判定都正常，可以收口。");
+
+        List<ChildOutcome> outcomes = run(intents, tracker, true);
+        tracker.finish(outcomes);
+
+        assertEquals(3, outcomes.size(), "正文结论通过后没有补课 / 复检");
+        assertEquals("通过：棋盘、落子、胜负判定都正常，可以收口。",
+                outcomes.get(2).turn().getMemberConclusion(),
+                "文本结论要写回检查的展示结论");
+        assertEquals(0, tracker.reworkCount("game_experience_check"));
+        assertEquals("DONE", progress.plans.get(progress.plans.size() - 1).state().name());
+    }
+
+    /**
+     * 检查正文以「不通过：原因」起头、没有调工具：按不通过交回交付者修复，不能当缺结论停等。
+     */
+    @Test
+    void textualFailHandsBackWithoutGateTool() {
+        List<RoutedIntent> intents = roster();
+        SchemeRoundPlanTracker tracker = startTracker(intents, new Capture());
+        MaRoundPlanScope.bind(tracker);
+        stubAnswers((plan, visit) -> visit == 1
+                ? "不通过：没有平局判定。"
+                : "通过：平局判定已补。");
+
+        List<ChildOutcome> outcomes = run(intents, tracker, true);
+
+        assertEquals(5, outcomes.size(), "询问 → 实现 → 检查 → 补课 → 复检");
+        assertEquals(2, checkVisits.get(), "文本不通过后必须再复检一次");
+        assertEquals(2, deliverVisits.get(), "交付者要被交回修复一次");
+        assertEquals(1, tracker.reworkCount("game_experience_check"));
+        assertTrue(outcomes.get(3).intent().routeLine().contains("交回游戏实现"),
+                "交回的是已经上场的交付者：" + outcomes.get(3).intent().routeLine());
+        assertEquals("不通过：没有平局判定。", outcomes.get(2).turn().getMemberConclusion());
+        assertEquals("通过：平局判定已补。", outcomes.get(4).turn().getMemberConclusion());
+    }
+
+    /**
+     * 缺结论停等后用户选「让检查重新检查」：续跑按新访次重建检查步，
+     * 这次正文给出「通过：」时必须结算为结论，且路由行是新的「重新检查 · 检查」。
+     */
+    @Test
+    void checkRetryStepSettlesTextualPassAsNewVisit() {
+        List<RoutedIntent> intents = roster();
+        SchemeRoundPlanTracker tracker = startTracker(intents, new Capture());
+        MaRoundPlanScope.bind(tracker);
+        MaPauseMember retry = new MaPauseMember();
+        retry.setRouteKey("game_experience_check");
+        retry.setStepKind(MaPauseMember.STEP_CHECK_RETRY);
+        retry.setGateKey("game_experience_check");
+        AtomicInteger seenUser = new AtomicInteger();
+        when(react.execute(any(), anyString(), anyLong(), anyLong(), any())).thenAnswer(inv -> {
+            TrialPlan plan = inv.getArgument(0);
+            String modelUser = inv.getArgument(1);
+            if (plan.getAgentId() == 3L) {
+                checkVisits.incrementAndGet();
+                if (modelUser != null && modelUser.contains("让检查重新检查")) {
+                    seenUser.incrementAndGet();
+                }
+                // 不调闸门工具：只写正文结论
+                return turn("通过：落子声音已接入，交互正常。");
+            }
+            return turn("已完成");
+        });
+        RoutedIntent retryIntent = new RoutedIntent(intents.get(2).candidate(), "做一局井字棋", "判定",
+                GateReworkTexts.retryCheckLine("游戏体验检查"));
+
+        List<ChildOutcome> outcomes = runner.runFixedSequence(parent(), "做一局井字棋", "做一局井字棋",
+                7L, 51L, DEADLINE, new Capture(), null, null, List.of(retryIntent),
+                AgentRuntimeConfig.parse("{}", AgentRunMode.ROUTER.name()),
+                MaPauseScope.root(7L, "游戏研发团队", "router_then_sequence", 0, "",
+                        "做一局井字棋", "做一局井字棋", List.of(), null, "", "", tracker.planId(), 1),
+                List.of(), "让检查重新检查", true, GateReworkPolicy.of(intents), null,
+                List.of(retry), true);
+
+        assertEquals(1, outcomes.size());
+        assertEquals("重新检查 · 游戏体验检查", outcomes.get(0).intent().routeLine(),
+                "重检必须写新的机械路由行，前端才会另起一张卡");
+        assertEquals("通过：落子声音已接入，交互正常。",
+                outcomes.get(0).turn().getMemberConclusion());
+        assertEquals(1, checkVisits.get(), "重检只跑一次");
+        assertEquals(1, seenUser.get(), "重检输入必须带用户这次答复");
+    }
+
+    /**
+     * 「让检查重新检查」后第二次仍没有「通过：/不通过：」：缺结论停等必须仍在，
+     * 不能因为重检过就默认放行，也不能把这次重检标成模型调用失败。
+     */
+    @Test
+    void checkRetryWithoutVerdictStillPauses() {
+        List<RoutedIntent> intents = roster();
+        SchemeRoundPlanTracker tracker = startTracker(intents, new Capture());
+        MaRoundPlanScope.bind(tracker);
+        when(react.execute(any(), anyString(), anyLong(), anyLong(), any())).thenAnswer(inv -> {
+            TrialPlan plan = inv.getArgument(0);
+            if (plan.getAgentId() == 3L) {
+                checkVisits.incrementAndGet();
+                return turn("还是看起来差不多");
+            }
+            return turn("已完成");
+        });
+        MaPauseMember retry = new MaPauseMember();
+        retry.setRouteKey("game_experience_check");
+        retry.setStepKind(MaPauseMember.STEP_CHECK_RETRY);
+        retry.setGateKey("game_experience_check");
+        RoutedIntent retryIntent = new RoutedIntent(intents.get(2).candidate(), "做一局井字棋", "判定",
+                GateReworkTexts.retryCheckLine("游戏体验检查"));
+
+        MaPauseSignal signal = assertThrows(MaPauseSignal.class, () -> runner.runFixedSequence(
+                parent(), "做一局井字棋", "做一局井字棋", 7L, 52L, DEADLINE, new Capture(), null, null,
+                List.of(retryIntent), AgentRuntimeConfig.parse("{}", AgentRunMode.ROUTER.name()),
+                MaPauseScope.root(7L, "游戏研发团队", "router_then_sequence", 0, "",
+                        "做一局井字棋", "做一局井字棋", List.of(), null, "", "", tracker.planId(), 1),
+                List.of(), "让检查重新检查", true, GateReworkPolicy.of(intents), null,
+                List.of(retry), true));
+
+        assertEquals("game_experience_check", signal.state().pausedKey());
+        assertTrue(signal.state().getChoice().find(GateReworkPolicy.OPTION_RETRY).isPresent(),
+                "仍缺结论时应保留「让检查重新检查」");
+        assertNull(signal.state().getPausedMember().getError(), "缺结论不是模型调用失败");
+        assertFalse(signal.state().getPausedMember().isFailed(), "缺结论不是失败终态");
+    }
+
+    /**
      * 检查只开口、没有结构化结论：不能当成通过，必须停等补结果。
      */
     @Test
@@ -184,6 +321,9 @@ class GateReworkSequenceTest {
         assertEquals(1, checkVisits.get(), "先把检查的结论补回来，不擅自再派回交付者");
         assertEquals("game_experience_check", state.pausedKey(), "缺结论停等必须停在检查本步");
         assertTrue(state.getRemaining().stream().noneMatch(m -> "game_experience_check".equals(m.getRouteKey())));
+        // 缺结论不是模型调用失败：停等卡不能带失败说明，否则前端会把它当成真失败
+        assertNull(state.getPausedMember().getError(), "缺结论不得标记为模型调用失败");
+        assertFalse(state.getPausedMember().isFailed(), "缺结论不是失败终态");
     }
 
     /**
@@ -592,6 +732,73 @@ class GateReworkSequenceTest {
     }
 
     /**
+     * 第一位成员就撞时限：串行立即停，不再交给下一位；已开的卡必须收口并带真实原因。
+     */
+    @Test
+    void timeoutClosesCardAndStopsSequence() {
+        List<RoutedIntent> intents = roster();
+        Capture progress = new Capture();
+        SchemeRoundPlanTracker tracker = startTracker(intents, progress);
+        MaRoundPlanScope.bind(tracker);
+        when(react.execute(any(), anyString(), anyLong(), anyLong(), any())).thenAnswer(inv -> {
+            throw new TrialFailure("模型流式响应超时", LimitHitReasons.TIMEOUT);
+        });
+
+        TrialFailure failure = assertThrows(TrialFailure.class, () -> runner.runFixedSequence(
+                parent(), "做一局井字棋", "做一局井字棋", 7L, 53L, DEADLINE, progress, null, null, intents,
+                AgentRuntimeConfig.parse("{}", AgentRunMode.ROUTER.name()),
+                MaPauseScope.root(7L, "游戏研发团队", "router_then_sequence", 0, "",
+                        "做一局井字棋", "做一局井字棋", List.of(), null, "", "", tracker.planId(), 1),
+                List.of(), null, true, GateReworkPolicy.of(intents)));
+
+        assertEquals("模型流式响应超时", failure.getMessage(), "真实原因不能换成通用失败文案");
+        assertEquals(1, progress.begins.size(), "只上场第一位");
+        assertEquals(1, progress.ends.size(), "开过的卡必须收口，不能留空白上场卡");
+        assertEquals(TrialProgress.PARTICIPANT_FAILED, progress.ends.get(0)[1],
+                "流式超时是有原因的失败，不是用户中断");
+        assertEquals("模型流式响应超时", progress.ends.get(0)[2], "卡片要写明撞的是哪条限");
+        assertEquals(StepState.FAILED, progress.steps.get(progress.steps.size() - 1).state(),
+                "被打断那一步的 STEP 必须收成 FAILED，不能留 RUNNING");
+        assertEquals(PlanState.FAILED, progress.plans.get(progress.plans.size() - 1).state(),
+                "计划卡也要收成 FAILED，与成员卡同源");
+    }
+
+    /**
+     * 补课撞流式超时：不再复检、不按「已完成」往下交，整轮由入口按失败收口。
+     */
+    @Test
+    void timeoutDuringReworkStopsInsteadOfRechecking() {
+        List<RoutedIntent> intents = roster();
+        SchemeRoundPlanTracker tracker = startTracker(intents, new Capture());
+        MaRoundPlanScope.bind(tracker);
+        when(react.execute(any(), anyString(), anyLong(), anyLong(), any())).thenAnswer(inv -> {
+            TrialPlan plan = inv.getArgument(0);
+            if (plan.getAgentId() == 3L) {
+                checkVisits.incrementAndGet();
+                GateResultCaptureHolder.current().accept(new MaGateResult(MaGateResult.FAIL,
+                        List.of("没有平局判定"), "还缺一项"));
+                return turn("不通过：缺平局判定");
+            }
+            if (plan.getAgentId() == 2L) {
+                int visit = deliverVisits.incrementAndGet();
+                if (visit >= 2) {
+                    throw new TrialFailure("模型流式响应超时", LimitHitReasons.TIMEOUT);
+                }
+                sealIfDeliverer(plan);
+                return turn("已写出可运行的井字棋页面");
+            }
+            return turn("HTML/CSS/JavaScript 单页");
+        });
+
+        TrialFailure failure = assertThrows(TrialFailure.class, () -> run(intents, tracker, true));
+
+        assertEquals("模型流式响应超时", failure.getMessage());
+        assertEquals(2, deliverVisits.get(), "交付者补课一次");
+        assertEquals(1, checkVisits.get(), "补课撞限后不得再复检，否则会把没写完的终答当通过");
+        assertEquals(1, tracker.reworkCount("game_experience_check"), "只打回一次");
+    }
+
+    /**
      * 执行一次串行链，传入允许停等的 scope。
      *
      * @param intents   名单
@@ -720,6 +927,23 @@ class GateReworkSequenceTest {
      */
     private static final class Capture implements TrialProgress {
         private final List<PlanView> plans = new ArrayList<>();
+        /** 步骤帧：按推送顺序记下，用于断言失败步骤不再停在 RUNNING */
+        private final List<StepView> steps = new ArrayList<>();
+        /** 上场卡：按 begin 顺序记下参与者 */
+        private final List<com.agenthub.runtime.domain.model.ParticipantView> begins = new ArrayList<>();
+        /** 收口帧：{participantId, state, note} */
+        private final List<String[]> ends = new ArrayList<>();
+
+        @Override
+        public void beginParticipant(com.agenthub.runtime.domain.model.ParticipantView participant) {
+            begins.add(participant);
+        }
+
+        @Override
+        public void endParticipant(com.agenthub.runtime.domain.model.ParticipantView participant,
+                                   String state, String note) {
+            ends.add(new String[]{participant.id(), state, note});
+        }
 
         @Override
         public void phase(String phase) {
@@ -744,6 +968,11 @@ class GateReworkSequenceTest {
         @Override
         public void plan(PlanView plan) {
             plans.add(plan);
+        }
+
+        @Override
+        public void step(StepView step) {
+            steps.add(step);
         }
     }
 }

@@ -590,7 +590,48 @@ WHERE i.`name` = 'browserUse'
   AND i.`deleted` = 0;
 
 -- =============================================================================
--- H. 自检（只读；不进任何业务表）
+-- H. 方案主「协调规划」Skill（本轮计划规划方法，不是业务方案走法）
+-- =============================================================================
+-- 为什么放运行必需：打开「生成本轮计划」的业务方案每轮都由方案主读这条 Skill
+-- 规划候选、依赖与并行；缺了它规划调用直接失败，不会静默退回代码组名单。
+-- 幂等：skill_def 按 name 判存在；skill_version 按 (skill_id, version_no) 判存在，
+-- 不覆盖管理员后来改过的正文 / 发布状态。
+-- -----------------------------------------------------------------------------
+SET @coord_skill_desc := '平台内置的协调规划方法：教方案主只从本轮候选里选人、按任务与上下文决定顺序和依赖，并遵守已答复事实与闸门位置。';
+
+INSERT INTO `skill_def`
+  (`name`, `title`, `description`, `trigger_keywords`, `content_md`, `version`,
+   `status`, `remark`, `deleted`, `created_by`, `create_time`, `updated_by`, `update_time`)
+SELECT 'scheme-coordinator-plan', '协调规划', @coord_skill_desc, NULL, NULL, '1',
+       1, '平台内置：方案主本轮计划方法（sql/data-init-agent.sql，勿删）',
+       0, @operator, NOW(), @operator, NOW()
+FROM DUAL
+WHERE NOT EXISTS (
+  SELECT 1 FROM `skill_def` WHERE `name` = 'scheme-coordinator-plan' AND `deleted` = 0
+);
+
+SET @coord_skill_id := (
+  SELECT `id` FROM `skill_def`
+  WHERE `name` = 'scheme-coordinator-plan' AND `deleted` = 0
+  ORDER BY `id` ASC LIMIT 1
+);
+
+SET @coord_skill_content :=
+'# 协调规划\n\n你是多智能体方案的方案主（协调者）。本轮你只决定「请谁、先后、依赖」，不直接完成子任务，也不替子专家作答。\n\n## 规则\n1. 只能从【本轮可用候选】里选择，`key` 必须原样使用候选的 `route_key`；不得发明候选之外的人，也不得选择未启用的成员。\n2. 把每位候选当成一件可调用的工具：按本轮任务与职责挑真正需要的，不要为了「看起来完整」把所有人排进来。\n3. 已经能从对话历史或【结构化事实】里得到的答案，不要再请对应的询问成员。例如本会话已经选定实现语言，追问加功能时不要再问一遍语言。\n4. 用户这轮明确改了原先的选择，以新选择为准，也不要再问一遍。\n5. 方案里显式标记的检查 / 验收 / 评审闸门候选必须安排进计划，并放在它所检查的交付之后；不能因为本轮没被「点到」就省略。\n6. 彼此没有结果依赖的步骤可以并行；必须用到另一位产出时再串行，并在 `dependsOn` 写清。\n7. `dependsOn` 只能指向本计划中更早出现的成员；计划数组顺序就是执行顺序。\n8. `task` 写清这位成员本轮具体要做什么，要承接上一轮产物时直接写明沿用哪份产物。\n9. 只输出结构化计划，不写工具原始日志、思考过程、长篇解释或 Markdown 代码块之外的内容。\n\n## 输出格式\n只输出一个 JSON 对象：\n{"members":[{"key":"候选 route_key","task":"这一位本轮的一句话子任务","dependsOn":["前置成员 key"]}]}\n没有依赖时 `dependsOn` 写空数组。';
+
+INSERT INTO `skill_version`
+  (`skill_id`, `version_no`, `content_md`, `description`, `publish_status`, `is_active`,
+   `published_at`, `published_by`, `create_time`, `update_time`)
+SELECT @coord_skill_id, 1, @coord_skill_content, @coord_skill_desc, 1, 1,
+       NOW(), @operator, NOW(), NOW()
+FROM DUAL
+WHERE @coord_skill_id IS NOT NULL
+  AND NOT EXISTS (
+    SELECT 1 FROM `skill_version` WHERE `skill_id` = @coord_skill_id AND `version_no` = 1
+  );
+
+-- =============================================================================
+-- I. 自检（只读；不进任何业务表）
 -- =============================================================================
 -- H.1 提示词：每个生效用途应有 2 段；MEMORY 两段都应锁定（locked_segments = 2）
 SELECT t.`purpose`, t.`template_key`, t.`version`, t.`is_active`,
