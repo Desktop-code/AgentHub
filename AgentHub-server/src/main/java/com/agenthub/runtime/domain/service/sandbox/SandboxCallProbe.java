@@ -5,11 +5,12 @@ package com.agenthub.runtime.domain.service.sandbox;
  *
  * <p>只做一件事：在工具调用前后各读一次 {@link WorkspaceSandboxFacade#modeOf(String)}，
  * 判断这次调用是否<b>从头到尾</b>都实际落在容器后端。它不缓存、不切换、不修改沙箱模式，
- * 也不替代门面自身的后端选择；仅用于给本次结果决定要不要加 {@link SandboxCallMarker}。
+ * 也不触发懒启动探活（探活由门面在参数校验通过后执行）；仅用于给本次结果决定要不要加
+ * {@link SandboxCallMarker}。
  *
  * <p>为什么前后都要读：自动模式下容器写入失败会降级到目录后端，若只看调用前，会把一次
  * 实际落在目录的调用误标成容器；若只看调用后，强制容器失败后仍停在 CONTAINER，也会误标。
- * 前后都是 CONTAINER 才认为本次真的在容器内完成。
+ * 调用前是容器，或调用前未落定、调用后落定为容器，才认为本次真的在容器内完成。
  *
  * <p>线程安全：实例只在单次工具调用内使用，不跨线程共享。
  */
@@ -18,16 +19,21 @@ public final class SandboxCallProbe {
     private final WorkspaceSandboxFacade facade;
     private final String sessionKey;
     private final SandboxMode before;
+    /** 调用前该会话是否已经显式落定过后端；false 表示本次可能由懒启动探活升级 */
+    private final boolean beforeFixed;
 
     /**
-     * @param facade     沙箱门面
-     * @param sessionKey 门面归一化后的会话键
-     * @param before     调用前读到的模式，可空
+     * @param facade      沙箱门面
+     * @param sessionKey  门面归一化后的会话键
+     * @param before      调用前读到的模式，可空
+     * @param beforeFixed 调用前会话是否已显式落定
      */
-    private SandboxCallProbe(WorkspaceSandboxFacade facade, String sessionKey, SandboxMode before) {
+    private SandboxCallProbe(WorkspaceSandboxFacade facade, String sessionKey, SandboxMode before,
+                             boolean beforeFixed) {
         this.facade = facade;
         this.sessionKey = sessionKey;
         this.before = before;
+        this.beforeFixed = beforeFixed;
     }
 
     /**
@@ -61,7 +67,10 @@ public final class SandboxCallProbe {
             return null;
         }
         try {
-            return new SandboxCallProbe(facade, sessionKey, facade.modeOf(sessionKey));
+            SandboxMode before = facade.modeOf(sessionKey);
+            // 只读会话是否已落定：未落定的会话可能在本次门面调用里由懒启动探活升级成容器
+            boolean beforeFixed = facade.sessionModeOf(sessionKey) != null;
+            return new SandboxCallProbe(facade, sessionKey, before, beforeFixed);
         } catch (RuntimeException ex) {
             return null;
         }
@@ -76,11 +85,12 @@ public final class SandboxCallProbe {
      * @return true 表示本次调用全程在容器后端
      */
     public boolean usedContainer() {
-        if (before != SandboxMode.CONTAINER) {
-            return false;
-        }
         try {
-            return facade.modeOf(sessionKey) == SandboxMode.CONTAINER;
+            if (facade.modeOf(sessionKey) != SandboxMode.CONTAINER) {
+                return false;
+            }
+            // 调用前已是容器，或调用前未落定而本次懒启动探活成功，都算本次实际走容器
+            return before == SandboxMode.CONTAINER || !beforeFixed;
         } catch (RuntimeException ex) {
             return false;
         }

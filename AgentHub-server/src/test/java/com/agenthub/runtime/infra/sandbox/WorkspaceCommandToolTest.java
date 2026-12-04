@@ -3,6 +3,7 @@ package com.agenthub.runtime.infra.sandbox;
 import com.agenthub.runtime.domain.service.sandbox.SandboxCallMarker;
 import com.agenthub.runtime.domain.service.sandbox.SandboxMode;
 import com.agenthub.runtime.domain.service.sandbox.WorkspaceSandboxFacade;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceWriteMode;
 import com.agenthub.runtime.infra.agentscope.BuiltinToolSchemas;
 import com.agenthub.runtime.infra.agentscope.builtin.WorkspaceCommandTool;
 import com.agenthub.runtime.infra.agentscope.builtin.WorkspaceSandbox;
@@ -373,6 +374,43 @@ class WorkspaceCommandToolTest {
         assertTrue(text.contains("当前不是容器隔离"), text);
         assertTrue(text.contains("命令未执行"), text);
         assertFalse(text.contains("该命令被禁止执行"), "目录隔离口径不应被拦截文案替换");
+        assertEquals(0, fixture.engine.startCount());
+    }
+
+    /**
+     * 启动时 Docker 不可用、随后恢复：新会话第一次命令在懒启动时重新探活并走容器。
+     */
+    @Test
+    void newSessionAfterStartupFailureReprobesAndRunsInContainer() {
+        Fixture fixture = fixture("auto", false);
+        fixture.engine.probeAvailable = true;
+        fixture.engine.execStdout = "ok\n";
+
+        String text = fixture.tool.run("ls -la", context());
+
+        assertTrue(SandboxCallMarker.scan(text).container(), text);
+        assertTrue(text.contains("命令已在会话沙箱容器内执行"), text);
+        assertEquals(1, fixture.engine.startCount());
+    }
+
+    /**
+     * 自动模式已落定为目录的会话：Docker 恢复后也不再探活、不翻成容器，命令仍拒绝。
+     */
+    @Test
+    void directorySessionDoesNotFlipAfterDockerRecovers() {
+        Fixture fixture = fixture("auto", false);
+        // 先用文件工具让本会话固定为目录
+        fixture.facade.write("trial-42", "a.txt", "x".getBytes(StandardCharsets.UTF_8),
+                WorkspaceWriteMode.OVERWRITE, 1024);
+        int probes = fixture.engine.probeCount();
+
+        fixture.engine.probeAvailable = true;
+        String text = fixture.tool.run("ls -la", context());
+
+        assertTrue(text.contains("当前不是容器隔离"), text);
+        assertTrue(text.contains("命令未执行"), text);
+        assertFalse(SandboxCallMarker.scan(text).container());
+        assertEquals(probes, fixture.engine.probeCount(), "已固定目录的会话不应再探活");
         assertEquals(0, fixture.engine.startCount());
     }
 

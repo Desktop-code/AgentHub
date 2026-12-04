@@ -114,10 +114,13 @@ public class WorkspaceCommandTool {
         String rawSessionId = sessionId(runtimeContext);
         // 探针只读模式、不改后端：前后都是容器才给本次回执打【容器】
         SandboxCallProbe probe = beginProbe(rawSessionId);
-        SandboxMode mode = modeOf(rawSessionId);
-        if (mode != null && mode != SandboxMode.CONTAINER) {
+        // 只读判断本会话是否已经固定目录；强制目录也不探活。
+        // 未落定的自动模式会话不在这里预判，交给门面在参数校验通过后懒启动探活。
+        SandboxMode explicitMode = sessionModeOf(rawSessionId);
+        if (explicitMode == SandboxMode.DIRECTORY
+                || (explicitMode == null && facade.configuredDirectory())) {
             // 目录隔离 / 强制目录 / 已降级：入口就失败，连 docker exec 都不尝试
-            return notContainerFailure(mode.label(), null);
+            return notContainerFailure(SandboxMode.DIRECTORY.label(), null);
         }
         // 高危命令拦截：必须在任何执行口调用之前完成，被拦时命令未执行、工作区不被这条调用改动
         WorkspaceCommandPolicy.Rejection banned = WorkspaceCommandPolicy.screen(argv);
@@ -324,14 +327,16 @@ public class WorkspaceCommandTool {
     }
 
     /**
-     * 读当前会话的有效隔离形态；读不到时返回 null，交给门面报原有错误。
+     * 只读当前会话已显式落定的隔离形态；未落定或读不到时返回 null。
+     *
+     * <p>未落定不代表目录：自动模式下启动探测失败的新会话仍应交给门面懒启动探活。
      *
      * @param rawSessionId 引擎原始 sessionId
-     * @return CONTAINER / DIRECTORY；无法判定时 null
+     * @return CONTAINER / DIRECTORY；未落定或无法判定时 null
      */
-    private SandboxMode modeOf(String rawSessionId) {
+    private SandboxMode sessionModeOf(String rawSessionId) {
         try {
-            return facade.modeOf(facade.sessionKey(rawSessionId));
+            return facade.sessionModeOf(facade.sessionKey(rawSessionId));
         } catch (RuntimeException ex) {
             return null;
         }

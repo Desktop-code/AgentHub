@@ -31,6 +31,19 @@ public interface SandboxRuntimeView {
     SandboxMode modeOf(String normalizedSessionKey);
 
     /**
+     * 只读：该会话是否已经显式落定过后端。未落定返回 null，不触发任何探活。
+     *
+     * <p>用于区分「自动模式启动失败后的默认目录」与「本会话已经固定为目录」：
+     * 前者新会话仍可在懒启动时探活升级，后者必须保持目录。
+     *
+     * @param normalizedSessionKey 已归一化的会话键
+     * @return 已落定的模式；未落定为 null
+     */
+    default SandboxMode sessionModeOf(String normalizedSessionKey) {
+        return modeOf(normalizedSessionKey);
+    }
+
+    /**
      * 纯目录隔离的只读视图，供不启动 Spring、没有 Docker 的单元测试使用。
      *
      * @return 永远返回目录隔离的视图

@@ -21,6 +21,21 @@ public interface DockerEngine {
     boolean probe(Duration timeout);
 
     /**
+     * 探测本机 Docker 并给出失败分类。默认实现把任意失败都当明确失败，兼容只实现
+     * {@link #probe(Duration)} 的测试替身；真实 CLI 引擎会覆盖它区分超时 / 连接暂不可用。
+     *
+     * @param timeout 单次探测超时
+     * @return 可用、可重试的短暂失败或不可重试的明确失败
+     */
+    default ProbeResult probeDetailed(Duration timeout) {
+        try {
+            return probe(timeout) ? ProbeResult.ready() : ProbeResult.explicitFailure("Docker 不可用");
+        } catch (RuntimeException ex) {
+            return ProbeResult.explicitFailure(ex.getMessage());
+        }
+    }
+
+    /**
      * @param image   镜像名（含 tag）
      * @param timeout 超时
      * @return true 表示本地已有该镜像
@@ -76,6 +91,42 @@ public interface DockerEngine {
      * @return 进程结果（标准输出是代理的 JSON 响应）
      */
     ProcessResult exec(String container, String payload, Duration timeout);
+
+    /**
+     * 一次 Docker 探测的结果，带失败分类。
+     *
+     * <p>分类只影响「懒启动这一次调用里要不要再试」，不影响是否降级：短暂失败最多重试到上限，
+     * 明确失败（未安装、权限不足等）立即按原规则降级或拒绝，避免无限重试。
+     *
+     * @param available  引擎是否应答正常
+     * @param retryable  失败是否值得在本次懒启动里再试
+     * @param detail     失败原因（只进日志，不含密钥与正文）
+     */
+    record ProbeResult(boolean available, boolean retryable, String detail) {
+
+        /**
+         * @return 探测通过
+         */
+        public static ProbeResult ready() {
+            return new ProbeResult(true, false, "");
+        }
+
+        /**
+         * @param detail 失败原因
+         * @return 可重试的短暂失败（超时、连接暂不可用等）
+         */
+        public static ProbeResult transientFailure(String detail) {
+            return new ProbeResult(false, true, detail);
+        }
+
+        /**
+         * @param detail 失败原因
+         * @return 不可重试的明确失败（未安装、权限不足等）
+         */
+        public static ProbeResult explicitFailure(String detail) {
+            return new ProbeResult(false, false, detail);
+        }
+    }
 
     /**
      * 一次外部进程调用的结果。

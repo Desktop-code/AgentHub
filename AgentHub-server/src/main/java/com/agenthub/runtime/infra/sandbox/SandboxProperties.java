@@ -37,8 +37,17 @@ public class SandboxProperties {
     /** 工作区在容器内的固定挂载路径 */
     private String containerWorkdir = "/workspace";
 
-    /** Docker 探测超时 */
+    /** 启动时 Docker 探测超时；只探一次，不作为懒启动重试的预算 */
     private Duration probeTimeout = Duration.ofSeconds(5);
+
+    /**
+     * 懒启动探活的单次探测超时。短于启动探测：最多 3 次（含首次）加两次短间隔，
+     * 最坏耗时也远小于现有工具调用时限，不能靠调大工具超时来掩盖探测。
+     */
+    private Duration lazyProbeTimeout = Duration.ofSeconds(2);
+
+    /** 懒启动探活两次尝试之间的间隔；只用于短暂失败，明确失败不重试 */
+    private Duration probeRetryInterval = Duration.ofMillis(200);
 
     /** 容器创建 + 执行代理就绪的总等待上限 */
     private Duration startupTimeout = Duration.ofSeconds(60);

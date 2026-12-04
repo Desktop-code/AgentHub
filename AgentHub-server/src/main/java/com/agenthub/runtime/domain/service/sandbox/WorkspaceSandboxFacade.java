@@ -36,6 +36,23 @@ public interface WorkspaceSandboxFacade {
     SandboxMode modeOf(String normalizedSessionKey);
 
     /**
+     * 只读：该会话是否已经显式落定过后端。未落定返回 null，不触发任何探活。
+     *
+     * @param normalizedSessionKey 已归一化的会话键
+     * @return 已落定的模式；未落定为 null
+     */
+    default SandboxMode sessionModeOf(String normalizedSessionKey) {
+        return modeOf(normalizedSessionKey);
+    }
+
+    /**
+     * @return true 表示配置为强制目录；此时探活不得把任何会话升级成容器
+     */
+    default boolean configuredDirectory() {
+        return false;
+    }
+
+    /**
      * @param rawSessionId 引擎注入的原始 sessionId
      * @return 归一化后的会话键
      * @throws WorkspaceAccessException 会话标识缺失或不可用

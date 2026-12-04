@@ -88,6 +88,16 @@ public class DefaultWorkspaceSandboxFacade implements WorkspaceSandboxFacade {
     }
 
     @Override
+    public SandboxMode sessionModeOf(String normalizedSessionKey) {
+        return runtime.sessionModeOf(normalizedSessionKey);
+    }
+
+    @Override
+    public boolean configuredDirectory() {
+        return properties.forceDirectory();
+    }
+
+    @Override
     public String sessionKey(String rawSessionId) {
         return sandbox.sessionKey(rawSessionId);
     }
@@ -133,7 +143,8 @@ public class DefaultWorkspaceSandboxFacade implements WorkspaceSandboxFacade {
         if (command == null || command.isEmpty()) {
             throw new WorkspaceAccessException("执行命令不能为空。");
         }
-        SandboxMode mode = runtime.effectiveMode();
+        // 参数校验完成后才解析后端；未落定会话在这里触发一次懒启动探活
+        SandboxMode mode = runtime.resolveForTool(target.sessionKey);
         if (mode == SandboxMode.DIRECTORY) {
             throw new WorkspaceAccessException("当前为目录隔离，不能在沙箱内执行命令。需要执行请启用容器隔离。");
         }
@@ -144,10 +155,14 @@ public class DefaultWorkspaceSandboxFacade implements WorkspaceSandboxFacade {
             return result;
         } catch (SandboxUnavailableException ex) {
             if (!properties.autoMode()) {
+                // 强制容器：本次可见失败，标记后下一次调用仍可重新探活
+                runtime.onContainerFailure(ex.getMessage());
                 throw new WorkspaceAccessException("沙箱不可用：" + ex.getMessage());
             }
-            // 自动模式运行中失效：可见降级，但执行本身没有目录版兜底，必须明确失败
+            // 自动模式运行中失效：可见降级，但执行本身没有目录版兜底，必须明确失败。
+            // 本会话固定为目录，后续调用不再探活、不翻回容器。
             runtime.degradeToDirectory(ex.getMessage());
+            runtime.markSession(target.sessionKey, SandboxMode.DIRECTORY);
             throw new WorkspaceAccessException("沙箱已降为目录隔离，本次命令无法执行。请重启 Docker 后重试。");
         }
     }
@@ -169,7 +184,8 @@ public class DefaultWorkspaceSandboxFacade implements WorkspaceSandboxFacade {
      */
     private <T> T call(Target target, String operation,
                        BackendCall<T> dirCall, BackendCall<T> containerCall) {
-        SandboxMode mode = runtime.effectiveMode();
+        // 路径校验已在 target() 完成；这里才解析后端，未落定会话会触发一次懒启动探活
+        SandboxMode mode = runtime.resolveForTool(target.sessionKey);
         if (mode == SandboxMode.DIRECTORY) {
             return directoryCall(target, dirCall);
         }
@@ -180,14 +196,18 @@ public class DefaultWorkspaceSandboxFacade implements WorkspaceSandboxFacade {
             return value;
         } catch (SandboxUnavailableException ex) {
             if (!properties.autoMode()) {
-                // 强制容器：失败就是失败，不允许把文件写到宿主其它路径
+                // 强制容器：失败就是失败，不允许把文件写到宿主其它路径；
+                // 标记后下一次调用仍可重新探活
+                runtime.onContainerFailure(ex.getMessage());
                 throw new WorkspaceAccessException("沙箱不可用：" + ex.getMessage());
             }
-            // 自动模式：可见降级，并让本次调用走目录后端；工作区仍是同一份会话目录
+            // 自动模式：可见降级，并让本次调用走目录后端；工作区仍是同一份会话目录。
+            // directoryCall 会把本会话固定为目录，之后不再探活、不翻回容器。
             runtime.degradeToDirectory(ex.getMessage());
             log.warn("[Agent][sandbox] operation={} session={} fallback=directory cause={}",
                     operation, target.sessionKey, brief(ex.getMessage()));
             if (dirCall == null) {
+                runtime.markSession(target.sessionKey, SandboxMode.DIRECTORY);
                 throw new WorkspaceAccessException("沙箱不可用：" + ex.getMessage());
             }
             return directoryCall(target, dirCall);
