@@ -22,6 +22,7 @@ import {
   memberAnswerView,
   settledExpandAction
 } from '../src/components/runtime/workbench/chat/memberAnswerView.ts'
+import { bodyExpandAction } from '../src/components/runtime/workbench/workbenchContentBox.ts'
 import { buildParticipantFeed } from '../src/components/runtime/workbench/workbenchParticipantFeed.ts'
 
 const OWNER_ID = 'p-1-game_team-game_implement'
@@ -30,10 +31,11 @@ const OWNER_NAME = '游戏实现'
 /**
  * 按直播真实到达顺序铺一轮：思考结束（无增量）→ 产物 → 正文增量。
  *
- * @param deltas 正文增量；逐条模拟 SSE assistant 帧
+ * @param deltas   正文增量；逐条模拟 SSE assistant 帧
+ * @param streaming 本轮是否仍在流式；false 模拟同一份投影落定（刷新回放 / 收口）
  * @return 直播投影出的成员卡
  */
-function projectLiveStream(deltas: string[]) {
+function projectLiveStream(deltas: string[], streaming = true) {
   const blocks: AssistantBlock[] = [
     {
       kind: 'route',
@@ -74,7 +76,7 @@ function projectLiveStream(deltas: string[]) {
       }
     ],
     blocks,
-    streaming: true,
+    streaming,
     fallbackName: '智能网关',
     isTopLevelOf: () => true
   })
@@ -145,6 +147,32 @@ test('结算后默认只露结论行，展开全文才打开正文', () => {
   assert.equal(expanded.sentence, conclusion)
   assert.equal(expanded.body, answer)
   assert.equal(settledExpandAction({ answer, conclusion, pending: false, expanded: true }), 'collapse')
+})
+
+test('直播中正文超四行也不出「展开全文」，同一份投影落定后才出现', () => {
+  // 五行正文：落定后实测一定超过四行
+  const deltas = ['第一行\n', '第二行\n', '第三行\n', '第四行\n', '第五行']
+  const live = projectLiveStream(deltas)
+  assert.equal(live.pending, true, '直播中的成员卡仍在出字')
+  const liveView = memberAnswerView({ answer: live.answer, pending: live.pending, expanded: false })
+  assert.equal(liveView.mode, 'body')
+  // 流式中没有独立结论，按钮交回四行实测；但这一段正文还没落定，按钮必须是 none
+  assert.equal(settledExpandAction({ answer: live.answer, pending: true, expanded: false }), null)
+  assert.equal(bodyExpandAction(true, false, true, live.pending !== true), 'none')
+
+  // 同一份正文落定（整轮收口 / 刷新回放）：pending 变 false，超四行才出展开
+  const settled = projectLiveStream(deltas, false)
+  assert.equal(settled.pending, false)
+  assert.equal(bodyExpandAction(true, false, true, settled.pending !== true), 'expand')
+  // 带独立结论时同样先等落定：流式中不交按钮，落定后正文不同于结论才出展开
+  assert.equal(
+    settledExpandAction({ answer: settled.answer, conclusion: '已生成', pending: true, expanded: false }),
+    null
+  )
+  assert.equal(
+    settledExpandAction({ answer: settled.answer, conclusion: '已生成', pending: false, expanded: false }),
+    'expand'
+  )
 })
 
 test('直播事件应用：思考结束 → 产物 → 增量 → 结算，卡片逐帧前进且不重影', () => {

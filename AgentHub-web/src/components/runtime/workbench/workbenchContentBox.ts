@@ -294,17 +294,28 @@ export type BodyExpandAction = 'none' | 'expand' | 'collapse'
  * 思考框是四行内滚动，没有这颗按钮。
  * 没超过四行时不给按钮：否则点下去高度不变，看起来像没反应。
  *
+ * <p><b>正文还在流时一律不给按钮</b>：四行限高与框内跟滚照旧，但「展开全文」此刻点开也只是
+ * 半截还在长的字，会让人误以为已经能看到全文。判定必须看**这一段正文自己**是否落定
+ * （成员卡 / 工作流步骤的 `pending`，或工作流卡自己的运行态），不能看整轮是否还在流：
+ * 上一张已经收口的卡，在后面成员还在跑时，超四行仍应出现「展开全文」。
+ *
  * @param limited     这一块正文是否按四行截断（中间过程，或工作流所属方案还没结束）
  * @param expanded    用户是否已经点过展开
  * @param overflowing 正文实际高度是否超过四行
+ * @param settled     这一段正文是否已经落定（不再流式输出）
  * @return none / expand / collapse
  */
 export function bodyExpandAction(
   limited: boolean,
   expanded: boolean,
-  overflowing: boolean
+  overflowing: boolean,
+  settled: boolean
 ): BodyExpandAction {
   if (!limited) {
+    return 'none'
+  }
+  // 还在流：先藏按钮。判定放在 expanded 之前，流式中残留的展开标记也不许露出「收起」
+  if (!settled) {
     return 'none'
   }
   if (expanded) {

@@ -840,6 +840,10 @@ function bodyClampedNow(): boolean {
   if (!limited) {
     return false
   }
+  // 这一段正文还在流：残留的展开标记也先收回四行；此时按钮同样不出现，正文更不能铺开
+  if (props.card.pending === true) {
+    return true
+  }
   // 流式 / 中间过程：用户点过「展开全文」就放开
   return expanded.value !== true
 }
@@ -899,25 +903,34 @@ function boxContentLength(card: ParticipantCard): number {
  * 这一段正文现在该出「展开全文」还是「收起」。
  *
  * <p>没超过四行时是 none：按钮不出现，避免点了高度不变。
+ * 这一段正文还在流时同样是 none：四行照旧跟滚，但先不给展开入口，
+ * 免得还在出字就让人以为已经能看全文。落定只认这一张卡自己的 `pending`，
+ * 不看整轮是否还在流——上一张已收口的卡，后面成员还在跑时，超四行仍要能展开。
  *
  * @return none / expand / collapse
  */
 function bodyExpandActionOf() {
+  // 落定只看这一张卡：整轮 streaming 但本卡已收口时，按钮照常出现
+  const settled = props.card.pending !== true
   // 有独立结论时只看正文是否还有稿：空正文不出按钮，不靠四行去切 content_text
-  const settled = settledExpandAction({
-    answer: props.card.answer,
-    conclusion: props.card.conclusion,
-    pending: props.card.pending === true,
-    choice: props.card.choice,
-    expanded: expanded.value
-  })
-  if (settled) {
-    return settled
+  // 流式中 memberAnswerView 会退回 body 口径，这里再挡一次，旧展开标记也不会露出「收起」
+  const settledAction = settled
+    ? settledExpandAction({
+        answer: props.card.answer,
+        conclusion: props.card.conclusion,
+        pending: props.card.pending === true,
+        choice: props.card.choice,
+        expanded: expanded.value
+      })
+    : null
+  if (settledAction) {
+    return settledAction
   }
   return bodyExpandAction(
     bodyTextLimited(props.turn, props.card),
     expanded.value === true,
-    overflow.value === true
+    overflow.value === true,
+    settled
   )
 }
 

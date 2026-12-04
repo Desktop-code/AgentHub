@@ -6,7 +6,8 @@
  * 2) 只做分发的方案（只有分流句）始终限高；
  * 3) 整轮最后一条真正结论：直播中仍限高，整轮结束后才铺开；
  * 4) 其余专家结果始终四行，不被放大成终局；
- * 5) 高度上限是四行，最终结果为不设限。
+ * 5) 高度上限是四行，最终结果为不设限；
+ * 6) 「展开全文 / 收起」的按钮时序：正文还在流一律 none，落定后超四行才出 expand。
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -108,11 +109,32 @@ test('思考区默认展开：还没有任何结果时也展开，避免一片�
 })
 
 test('正文超过四行才给出展开，点一次变成收起，再点回到展开', () => {
-  assert.equal(bodyExpandAction(true, false, false), 'none')
-  assert.equal(bodyExpandAction(true, false, true), 'expand')
-  assert.equal(bodyExpandAction(true, true, true), 'collapse')
-  assert.equal(bodyExpandAction(false, true, true), 'none')
+  assert.equal(bodyExpandAction(true, false, false, true), 'none')
+  assert.equal(bodyExpandAction(true, false, true, true), 'expand')
+  assert.equal(bodyExpandAction(true, true, true, true), 'collapse')
+  assert.equal(bodyExpandAction(false, true, true, true), 'none')
   assert.equal(BOX_MAX_LINES, 4)
+})
+
+test('正文还在流时即使超过四行也不出按钮：限高跟滚照旧，按钮等落定', () => {
+  // 还在出字：四行限高仍成立，但展开 / 收起都不出现
+  assert.equal(bodyExpandAction(true, false, true, false), 'none', '流式中超四行不出展开')
+  // 落定后才按四行实测给展开；同一份文字，差别只在 settled
+  assert.equal(bodyExpandAction(true, false, true, true), 'expand', '落定后超四行才出展开')
+})
+
+test('流式中残留的展开标记也不露出收起', () => {
+  // 用户上一拍点过展开、这一拍正文又进了流：先藏按钮，不允许靠旧标记显示「收起」
+  assert.equal(bodyExpandAction(true, true, true, false), 'none')
+  // 落定后同样的标记才是收起
+  assert.equal(bodyExpandAction(true, true, true, true), 'collapse')
+})
+
+test('已落定但没有可展开正文时不出按钮', () => {
+  // 不限高（综答 / 终局）：本来就没有展开入口
+  assert.equal(bodyExpandAction(false, false, true, true), 'none')
+  // 限高但没超过四行：点开高度不变，同样不给
+  assert.equal(bodyExpandAction(true, false, false, true), 'none')
 })
 
 test('思考耗时只格式化已经量到的毫秒', () => {
