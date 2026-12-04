@@ -44,10 +44,17 @@ class FakeDockerEngine implements DockerEngine {
     volatile boolean execFails;
     /** exec 内执行命令时的固定标准输出 */
     volatile String execStdout = "ok";
+    /** exec 内执行命令时的固定标准错误 */
+    volatile String execStderr = "";
     /** exec 内执行命令时的退出码 */
     volatile int execExitCode = 0;
     /** 执行命令是否超时 */
     volatile boolean execTimedOut;
+    /**
+     * 模拟「容器内命令对挂载工作区的副作用」（例如命令写了文件）。
+     * <p>入参是挂载到容器的宿主会话目录；为空表示命令没有副作用。
+     */
+    volatile java.util.function.Consumer<Path> execSideEffect;
     /** 是否允许 startContainer 慢一点，用于放大并发窗口 */
     volatile long startDelayMillis;
     /**
@@ -189,11 +196,17 @@ class FakeDockerEngine implements DockerEngine {
             case "list":
                 return ok(listFiles(request, host));
             case "exec": {
+                // 模拟容器内命令对挂载工作区的写盘；命令本身仍由平台侧断言（本引擎不跑真进程）
+                java.util.function.Consumer<Path> sideEffect = execSideEffect;
+                if (sideEffect != null) {
+                    sideEffect.accept(host);
+                }
                 ObjectNode response = JSON.createObjectNode().put("ok", true);
                 response.put("exitCode", execExitCode);
                 response.put("stdout", Base64.getEncoder().encodeToString(
                         execStdout.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
-                response.put("stderr", "");
+                response.put("stderr", Base64.getEncoder().encodeToString(
+                        execStderr.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
                 response.put("timedOut", execTimedOut);
                 return ok(response);
             }

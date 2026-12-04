@@ -34,7 +34,8 @@ class ToolSandboxBoundaryTest {
     @Test
     void workspaceAndOffloadToolsOnlyDependOnFacade() {
         List<Class<?>> tools = List.of(WorkspaceFileTool.class, ToolResultOffloadStore.class,
-                com.agenthub.runtime.infra.agentscope.builtin.BrowserTool.class);
+                com.agenthub.runtime.infra.agentscope.builtin.BrowserTool.class,
+                com.agenthub.runtime.infra.agentscope.builtin.WorkspaceCommandTool.class);
         for (Class<?> type : tools) {
             List<String> parameterTypes = new ArrayList<>();
             for (Constructor<?> constructor : type.getDeclaredConstructors()) {
