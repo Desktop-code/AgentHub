@@ -101,7 +101,9 @@ public class AnthropicAdapter implements ModelProviderAdapter {
                 .timeout(config.getStreamIdleTimeout(),
                         Flux.defer(() -> Flux.error(UpstreamFailures.idleTimeout(config.getStreamIdleTimeout()))));
 
-        return StreamAssembler.assemble(body, () -> new AnthropicStreamDecoder(json));
+        // 标签只含供应商与模型 id，供空闲超时日志定位是哪一路模型，不含 Key
+        return StreamAssembler.assemble(body, () -> new AnthropicStreamDecoder(json),
+                getProviderName() + "/" + config.getModelName());
     }
 
     /**

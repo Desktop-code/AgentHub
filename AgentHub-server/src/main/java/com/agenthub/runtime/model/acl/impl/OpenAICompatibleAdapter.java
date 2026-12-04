@@ -82,7 +82,9 @@ public class OpenAICompatibleAdapter implements ModelProviderAdapter {
                         Flux.error(UpstreamFailures.idleTimeout(config.getStreamIdleTimeout()))));
 
         // 每次订阅新建解码器：同一 Adapter 实例可能被多路复用，流内状态绝不能共享
-        return StreamAssembler.assemble(body, () -> new OpenAiStreamDecoder(json));
+        // 标签只含供应商与模型 id，供空闲超时日志定位是哪一路模型，不含 Key
+        return StreamAssembler.assemble(body, () -> new OpenAiStreamDecoder(json),
+                config.getProviderName() + "/" + config.getModelName());
     }
 
     /**

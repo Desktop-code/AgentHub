@@ -228,6 +228,43 @@ class OpenAICompatibleAdapterStreamTest {
     }
 
     /**
+     * [DONE] 是 OpenAI 兼容流真正的结束标记，且可能不带 finish_reason。
+     * 已收到 [DONE] 时连接即使不关，也必须当场按正常完成收尾；
+     * 修复前这里会先撞空闲超时，被误判成「模型流式响应超时」。
+     */
+    @Test
+    @DisplayName("[DONE] 已到而连接不关时立即按完成收尾，不发 TIMEOUT")
+    void doneMarkerThenIdleClosesAsDone() {
+        server.createContext("/chat/completions", exchange -> {
+            exchange.getResponseHeaders().add("Content-Type", "text/event-stream");
+            exchange.sendResponseHeaders(200, 0);
+            OutputStream out = exchange.getResponseBody();
+            // 正文 + [DONE] 都到了，但没有 finish_reason，且连接挂住不关
+            out.write(("data: " + content("已写完") + "\n\n" + "data: [DONE]\n\n")
+                    .getBytes(StandardCharsets.UTF_8));
+            out.flush();
+            try {
+                Thread.sleep(1200);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+            }
+            out.close();
+        });
+
+        // 空闲阈值 300ms 远小于连接挂住的 1200ms：修复前必然先走超时分支
+        List<UnifiedStreamEvent> events = collect(adapter(java.time.Duration.ofMillis(300)));
+
+        assertFalse(events.stream().anyMatch(e -> e.getType() == UnifiedStreamEventType.ERROR),
+                "[DONE] 已到，不应再发超时错误");
+        assertEquals(UnifiedStreamEventType.DONE, lastType(events));
+        assertEquals(UnifiedFinishReason.STOP, events.get(events.size() - 1).getFinishReason(),
+                "没有 finish_reason 时按自然结束推导");
+        assertTrue(events.stream().anyMatch(e -> e.getType() == UnifiedStreamEventType.MESSAGE_DELTA
+                        && "已写完".equals(e.getContent())),
+                "已到达的正文不能丢");
+    }
+
+    /**
      * 跨 buffer 的 UTF-8 多字节字符不能被截断成乱码。
      */
     @Test
