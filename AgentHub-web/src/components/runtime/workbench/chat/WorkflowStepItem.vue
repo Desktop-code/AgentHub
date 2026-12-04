@@ -279,13 +279,24 @@ function toggleThink(): void {
 }
 
 /** 正文四行窗口的类名 */
-const bodyClass = computed<Record<string, boolean>>(() => ({
-  'is-clamped': !!outputText.value && !expanded.value,
-  'is-expanded': expanded.value
-}))
+const bodyClass = computed<Record<string, boolean>>(() => {
+  // 节点还在流：残留的展开标记先不生效，正文保持四行；按钮此刻同样不出现
+  const expandedNow = expanded.value && !running.value
+  return {
+    'is-clamped': !!outputText.value && !expandedNow,
+    'is-expanded': expandedNow
+  }
+})
 
-/** 正文「展开全文 / 收起」按钮状态 */
-const expandAction = computed(() => bodyExpandAction(true, expanded.value, overflow.value))
+/**
+ * 正文「展开全文 / 收起」按钮状态。
+ *
+ * <p>节点自己的正文还在流（`running`）时不给按钮：四行限高与框内跟滚照旧，
+ * 只是先不摆展开入口。落定只看这一个节点，不看整张卡 / 整轮是否还在跑。
+ */
+const expandAction = computed(() =>
+  bodyExpandAction(true, expanded.value, overflow.value, !running.value)
+)
 
 /** 展开 / 收起正文：只改显示范围，不清空也不替换已流出的正文 */
 function toggleExpand(): void {
@@ -373,8 +384,9 @@ function measure(): void {
     }
     return
   }
-  // 已展开时高度是全文，量不出「有没有超四行」；保留展开前的结论
-  if (expanded.value) {
+  // 已展开时高度是全文，量不出「有没有超四行」；保留展开前的结论。
+  // 仍在流时展开标记不生效（正文强制收回四行），照常实测
+  if (expanded.value && !running.value) {
     return
   }
   const contentLength = (props.node.output || '').length

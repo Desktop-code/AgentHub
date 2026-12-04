@@ -251,16 +251,28 @@ const legacyLive = computed(() => props.turn.status === 'streaming' && props.car
 /** 卡级正文的限高类名 */
 const legacyBodyClass = computed<Record<string, boolean>>(() => {
   const text = wfAnswerOf(props.card)
-  const limited = legacyLimited() && !legacyExpanded.value
+  // 卡级正文还在流：残留的展开标记先不生效，正文保持四行；按钮此刻同样不出现
+  const expandedNow = legacyExpanded.value && !legacyLive.value
+  const limited = legacyLimited() && !expandedNow
   return {
     'is-clamped': limited,
     'is-table-scroll': answerClampOf(text) === 'table' && !limited
   }
 })
 
-/** 卡级正文展开按钮状态 */
+/**
+ * 卡级正文展开按钮状态。
+ *
+ * <p>卡级正文还在流（`legacyLive`，只看这一张卡自己是否仍 pending）时不给按钮：
+ * 四行限高与跟滚照旧，只先藏起展开入口；落定后照常按四行实测出现。
+ */
 const legacyAction = computed(() =>
-  bodyExpandAction(legacyLimited(), legacyExpanded.value, legacyOverflow.value)
+  bodyExpandAction(
+    legacyLimited(),
+    legacyExpanded.value,
+    legacyOverflow.value,
+    !legacyLive.value
+  )
 )
 
 /** 展开 / 收起卡级正文：只改显示范围 */
@@ -306,7 +318,8 @@ function measure(): void {
     if (legacyOverflow.value) {
       legacyOverflow.value = false
     }
-  } else if (!legacyExpanded.value && !throttled) {
+  } else if (!(legacyExpanded.value && !legacyLive.value) && !throttled) {
+    // 已展开时高度是全文，量不出「有没有超四行」；仍在流时展开标记不生效，照常实测
     const contentLength = wfAnswerOf(props.card).length
     if (legacyMeasuredLen !== contentLength) {
       const overflowing = legacyEl.scrollHeight - limit > 2
