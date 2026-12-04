@@ -38,6 +38,8 @@ final class OpenAiStreamDecoder implements VendorStreamDecoder {
     private String rawFinishReason;
     /** usage 事件是否已发出，保证整条流最多一个 usage 事件 */
     private boolean usageEmitted;
+    /** 最后一帧的短类型，仅超时排查日志使用；不保存正文 */
+    private String lastFrame = "none";
 
     /**
      * @param json 复用容器内的 ObjectMapper 配置；本类不做任何 IO
@@ -59,6 +61,7 @@ final class OpenAiStreamDecoder implements VendorStreamDecoder {
         JsonNode root = readTree(payload);
         if (root == null) {
             // 上游偶发心跳或非 JSON 文本：不当作错误，直接跳过，done 由收尾统一兜底
+            lastFrame = "unparsed";
             return events;
         }
         // usage 可能出现在任意帧（OpenAI 的 include_usage 通常在最后带 usage 的独立帧）
@@ -66,6 +69,7 @@ final class OpenAiStreamDecoder implements VendorStreamDecoder {
         JsonNode choices = root.get("choices");
         if (choices == null || !choices.isArray() || choices.isEmpty()) {
             // 只有 usage 的帧也属于正常情况，此处仅把 usage 事件补出去
+            lastFrame = root.hasNonNull("usage") ? "usage-only" : "no-choices";
             emitUsageIfPresent(events);
             return events;
         }
@@ -80,6 +84,7 @@ final class OpenAiStreamDecoder implements VendorStreamDecoder {
             if (finish != null && !finish.isNull()) {
                 applyFinishReason(finish.asText(), events);
             }
+            noteFrame(choice, delta);
         }
         emitUsageIfPresent(events);
         return events;
@@ -154,6 +159,59 @@ final class OpenAiStreamDecoder implements VendorStreamDecoder {
     @Override
     public boolean completed() {
         return finishReason != null && finishReason != UnifiedFinishReason.ERROR;
+    }
+
+    /**
+     * {@inheritDoc}
+     * 只给超时排查日志用：说明停在正文 / 思考 / 工具调用还是结束帧，不携带任何正文。
+     */
+    @Override
+    public String lastFrameSummary() {
+        return lastFrame;
+    }
+
+    /**
+     * 记录本帧短类型。判定顺序与业务消费顺序一致：结束原因 &gt; 工具调用 &gt; 正文 &gt; 思考 &gt; 空增量。
+     *
+     * @param choice 单个 choice 节点
+     * @param delta  该 choice 的 delta，可空
+     */
+    private void noteFrame(JsonNode choice, JsonNode delta) {
+        JsonNode finish = choice.get("finish_reason");
+        if (finish != null && !finish.isNull()) {
+            lastFrame = "finish:" + shorten(finish.asText());
+            return;
+        }
+        if (delta == null) {
+            lastFrame = "no-delta";
+            return;
+        }
+        if (delta.hasNonNull("tool_calls")) {
+            lastFrame = "tool_call";
+            return;
+        }
+        String content = textOf(delta, "content");
+        if (content != null && !content.isEmpty()) {
+            lastFrame = "content";
+            return;
+        }
+        if (delta.hasNonNull("reasoning_content") || delta.hasNonNull("reasoning")) {
+            lastFrame = "thinking";
+            return;
+        }
+        lastFrame = "empty-delta";
+    }
+
+    /**
+     * @param raw 厂商结束原因
+     * @return 截断到 24 字符的短文本，避免异常长值污染日志
+     */
+    private static String shorten(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        String trimmed = raw.trim();
+        return trimmed.length() <= 24 ? trimmed : trimmed.substring(0, 24);
     }
 
     /**

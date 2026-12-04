@@ -43,6 +43,8 @@ final class DashScopeStreamDecoder implements VendorStreamDecoder {
     private String rawFinishReason;
     /** usage 事件是否已发出，保证整条流最多一个 usage 事件 */
     private boolean usageEmitted;
+    /** 最后一帧的短类型，仅超时排查日志使用；不保存正文 */
+    private String lastFrame = "none";
     /**
      * 工具调用 id → 累加器归组下标。原生接口多数帧不带 index，
      * 只能靠 id 判断「这条碎片属于哪个调用」。
@@ -68,13 +70,16 @@ final class DashScopeStreamDecoder implements VendorStreamDecoder {
         JsonNode root = readTree(payload);
         if (root == null) {
             // 非 JSON 心跳：不当作错误，直接跳过，done 由收尾统一兜底
+            lastFrame = "unparsed";
             return events;
         }
         readUsage(root.get("usage"));
         JsonNode output = root.get("output");
         if (output != null && output.isObject()) {
             JsonNode choices = output.get("choices");
-            if (choices != null && choices.isArray()) {
+            if (choices == null || !choices.isArray() || choices.isEmpty()) {
+                lastFrame = root.hasNonNull("usage") ? "usage-only" : "no-choices";
+            } else {
                 for (JsonNode choice : choices) {
                     JsonNode message = choice.get("message");
                     if (message != null) {
@@ -87,12 +92,15 @@ final class DashScopeStreamDecoder implements VendorStreamDecoder {
                     if (choiceFinish != null && !choiceFinish.isNull()) {
                         applyFinishReason(choiceFinish.asText(), events);
                     }
+                    noteFrame(choice, message);
                 }
             }
             JsonNode outputFinish = output.get("finish_reason");
             if (outputFinish != null && !outputFinish.isNull()) {
                 applyFinishReason(outputFinish.asText(), events);
             }
+        } else {
+            lastFrame = root.hasNonNull("usage") ? "usage-only" : "no-output";
         }
         // 上游明确的错误码：转成 error 事件但仍不在这里发 done，收尾交给装配器统一兜底
         String code = textOf(root, "code");
@@ -102,6 +110,7 @@ final class DashScopeStreamDecoder implements VendorStreamDecoder {
                     message == null || message.isBlank() ? "模型服务返回错误 " + code : message,
                     UnifiedFinishReason.ERROR));
             finishReason = UnifiedFinishReason.ERROR;
+            lastFrame = "error:" + shorten(code);
         }
         emitUsageIfPresent(events);
         return events;
@@ -170,6 +179,59 @@ final class DashScopeStreamDecoder implements VendorStreamDecoder {
     @Override
     public boolean completed() {
         return finishReason != null && finishReason != UnifiedFinishReason.ERROR;
+    }
+
+    /**
+     * {@inheritDoc}
+     * 只给超时排查日志用：说明停在正文 / 思考 / 工具调用还是结束帧，不携带任何正文。
+     */
+    @Override
+    public String lastFrameSummary() {
+        return lastFrame;
+    }
+
+    /**
+     * 记录本帧短类型。原生接口的 message.content 是增量，故非空即视为正文帧。
+     *
+     * @param choice  单个 choice 节点
+     * @param message 该 choice 的 message，可空
+     */
+    private void noteFrame(JsonNode choice, JsonNode message) {
+        JsonNode finish = choice.get("finish_reason");
+        if (finish != null && !finish.isNull()) {
+            lastFrame = "finish:" + shorten(finish.asText());
+            return;
+        }
+        if (message == null) {
+            lastFrame = "no-message";
+            return;
+        }
+        if (message.hasNonNull("tool_calls")) {
+            lastFrame = "tool_call";
+            return;
+        }
+        String content = textOf(message, "content");
+        if (content != null && !content.isEmpty()) {
+            lastFrame = "content";
+            return;
+        }
+        if (message.hasNonNull("reasoning_content")) {
+            lastFrame = "thinking";
+            return;
+        }
+        lastFrame = "empty-message";
+    }
+
+    /**
+     * @param raw 厂商结束原因或错误码
+     * @return 截断到 24 字符的短文本，避免异常长值污染日志
+     */
+    private static String shorten(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        String trimmed = raw.trim();
+        return trimmed.length() <= 24 ? trimmed : trimmed.substring(0, 24);
     }
 
     /**
@@ -267,6 +329,7 @@ final class DashScopeStreamDecoder implements VendorStreamDecoder {
         }
         rawFinishReason = raw;
         finishReason = mapped;
+        lastFrame = "finish:" + shorten(raw);
         // 明确工具调用时立刻补 completed，前端可以马上开始渲染工具卡片
         if (mapped == UnifiedFinishReason.TOOL_CALLS) {
             events.addAll(drainCompleted());

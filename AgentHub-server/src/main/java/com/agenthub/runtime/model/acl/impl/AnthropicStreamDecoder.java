@@ -47,6 +47,8 @@ final class AnthropicStreamDecoder implements VendorStreamDecoder {
     private boolean usageEmitted;
     /** 已收到 message_stop，用于区分「正常收尾」与「缺结束标识的截断」 */
     private boolean messageStopped;
+    /** 最后一帧的短类型，仅超时排查日志使用；不保存正文 */
+    private String lastFrame = "none";
 
     /**
      * @param json 复用容器内的 ObjectMapper 配置；本类不做任何 IO
@@ -67,12 +69,15 @@ final class AnthropicStreamDecoder implements VendorStreamDecoder {
         JsonNode root = readTree(payload);
         if (root == null) {
             // ping 等非业务帧：跳过，done 由收尾统一兜底
+            lastFrame = "unparsed";
             return events;
         }
         String type = textOf(root, "type");
         if (type == null) {
+            lastFrame = "no-type";
             return events;
         }
+        lastFrame = type;
         switch (type) {
             case "message_start" -> readMessageStart(root);
             case "content_block_start" -> readContentBlockStart(root, events);
@@ -123,6 +128,15 @@ final class AnthropicStreamDecoder implements VendorStreamDecoder {
     @Override
     public boolean completed() {
         return (finishReason != null || messageStopped) && finishReason != UnifiedFinishReason.ERROR;
+    }
+
+    /**
+     * {@inheritDoc}
+     * 只给超时排查日志用：记录到 message_stop / 具体 delta 类型这一级，不携带任何正文。
+     */
+    @Override
+    public String lastFrameSummary() {
+        return lastFrame;
     }
 
     /**
@@ -239,6 +253,8 @@ final class AnthropicStreamDecoder implements VendorStreamDecoder {
         if (deltaType == null) {
             return;
         }
+        // 细化到 delta 子类型：排查时能区分停在正文、思考还是工具参数拼接中
+        lastFrame = "content_block_delta:" + deltaType;
         switch (deltaType) {
             case "text_delta" -> {
                 String text = textOf(delta, "text");
@@ -302,6 +318,7 @@ final class AnthropicStreamDecoder implements VendorStreamDecoder {
             if (stop != null && !stop.isBlank()) {
                 rawStopReason = stop;
                 finishReason = mapStopReason(stop);
+                lastFrame = "message_delta:stop_reason";
             }
         }
         JsonNode usageNode = root.get("usage");

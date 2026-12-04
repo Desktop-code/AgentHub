@@ -53,6 +53,19 @@ interface VendorStreamDecoder {
     }
 
     /**
+     * 最后一帧的短类型摘要，仅供排查日志使用。
+     *
+     * <p>必须返回枚举式的短文本（如 {@code content} / {@code thinking} / {@code tool_call} /
+     * {@code finish:stop}），禁止返回正文、原始 JSON、请求头或 Key；还没收到可识别帧时返回 {@code none}。
+     * 默认返回 {@code none}，实现按厂商帧结构覆写。
+     *
+     * @return 最后一帧短类型
+     */
+    default String lastFrameSummary() {
+        return "none";
+    }
+
+    /**
      * 组装正常的 done 事件。实现需保证 finishReason 非 null。
      *
      * @return done 事件
