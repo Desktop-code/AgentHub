@@ -1,5 +1,6 @@
 package com.agenthub.runtime.infra.agentscope.builtin;
 
+import com.agenthub.runtime.infra.agentscope.WorkspaceReadProperties;
 import io.agentscope.core.agent.RuntimeContext;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -9,6 +10,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -91,24 +93,123 @@ class WorkspaceFileToolTest {
     }
 
     /**
-     * 读取带行号；超过 100 行或 2000 字符时截断，并给出可续读的 start_line。
+     * 默认窗口（32768 字符 / 2000 行）下，20~30KB、数百行的普通源码必须一次读完。
+     * <p>
+     * 回归点：旧窗口是 2000 字符 / 100 行，gomoku.html 这类文件要读十几次，
+     * 模型很容易在通读 / 复检时把 max_tool_calls 或 max_rounds 耗光。
      */
     @Test
-    void truncatesLongRead() {
+    void defaultWindowReadsSourceFileInOneShot() {
+        RuntimeContext ctx = context(SESSION);
+        StringBuilder source = new StringBuilder();
+        // 500 行、约 25KB：带标签、引号与 & 等特殊字符，贴近真实 HTML 源码
+        for (int i = 1; i <= 500; i++) {
+            source.append("<button id=\"undo").append(i).append("\" class=\"btn\">撤销 & 重做</button>\n");
+        }
+        String html = source.toString();
+        assertTrue(html.length() > 20_000 && html.length() < 30_000, "桩文件应在 20~30KB 量级");
+        tool.writeFile("gomoku.html", html, false, ctx);
+
+        String read = tool.readFile("gomoku.html", null, null, ctx);
+        assertTrue(read.contains("500 | "), read);
+        assertTrue(read.contains("撤销 & 重做"), read);
+        assertFalse(read.contains("内容过长已截断"), read);
+        assertFalse(read.contains("start_line="), read);
+    }
+
+    /**
+     * 超过默认行数窗口时按窗口截断；回执必须带本次范围、文件总行数/总字符数与下一次 start_line。
+     */
+    @Test
+    void truncatesBeyondDefaultWindowWithRangeAndNextStart() {
         RuntimeContext ctx = context(SESSION);
         StringBuilder longText = new StringBuilder();
-        for (int i = 1; i <= 250; i++) {
+        for (int i = 1; i <= 2500; i++) {
             longText.append("第").append(i).append("行的内容\n");
         }
         tool.writeFile("long.md", longText.toString(), false, ctx);
 
         String first = tool.readFile("long.md", null, null, ctx);
         assertTrue(first.contains("1 | 第1行"), first);
-        assertTrue(first.contains("内容过长已截断，请使用 start_line="), first);
+        assertTrue(first.contains("内容过长已截断"), first);
+        assertTrue(first.contains("本次返回第 1~2000 行"), first);
+        assertTrue(first.contains("文件共 2500 行"), first);
+        assertTrue(first.contains("字符"), first);
+        assertTrue(first.contains("start_line=2001"), first);
 
-        String resumed = tool.readFile("long.md", 101, 100, ctx);
-        assertTrue(resumed.contains("101 | 第101行"), resumed);
+        String resumed = tool.readFile("long.md", 2001, null, ctx);
+        assertTrue(resumed.contains("2001 | 第2001行"), resumed);
         assertFalse(resumed.contains("1 | 第1行"), resumed);
+    }
+
+    /**
+     * 窗口来自 {@link WorkspaceReadProperties}，不是写死在读方法里：改配置后按新窗口截断。
+     */
+    @Test
+    void windowComesFromConfiguration() {
+        WorkspaceReadProperties props = new WorkspaceReadProperties();
+        props.setMaxChars(10_000);
+        props.setMaxLines(50);
+        WorkspaceFileTool configured = new WorkspaceFileTool(new WorkspaceSandbox(TEST_ROOT.toString()), props);
+        RuntimeContext ctx = context(SESSION);
+
+        StringBuilder longText = new StringBuilder();
+        for (int i = 1; i <= 200; i++) {
+            longText.append("第").append(i).append("行的内容\n");
+        }
+        configured.writeFile("cfg.md", longText.toString(), false, ctx);
+
+        String read = configured.readFile("cfg.md", null, null, ctx);
+        assertTrue(read.contains("本次返回第 1~50 行"), read);
+        assertTrue(read.contains("文件共 200 行"), read);
+        assertTrue(read.contains("start_line=51"), read);
+    }
+
+    /**
+     * 分段续读必须能接上：不重叠、不丢段；最后一页读完后不再给续读指引。
+     */
+    @Test
+    void continuedReadDoesNotOverlapOrSkip() {
+        WorkspaceReadProperties props = new WorkspaceReadProperties();
+        props.setMaxChars(10_000);
+        props.setMaxLines(3);
+        WorkspaceFileTool configured = new WorkspaceFileTool(new WorkspaceSandbox(TEST_ROOT.toString()), props);
+        RuntimeContext ctx = context(SESSION);
+
+        StringBuilder text = new StringBuilder();
+        for (int i = 1; i <= 7; i++) {
+            text.append("第").append(i).append("行\n");
+        }
+        configured.writeFile("seg.md", text.toString(), false, ctx);
+
+        String first = configured.readFile("seg.md", null, null, ctx);
+        assertTrue(first.contains("1 | 第1行"), first);
+        assertTrue(first.contains("3 | 第3行"), first);
+        assertTrue(first.contains("start_line=4"), first);
+
+        String second = configured.readFile("seg.md", 4, null, ctx);
+        assertTrue(second.contains("4 | 第4行"), second);
+        assertTrue(second.contains("6 | 第6行"), second);
+        assertTrue(second.contains("start_line=7"), second);
+
+        String last = configured.readFile("seg.md", 7, null, ctx);
+        assertTrue(last.contains("7 | 第7行"), last);
+        assertFalse(last.contains("内容过长已截断"), last);
+    }
+
+    /**
+     * 配置对象的缺省值必须等于新窗口，而不是旧 2000 字符 / 100 行。
+     */
+    @Test
+    void defaultPropertiesUseNewWindow() {
+        WorkspaceReadProperties props = new WorkspaceReadProperties();
+        assertEquals(32_768, props.effectiveMaxChars());
+        assertEquals(2_000, props.effectiveMaxLines());
+        // 非正数回落默认，避免误配 0 后读不出任何内容
+        props.setMaxChars(0);
+        props.setMaxLines(-1);
+        assertEquals(32_768, props.effectiveMaxChars());
+        assertEquals(2_000, props.effectiveMaxLines());
     }
 
     /**

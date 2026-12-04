@@ -173,6 +173,12 @@ agenthub:
     # 单个循环进入循环体的次数硬顶。图上填写不得超过生效值；写得比 20 大也会被夹回 20。
     max-loop-iterations: ${AGENTHUB_WORKFLOW_MAX_LOOP_ITERATIONS:20}
   runtime:
+    # 工作区读取工具（workspaceReadFile）面向模型的单次窗口。
+    # 默认一次翻完 20~30KB、数百行的普通源码：32,768 字符或 2,000 行，先到先截断。
+    # 字符窗口只计文件正文（行号前缀不占），超过后仍按 start_line 分段续读；不要在这里配 0。
+    workspace-read:
+      max-chars: 32768
+      max-lines: 2000
     # browserUse 无头 Chrome。一次工具调用结束不关浏览器，同一试跑会话里的同一位专家接着操作。
     # 空闲超过 browser-session-idle，或专家调用 close，才销毁。单次启动/导航/点选共用 browser-timeout。
     browser-timeout: 30s

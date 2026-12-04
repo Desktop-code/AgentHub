@@ -134,6 +134,12 @@ import ChoiceChips from '@/components/runtime/workbench/chat/ChoiceChips.vue'
 import ResultTextBox from '@/components/runtime/workbench/chat/ResultTextBox.vue'
 import WorkflowTimeline from '@/components/runtime/workbench/chat/WorkflowTimeline.vue'
 import { displayAnswerText, markdownText } from '@/components/runtime/workbench/chat/chatText'
+import {
+  createFollowScrollState,
+  followScrollElement,
+  resetFollowScrollState,
+  type FollowScrollState
+} from '@/components/runtime/chatFollow'
 import { citationsOf, hasWorkflowCitations } from '@/components/runtime/workbench/chat/citationView'
 import { copyAnswerText } from '@/components/runtime/workbench/chat/clipboard'
 import {
@@ -194,6 +200,8 @@ const legacyExpanded = ref(false)
 const legacyOverflow = ref(false)
 
 let legacyBodyEl: HTMLElement | null = null
+/** 卡级正文四行框的跟滚状态：内容变高不能误判成用户上翻 */
+const legacyFollow: FollowScrollState = createFollowScrollState()
 
 /** 每个窗口上次测量时的内容长度：长度没变就不可能溢出，直接跳过读布局 */
 let legacyMeasuredLen = -1
@@ -265,14 +273,17 @@ function copy(raw: string): void {
   void copyAnswerText(raw, true)
 }
 
-/** 可滚动元素跟到底，但只在用户仍停在底部附近时执行 */
-function followScrollable(el: HTMLElement): void {
-  const distance = el.scrollHeight - el.scrollTop - el.clientHeight
-  // 离开底部超过一行的距离，视为用户正在回看历史，不再拽回底部
-  if (distance > 48) {
-    return
-  }
-  el.scrollTop = el.scrollHeight
+/** 内部滚动区距底部多少像素内仍算「在底部」；约两行，避免轻微抖动就停止跟随 */
+const INNER_FOLLOW_THRESHOLD_PX = 48
+
+/**
+ * 可滚动元素跟到底，只在用户仍停在底部附近时执行。
+ *
+ * @param el    可滚动容器
+ * @param state 该容器独立的跟滚状态
+ */
+function followScrollable(el: HTMLElement, state: FollowScrollState): void {
+  followScrollElement(el, state, INNER_FOLLOW_THRESHOLD_PX)
 }
 
 /** 卡级结果正文的 ref：量四行截断 */
@@ -313,7 +324,7 @@ function measure(): void {
 /** 卡级正文在框内跟到最新一行（用户上翻后不拽回） */
 function follow(): void {
   if (legacyBodyEl && legacyBodyEl.dataset.wfRunning === '1' && legacyBodyEl.classList.contains('is-clamped')) {
-    followScrollable(legacyBodyEl)
+    followScrollable(legacyBodyEl, legacyFollow)
   }
 }
 
@@ -332,6 +343,13 @@ function scheduleMeasure(): void {
 // 每次组件更新（流式增量 / 展开 / 排版）后安排一次测量；回放挂载也补一次
 onUpdated(scheduleMeasure)
 onMounted(scheduleMeasure)
+
+// 卡级正文重新进入流式：复位跟滚，下一帧从真实底部重新钉
+watch(legacyLive, (now, before) => {
+  if (now && !before) {
+    resetFollowScrollState(legacyFollow)
+  }
+})
 
 /**
  * 时限秒表：只要本卡仍在跑（RUNNING，或已答复、后续节点正在续跑）且页签在前台就每秒推一次。

@@ -248,6 +248,12 @@ import {
   tableFoldedByDefault
 } from '@/components/runtime/workbench/workbenchContentBox'
 import { displayAnswerText, markdownText } from '@/components/runtime/workbench/chat/chatText'
+import {
+  createFollowScrollState,
+  followScrollElement,
+  resetFollowScrollState,
+  type FollowScrollState
+} from '@/components/runtime/chatFollow'
 import { memberAnswerView, settledExpandAction } from '@/components/runtime/workbench/chat/memberAnswerView'
 import { copyAnswerText } from '@/components/runtime/workbench/chat/clipboard'
 import { toolTitleByName } from '@/components/runtime/workbench/chat/toolTitles'
@@ -347,6 +353,10 @@ let measureFrame = 0
 /** 思考正文 / 结果正文的 DOM 句柄：单卡各一份，滚动与实测都只读这一层 */
 let thinkTextEl: HTMLElement | null = null
 let answerTextEl: HTMLElement | null = null
+/** 思考四行框的跟滚状态：内容变高不能误判成用户上翻 */
+const thinkFollow: FollowScrollState = createFollowScrollState()
+/** 收起正文框的跟滚状态：与思考框各管各的，互不篡改 */
+const answerFollow: FollowScrollState = createFollowScrollState()
 /** 上一帧仍处于「思考这一拍」；用于识别刚收起的那一拍 */
 let thinkWasOpen = false
 /** 本次更新后是否要跟滚中间过程 */
@@ -1059,18 +1069,18 @@ function actorFoldRef(el: unknown) {
   thinkTextEl = el instanceof HTMLElement ? el : null
 }
 
+/** 内部滚动区距底部多少像素内仍算「在底部」；约两行，避免轻微抖动就停止跟随 */
+const INNER_FOLLOW_THRESHOLD_PX = 48
+
 /**
- * 把可滚动元素滚到底，但只在用户仍停在底部附近时执行。
+ * 把可滚动元素滚到底，只在用户仍停在底部附近时执行。
  *
- * @param el 可滚动容器
+ * @param el    可滚动容器
+ * @param state 该容器独立的跟滚状态（思考框 / 正文框不能共用）
  */
-function followScrollable(el: HTMLElement) {
-  const distance = el.scrollHeight - el.scrollTop - el.clientHeight
-  // 离开底部超过一行的距离，视为用户正在回看历史，不再拽回底部
-  if (distance > 48) {
-    return
-  }
-  el.scrollTop = el.scrollHeight
+function followScrollable(el: HTMLElement, state: FollowScrollState) {
+  // 判定与写入都在 chatFollow：内容一帧长过阈值时仍认「自己写的 scrollTop」，不会误停
+  followScrollElement(el, state, INNER_FOLLOW_THRESHOLD_PX)
 }
 
 /**
@@ -1093,11 +1103,11 @@ function followMidProcess() {
     return
   }
   if (thinkTextEl) {
-    followScrollable(thinkTextEl)
+    followScrollable(thinkTextEl, thinkFollow)
   }
   // 展开后的全文不再被四行框拽到底；收在四行里时才跟最新一行
   if (answerTextEl && answerTextEl.classList.contains('is-clamped')) {
-    followScrollable(answerTextEl)
+    followScrollable(answerTextEl, answerFollow)
   }
 }
 
@@ -1119,6 +1129,8 @@ function settleJustClosedThink() {
   thinkWasOpen = false
   if (thinkTextEl) {
     thinkTextEl.scrollTop = thinkTextEl.scrollHeight
+    // 手动钉底后同步状态，避免下一拍把自己的写入误判成用户上翻
+    thinkFollow.selfScrollTop = thinkTextEl.scrollTop
   }
 }
 
@@ -1190,6 +1202,9 @@ function tickFinishReset() {
   if (thinkTextEl) {
     thinkTextEl.scrollTop = 0
   }
+  // 结束后思考框回第一行；下一轮流式重新从底部开始跟
+  resetFollowScrollState(thinkFollow)
+  resetFollowScrollState(answerFollow)
 }
 
 /**
@@ -1209,6 +1224,12 @@ watch(
   (now, before) => {
     if (before === 'streaming' && now !== 'streaming') {
       scheduleFinishReset()
+      return
+    }
+    // 同一张卡重新进入流式：复位跟滚，下一帧从真实底部重新钉，不沿用上一轮的「已上翻」
+    if (before !== 'streaming' && now === 'streaming') {
+      resetFollowScrollState(thinkFollow)
+      resetFollowScrollState(answerFollow)
     }
   }
 )

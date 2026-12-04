@@ -216,6 +216,12 @@ import UserAttachmentStrip from '@/components/runtime/UserAttachmentStrip.vue'
 import { type OutgoingFile, type UserAttachmentView } from '@/components/runtime/userMessageImages'
 import { renderMarkdownMemo } from '@/utils/simpleMarkdown'
 import { answerClampOf } from '@/components/runtime/workbench/workbenchContentBox'
+import {
+  createFollowScrollState,
+  followScrollElement,
+  resetFollowScrollState,
+  type FollowScrollState
+} from '@/components/runtime/chatFollow'
 
 const props = defineProps<{
   /** 全部运行轮次，按提问顺序 */
@@ -261,6 +267,10 @@ const emit = defineEmits<{
 const scroller = ref<HTMLElement>()
 /** 中栏输入条：点「其它」时把焦点送回输入框，与主页同一交互 */
 const composerRef = ref<InstanceType<typeof ChatPanel>>()
+/** 中栏跟滚状态：内容变高不能误判成用户上翻 */
+const followState: FollowScrollState = createFollowScrollState()
+/** 距底部多少像素内仍算「在底部」：略大于一行，避免轻微抖动就停止跟随 */
+const FOLLOW_THRESHOLD_PX = 80
 
 /** 最后一轮 key：决定新内容到达时是否自动跟随滚动 */
 const lastKey = computed(() => props.groups[props.groups.length - 1]?.key ?? '')
@@ -434,12 +444,18 @@ function cardMarkdown(group: MaRunGroup, card: { key: string; answer?: string })
   )
 }
 
-/** 滚到底部 */
+/** 按当前跟滚状态钉到底：用户上翻后不拽回，滚回底部附近自动恢复 */
 function scrollToBottom() {
   const element = scroller.value
   if (element) {
-    element.scrollTop = element.scrollHeight
+    followScrollElement(element, followState, FOLLOW_THRESHOLD_PX)
   }
+}
+
+/** 切会话 / 首屏：无论之前是否上翻，都强制回到底部 */
+function forceScrollToBottom() {
+  resetFollowScrollState(followState)
+  scrollToBottom()
 }
 
 /**
@@ -474,7 +490,7 @@ watch(scrollSignature, async () => {
 })
 
 onMounted(() => {
-  void nextTick().then(scrollToBottom)
+  void nextTick().then(forceScrollToBottom)
 })
 
 /**

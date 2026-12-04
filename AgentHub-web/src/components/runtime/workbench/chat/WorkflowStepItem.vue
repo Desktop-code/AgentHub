@@ -116,6 +116,12 @@ import ToolPillList from '@/components/runtime/workbench/chat/ToolPillList.vue'
 import ResultTextBox from '@/components/runtime/workbench/chat/ResultTextBox.vue'
 import FoldSection from '@/components/runtime/workbench/chat/FoldSection.vue'
 import { displayAnswerText, markdownText } from '@/components/runtime/workbench/chat/chatText'
+import {
+  createFollowScrollState,
+  followScrollElement,
+  resetFollowScrollState,
+  type FollowScrollState
+} from '@/components/runtime/chatFollow'
 import { copyAnswerText } from '@/components/runtime/workbench/chat/clipboard'
 import { toolTitleByName } from '@/components/runtime/workbench/chat/toolTitles'
 import {
@@ -194,6 +200,9 @@ let measureFrame = 0
 
 const bodyEl = ref<HTMLElement | null>(null)
 const thinkEl = ref<HTMLElement | null>(null)
+/** 正文四行框 / 节点思考框各自的跟滚状态：内容变高不能误判成用户上翻 */
+const bodyFollow: FollowScrollState = createFollowScrollState()
+const thinkFollow: FollowScrollState = createFollowScrollState()
 
 /** 本步在时间线上的稳定键（同一编码的多轮不共用一个键） */
 const nodeKey = computed(
@@ -342,14 +351,17 @@ function copy(raw: string): void {
   void copyAnswerText(raw, true)
 }
 
-/** 可滚动元素跟到底，但只在用户仍停在底部附近时执行 */
-function followScrollable(el: HTMLElement): void {
-  const distance = el.scrollHeight - el.scrollTop - el.clientHeight
-  // 离开底部超过一行的距离，视为用户正在回看历史，不再拽回底部
-  if (distance > 48) {
-    return
-  }
-  el.scrollTop = el.scrollHeight
+/** 内部滚动区距底部多少像素内仍算「在底部」；约两行，避免轻微抖动就停止跟随 */
+const INNER_FOLLOW_THRESHOLD_PX = 48
+
+/**
+ * 可滚动元素跟到底，只在用户仍停在底部附近时执行。
+ *
+ * @param el    可滚动容器
+ * @param state 该容器独立的跟滚状态
+ */
+function followScrollable(el: HTMLElement, state: FollowScrollState): void {
+  followScrollElement(el, state, INNER_FOLLOW_THRESHOLD_PX)
 }
 
 /** 量一次正文是否超过四行，决定要不要给「展开全文」 */
@@ -381,12 +393,12 @@ function measure(): void {
 function follow(): void {
   const body = bodyEl.value
   if (body && body.dataset.wfRunning === '1' && !expanded.value) {
-    followScrollable(body)
+    followScrollable(body, bodyFollow)
   }
   const think = thinkEl.value
   // 收起时 grid 行高为 0（clientHeight 为 0），直接跳过
   if (think && think.dataset.wfRunning === '1' && think.clientHeight > 0) {
-    followScrollable(think)
+    followScrollable(think, thinkFollow)
   }
 }
 
@@ -413,6 +425,14 @@ watch(
     void nextTick(scheduleMeasure)
   }
 )
+
+// 节点重新进入运行（含重试）：复位跟滚，下一帧重新从真实底部开始钉
+watch(running, (now, before) => {
+  if (now && !before) {
+    resetFollowScrollState(bodyFollow)
+    resetFollowScrollState(thinkFollow)
+  }
+})
 
 onBeforeUnmount(() => {
   if (measureFrame) {
