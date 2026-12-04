@@ -15,7 +15,7 @@
     <div v-if="plan.cursor" class="plan-cursor">{{ planCursorText(plan) }}</div>
     <ol class="plan-steps">
       <li
-        v-for="step in plan.steps"
+        v-for="step in planSteps"
         :key="step.seq"
         class="plan-step"
         :class="{ current: isPlanCurrentStep(plan, step.seq) }"
@@ -36,7 +36,12 @@
               等待：{{ dependsBySeq.get(step.seq) }}
             </span>
           </span>
-          <span v-if="step.detail" class="plan-detail">{{ step.detail }}</span>
+          <!--
+            说明拆两行：结构信息（角色 / 顺序 / 等待）单独一行，任务说明另起一行。
+            没有任务说明时第二行不渲染，不留空白行；两行都按原文输出，不改文案规则。
+          -->
+          <span v-if="step.parts.meta" class="plan-detail">{{ step.parts.meta }}</span>
+          <span v-if="step.parts.task" class="plan-detail">{{ step.parts.task }}</span>
         </span>
       </li>
     </ol>
@@ -122,6 +127,49 @@ const parallelSeqs = computed(() => {
   })
   return new Set(ready.length > 1 ? ready : [])
 })
+
+/** 结构信息前缀：后端按「角色：X · 顺序 n/m」开头拼步骤说明，是识别两段的锚点 */
+const PLAN_META_PREFIX = /^角色：[^·]+ · 顺序 \d+\/\d+/
+/** 结构信息尾部的等待段：等待对象用「、」连接、不含「·」，因此只吃到下一个分隔符前 */
+const PLAN_WAIT_PREFIX = /^ · 等待 [^·]+/
+
+/**
+ * 把步骤说明拆成结构信息与任务说明两段。
+ *
+ * <p>为什么不整串按「 · 」切开：任务说明本身可能带「·」，只有开头的角色 / 顺序 /
+ * 等待是固定格式，按前缀切才不会把任务正文拆散。两段都是原串切片，不改写文案。
+ * 单 Agent P&E 的自由说明不匹配前缀时，整串留给任务行，保持原来的一行外观。
+ *
+ * @param detail 后端下发的步骤说明，可空
+ * @return meta＝结构信息行（角色 / 顺序 / 等待），task＝任务说明行；没有则为空串
+ */
+function splitPlanDetail(detail?: string): { meta: string; task: string } {
+  const text = detail || ''
+  const head = PLAN_META_PREFIX.exec(text)
+  if (!head) {
+    return { meta: '', task: text }
+  }
+  let metaEnd = head[0].length
+  // 等待段末尾会粘住分隔符前的空格：先收掉再切片，任务行才不会被多缩一格
+  const wait = PLAN_WAIT_PREFIX.exec(text.slice(metaEnd))
+  if (wait) {
+    metaEnd += wait[0].trimEnd().length
+  }
+  const tail = text.slice(metaEnd)
+  return {
+    meta: text.slice(0, metaEnd),
+    task: tail.startsWith(' · ') ? tail.slice(3) : tail
+  }
+}
+
+/**
+ * 步骤 + 已拆好的两行说明。
+ *
+ * <p>在 computed 里算一次，模板只读结果，不在渲染期反复解析同一段字符串。
+ */
+const planSteps = computed(() =>
+  (props.plan.steps || []).map((step) => ({ ...step, parts: splitPlanDetail(step.detail) }))
+)
 
 /**
  * 计划状态对应的标签色。失败用 danger，待批准用 warning 提示需要人工介入。
