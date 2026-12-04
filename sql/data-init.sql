@@ -317,6 +317,20 @@ INSERT INTO tool_item (source_id, name, title, description, input_schema_json, s
 INSERT INTO tool_item (source_id, name, title, description, input_schema_json, status, deleted, created_by, create_time, updated_by, update_time) VALUES (1, 'workspaceReadFile', '工作区读取', '按行范围读取当前会话工作区文件，返回带行号内容（行号 | 正文）；工作区经当前会话沙箱访问：容器可用时在容器内读取，否则为可见的目录隔离。单次最多 2000 字符或 100 行，超出截断并提示用 start_line 续读', '{\"type\":\"object\",\"properties\":{\"fileName\":{\"type\":\"string\",\"description\":\"相对文件名，可带子目录，如 notes/plan.md\"},\"startLine\":{\"type\":\"integer\",\"minimum\":1,\"default\":1,\"description\":\"从第几行开始读，从 1 开始，缺省 1\"},\"maxLines\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100,\"default\":100,\"description\":\"本次最多读多少行，缺省 100，上限 100\"}},\"required\":[\"fileName\"]}', 1, 0, NULL, '2026-11-01 17:19:21', 1, '2026-11-01 17:19:51');
 INSERT INTO tool_item (source_id, name, title, description, input_schema_json, status, deleted, created_by, create_time, updated_by, update_time) VALUES (1, 'workspaceListFiles', '工作区文件列表', '列出当前会话工作区的所有文件及大小，用于确认已落盘哪些文件、该读哪个；工作区经当前会话沙箱访问：容器可用时在容器内列出，否则为可见的目录隔离。无需参数', '{\"type\":\"object\",\"properties\":{}}', 1, 0, NULL, '2026-11-01 17:19:21', 1, '2026-11-01 17:19:49');
 
+-- 工作区命令工具：备注与 Java @Tool 描述同一句；命令只经沙箱执行口在容器内运行，
+-- 目录隔离 / 降级 / 容器不可用时拒绝执行，不会在平台进程里跑命令。
+-- 种子按「先查再改」写：不存在才插入，存在时只在与种子不一致时更新，可重复执行。
+INSERT INTO tool_item (source_id, name, title, description, input_schema_json, status, deleted, created_by, create_time, updated_by, update_time)
+SELECT 1, 'runWorkspaceCommand', '工作区命令', '在当前会话的沙箱容器内执行一条命令，返回退出码、标准输出与标准错误；工作目录固定为 /workspace，产物写到工作区文件里。命令按参数直接执行，不经过 shell（管道、重定向、通配符不生效），只允许工作区内的路径。仅在容器可用时于容器内运行；目录隔离或降级时拒绝执行，不会在目录隔离或平台进程里跑命令。破坏性删除、格式化、关机、提权、shell 与包装绕过等高危命令会被直接拒绝；不审查解释器脚本正文。', '{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"要执行的命令，按空格分参数、可用引号，例如 ls -la 或 python3 main.py；不支持管道、重定向与通配符（不经过 shell）\"}},\"required\":[\"command\"]}', 1, 0, NULL, '2026-12-04 04:40:00', 1, '2026-12-04 04:40:00'
+FROM DUAL
+WHERE NOT EXISTS (SELECT 1 FROM tool_item WHERE source_id = 1 AND name = 'runWorkspaceCommand' AND deleted = 0);
+
+UPDATE tool_item SET title = '工作区命令', description = '在当前会话的沙箱容器内执行一条命令，返回退出码、标准输出与标准错误；工作目录固定为 /workspace，产物写到工作区文件里。命令按参数直接执行，不经过 shell（管道、重定向、通配符不生效），只允许工作区内的路径。仅在容器可用时于容器内运行；目录隔离或降级时拒绝执行，不会在目录隔离或平台进程里跑命令。破坏性删除、格式化、关机、提权、shell 与包装绕过等高危命令会被直接拒绝；不审查解释器脚本正文。', input_schema_json = '{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"要执行的命令，按空格分参数、可用引号，例如 ls -la 或 python3 main.py；不支持管道、重定向与通配符（不经过 shell）\"}},\"required\":[\"command\"]}'
+WHERE source_id = 1 AND name = 'runWorkspaceCommand' AND deleted = 0
+  AND (title <> '工作区命令'
+    OR description <> '在当前会话的沙箱容器内执行一条命令，返回退出码、标准输出与标准错误；工作目录固定为 /workspace，产物写到工作区文件里。命令按参数直接执行，不经过 shell（管道、重定向、通配符不生效），只允许工作区内的路径。仅在容器可用时于容器内运行；目录隔离或降级时拒绝执行，不会在目录隔离或平台进程里跑命令。破坏性删除、格式化、关机、提权、shell 与包装绕过等高危命令会被直接拒绝；不审查解释器脚本正文。'
+    OR input_schema_json <> '{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"要执行的命令，按空格分参数、可用引号，例如 ls -la 或 python3 main.py；不支持管道、重定向与通配符（不经过 shell）\"}},\"required\":[\"command\"]}');
+
 -- 工作区工具备注：与 Java @Tool 描述同一口径，仅更新这三项；带 description <> 条件，可重复执行
 UPDATE tool_item SET description = '把长文本写入当前会话工作区，返回可引用的虚拟路径 /workspace/文件名；用于 Context Offloading，避免长内容占满对话上下文。工作区经当前会话沙箱访问：容器可用时在容器内写入，否则为可见的目录隔离。只允许相对文件名，禁止脚本与可执行后缀'
 WHERE source_id = 1 AND name = 'workspaceWriteFile' AND deleted = 0
