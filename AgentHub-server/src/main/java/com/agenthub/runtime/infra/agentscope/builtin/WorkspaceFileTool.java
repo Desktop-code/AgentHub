@@ -11,6 +11,7 @@ import com.agenthub.runtime.domain.service.sandbox.WorkspaceFileEntry;
 import com.agenthub.runtime.domain.service.sandbox.WorkspaceSandboxFacade;
 import com.agenthub.runtime.domain.service.sandbox.WorkspaceWriteMode;
 import com.agenthub.runtime.domain.service.sandbox.WorkspaceWriteResult;
+import com.agenthub.runtime.infra.agentscope.WorkspaceReadProperties;
 import com.agenthub.runtime.infra.sandbox.DefaultWorkspaceSandboxFacade;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -43,10 +44,13 @@ public class WorkspaceFileTool {
 
     /** 对模型展示的虚拟路径前缀；与沙箱口径保持一致 */
     private static final String VIRTUAL_PREFIX = WorkspaceSandbox.VIRTUAL_PREFIX;
-    /** 单次读取的字符上限：超出即截断，靠 start_line 续读 */
-    private static final int MAX_READ_CHARS = 2000;
-    /** 单次读取的行数上限 */
-    private static final int MAX_READ_LINES = 100;
+    /**
+     * maxLines 参数的 schema 硬上限：只用于参数校验，实际窗口仍取 min(请求值, 配置窗口)。
+     * <p>
+     * 注解里的 maximum 必须是编译期常量，而真正的窗口来自 {@link WorkspaceReadProperties}；
+     * 这里给一个远大于默认值的上限，避免模型传较大 maxLines 时被 schema 先挡掉。
+     */
+    private static final int MAX_READ_LINES_SCHEMA = 20_000;
     /** 单次写入后文件总字节上限，防止模型把整个上下文反复落盘把磁盘写满 */
     private static final long MAX_WRITE_BYTES = 4L * 1024 * 1024;
     /** 单次读取允许的最大字节数；与写入上限保持一致，避免一次把大文件读进堆 */
@@ -66,25 +70,47 @@ public class WorkspaceFileTool {
     /** 所有落盘与读取路径的唯一门面；它内部再选目录或容器后端 */
     private final WorkspaceSandboxFacade facade;
 
+    /** 面向模型的单次字符窗口；来自 {@link WorkspaceReadProperties}，不写死在读方法里 */
+    private final int maxReadChars;
+
+    /** 面向模型的单次行数窗口；来自 {@link WorkspaceReadProperties} */
+    private final int maxReadLines;
+
     /**
-     * 生产构造：只依赖门面，不依赖 Docker 或具体后端。
+     * 生产构造：只依赖门面与读取窗口配置，不依赖 Docker 或具体后端。
      *
-     * @param facade 会话工作区沙箱门面
+     * @param facade         会话工作区沙箱门面
+     * @param readProperties 读取窗口配置；为空时使用平台默认窗口
      */
     @Autowired
-    public WorkspaceFileTool(WorkspaceSandboxFacade facade) {
+    public WorkspaceFileTool(WorkspaceSandboxFacade facade, WorkspaceReadProperties readProperties) {
         this.facade = facade;
+        // 配置整体缺失或单项非正数时回落默认，避免把读取工具变成不可用
+        this.maxReadChars = readProperties == null
+                ? WorkspaceReadProperties.DEFAULT_MAX_CHARS : readProperties.effectiveMaxChars();
+        this.maxReadLines = readProperties == null
+                ? WorkspaceReadProperties.DEFAULT_MAX_LINES : readProperties.effectiveMaxLines();
     }
 
     /**
-     * 兼容旧测试的构造：用给定路径校验器构造纯目录门面。
+     * 兼容旧测试的构造：用给定路径校验器构造纯目录门面，并沿用平台默认读取窗口。
      * <p>
      * 生产环境不要走这个构造；它固定为目录隔离，无法覆盖容器后端。
      *
      * @param sandbox 现有路径校验器
      */
     public WorkspaceFileTool(WorkspaceSandbox sandbox) {
-        this(DefaultWorkspaceSandboxFacade.directoryOnly(sandbox));
+        this(DefaultWorkspaceSandboxFacade.directoryOnly(sandbox), new WorkspaceReadProperties());
+    }
+
+    /**
+     * 兼容旧测试的构造：用给定路径校验器构造纯目录门面，并显式指定读取窗口。
+     *
+     * @param sandbox        现有路径校验器
+     * @param readProperties 读取窗口配置
+     */
+    public WorkspaceFileTool(WorkspaceSandbox sandbox, WorkspaceReadProperties readProperties) {
+        this(DefaultWorkspaceSandboxFacade.directoryOnly(sandbox), readProperties);
     }
 
     /**
@@ -154,17 +180,22 @@ public class WorkspaceFileTool {
 
     /**
      * 按行号读取当前会话工作区的文件。
+     * <p>
+     * 单次窗口由 {@link WorkspaceReadProperties} 决定（默认 32,768 字符 / 2,000 行，先到先截断）。
+     * 字符窗口只计文件正文，行号前缀不占窗口；因此 20~30KB 的普通源码一次即可读完。
+     * 超过窗口仍保留 {@code startLine} 分段续读，回执会给出已返回范围、文件总量与下一段位置。
      *
      * @param fileName       相对文件名，与写入时一致
      * @param startLine      起始行号，从 1 开始，缺省 1；用于接续上次被截断的位置
-     * @param maxLines       本次最多返回多少行，缺省 100，上限 100
+     * @param maxLines       本次最多返回多少行，缺省按配置窗口；上限也由配置窗口夹紧
      * @param runtimeContext 引擎注入的会话上下文
-     * @return 带 {@code 行号 | 正文} 前缀的内容；被截断时末尾附续读指引
+     * @return 带 {@code 行号 | 正文} 前缀的内容；被截断时末尾附范围 / 总量 / 续读指引
      */
     @Tool(
             name = "workspaceReadFile",
             description = "读取当前会话工作区文件的指定行范围，返回带行号的内容（格式：行号 | 正文）。"
-                    + "单次最多返回 2000 字符或 100 行，超出会截断并提示用 startLine 继续读。"
+                    + "单次默认最多返回 32768 字符或 2000 行（先到先截断），普通源码通常一次读完；"
+                    + "超出会截断并提示用 startLine 继续读。"
                     + "适用于读取之前用 workspaceWriteFile 落盘的长文本，或工具结果被截断后落盘的文件。"
                     + "工作区经当前会话沙箱访问：容器可用时在容器内读取，否则为可见的目录隔离。",
             readOnly = true)
@@ -172,12 +203,13 @@ public class WorkspaceFileTool {
             @ToolParam(name = "fileName", description = "相对文件名，可带子目录，如 notes/plan.md") String fileName,
             @ToolParam(name = "startLine", description = "从第几行开始读，从 1 开始，缺省 1", required = false)
             @BuiltinParam(minimum = 1, defaultValue = "1") Integer startLine,
-            @ToolParam(name = "maxLines", description = "本次最多读多少行，缺省 100，上限 100", required = false)
-            @BuiltinParam(minimum = 1, maximum = MAX_READ_LINES, defaultValue = "100") Integer maxLines,
+            @ToolParam(name = "maxLines", description = "本次最多读多少行；缺省按平台读取窗口（默认 2000 行）", required = false)
+            @BuiltinParam(minimum = 1, maximum = MAX_READ_LINES_SCHEMA, defaultValue = "2000") Integer maxLines,
             RuntimeContext runtimeContext
     ) {
         int from = startLine == null || startLine < 1 ? 1 : startLine;
-        int limit = maxLines == null || maxLines < 1 ? MAX_READ_LINES : Math.min(maxLines, MAX_READ_LINES);
+        // 请求值只能把窗口调小，不能越过配置的平台窗口
+        int limit = maxLines == null || maxLines < 1 ? maxReadLines : Math.min(maxLines, maxReadLines);
         // 只读一次调用前的沙箱模式；成功返回后再读一次，前后都是容器才加【容器】标记
         SandboxCallProbe probe = SandboxCallProbe.beginForRawSession(facade, sessionId(runtimeContext));
         try {
@@ -188,32 +220,40 @@ public class WorkspaceFileTool {
             StringBuilder body = new StringBuilder();
             body.append("文件 ").append(VIRTUAL_PREFIX).append(normalized(fileName)).append(" 的内容（行号 | 正文）：\n");
 
-            int lineNo = 0;
             int emitted = 0;
+            // 字符预算只计文件正文（含换行），行号前缀属于展示格式，不占读取窗口
             int used = 0;
+            // 本次实际返回的首 / 末行号；用于截断回执写清范围
+            int firstLineNo = 0;
+            int lastLineNo = 0;
             // resumeAt 非空表示还有没读到的内容，作为下次的 startLine 回给模型
             Integer resumeAt = null;
             String oversizeNote = null;
             for (int index = 0; index < lines.size(); index++) {
-                lineNo = index + 1;
+                int lineNo = index + 1;
                 // 起始行之前的内容直接跳过，不占字符预算
                 if (lineNo < from) {
                     continue;
                 }
                 if (emitted >= limit) {
+                    // 行数窗口用完：下一行整行留给下一轮
                     resumeAt = lineNo;
                     break;
                 }
                 String line = lines.get(index);
                 String prefix = lineNo + " | ";
-                int cost = prefix.length() + line.length() + 1;
-                if (used + cost > MAX_READ_CHARS) {
-                    int room = MAX_READ_CHARS - used - prefix.length() - 1;
+                int cost = line.length() + 1;
+                if (used + cost > maxReadChars) {
+                    int room = maxReadChars - used - 1;
                     if (room > 0) {
                         // 整行放不下：只裁这一行，仍带出行号，并明确告知这行被裁过，避免模型以为文件内容就这么多
                         String clipped = line.length() <= room ? line : line.substring(0, room);
                         body.append(prefix).append(clipped).append('\n');
                         emitted++;
+                        if (firstLineNo == 0) {
+                            firstLineNo = lineNo;
+                        }
+                        lastLineNo = lineNo;
                         if (clipped.length() < line.length()) {
                             oversizeNote = "第 " + lineNo + " 行过长，已截断显示前 " + clipped.length() + " 个字符";
                         }
@@ -227,16 +267,28 @@ public class WorkspaceFileTool {
                 body.append(prefix).append(line).append('\n');
                 used += cost;
                 emitted++;
+                if (firstLineNo == 0) {
+                    firstLineNo = lineNo;
+                }
+                lastLineNo = lineNo;
             }
 
             if (emitted == 0) {
-                return "读取失败：start_line=" + from + " 已超出文件末尾（该文件共 " + lineNo + " 行）。";
+                // 行号越界与「单行比整个窗口还长」是两回事，错误文案要能区分，模型才知道下一步怎么改
+                if (from > lines.size()) {
+                    return "读取失败：start_line=" + from + " 已超出文件末尾（该文件共 " + lines.size() + " 行）。";
+                }
+                return "读取失败：第 " + from + " 行超出单次读取窗口（" + maxReadChars
+                        + " 字符），无法返回；请增大 agenthub.runtime.workspace-read.max-chars 或拆分该行。";
             }
             if (oversizeNote != null) {
                 body.append("…（").append(oversizeNote).append("）\n");
             }
             if (resumeAt != null) {
-                body.append("…（内容过长已截断，请使用 start_line=").append(resumeAt).append(" 继续读取）");
+                // 截断回执必须让模型知道「读到了哪、文件多大、下一段从哪开始」，避免重叠或反复通读
+                body.append("…（内容过长已截断：本次返回第 ").append(firstLineNo).append("~").append(lastLineNo)
+                        .append(" 行，文件共 ").append(lines.size()).append(" 行、").append(text.length())
+                        .append(" 字符；请使用 start_line=").append(resumeAt).append(" 继续读取）");
             }
             return withSandboxMarker(body.toString(), probe);
         } catch (WorkspaceAccessException rejected) {

@@ -1,5 +1,6 @@
 package com.agenthub.runtime.infra.agentscope;
 
+import com.agenthub.runtime.domain.service.ToolResultOffloadPolicy;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -126,6 +127,11 @@ public final class ToolResultClipper {
     }
 
     private static ToolResultBlock clipResult(ToolResultBlock result, int maxChars) {
+        // 工作区工具（read/write/list）的结果已在工具侧按自身窗口限长；
+        // 这里再按通用上限切会把一次合法读取又切短，模型只能反复续读。保持原样回灌。
+        if (ToolResultOffloadPolicy.isWorkspaceTool(result.getName())) {
+            return result;
+        }
         List<ContentBlock> output = result.getOutput();
         if (output == null || output.isEmpty()) {
             return result;

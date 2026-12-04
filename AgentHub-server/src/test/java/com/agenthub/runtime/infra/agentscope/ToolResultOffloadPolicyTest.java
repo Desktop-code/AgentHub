@@ -55,6 +55,11 @@ class ToolResultOffloadPolicyTest {
         assertFalse(ToolResultOffloadPolicy.shouldOffload("workspaceReadFile", body, true, LIMIT));
         assertFalse(ToolResultOffloadPolicy.shouldOffload("workspaceListFiles", body, true, LIMIT));
         assertFalse(ToolResultOffloadPolicy.shouldOffload("WorkspaceWriteFile", body, true, LIMIT));
+        // 回灌截断复用同一判定：大小写与空值都不能误伤
+        assertTrue(ToolResultOffloadPolicy.isWorkspaceTool("workspaceReadFile"));
+        assertTrue(ToolResultOffloadPolicy.isWorkspaceTool("WORKSPACEREADFILE"));
+        assertFalse(ToolResultOffloadPolicy.isWorkspaceTool("web_fetch"));
+        assertFalse(ToolResultOffloadPolicy.isWorkspaceTool(null));
     }
 
     /**

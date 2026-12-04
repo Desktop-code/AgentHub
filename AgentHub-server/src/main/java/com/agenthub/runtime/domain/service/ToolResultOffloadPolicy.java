@@ -32,7 +32,7 @@ import java.util.Locale;
  */
 public final class ToolResultOffloadPolicy {
 
-    /** 不参与落盘的工具名前缀：它们本来就在操作工作区 */
+    /** 工作区工具名前缀：它们的结果已在工具侧按读取窗口限长，不落盘、也不该再被回灌截短 */
     private static final String WORKSPACE_TOOL_PREFIX = "workspace";
 
     /** 平台内置读文件工具名（{@code WorkspaceFileTool} 的 @Tool 名） */
@@ -57,9 +57,26 @@ public final class ToolResultOffloadPolicy {
         if (text == null || text.length() <= offloadMaxChars) {
             return false;
         }
-        String name = toolName == null ? "" : toolName.trim().toLowerCase(Locale.ROOT);
         // 工作区工具返回的就是文件内容：再落一份会让模型在两个路径之间来回读
-        return !name.startsWith(WORKSPACE_TOOL_PREFIX);
+        return !isWorkspaceTool(toolName);
+    }
+
+    /**
+     * 是否工作区工具（{@code workspaceReadFile} / {@code workspaceWriteFile} / {@code workspaceListFiles} 等）。
+     * <p>
+     * 这些工具的回执已在工具侧按各自窗口限长（读取窗口来自 {@code agenthub.runtime.workspace-read}），
+     * 回灌阶段若再按通用 {@code tool-result-max-chars} 硬截，会把一次合法读取又切回一小段，
+     * 迫使模型反复续读。因此落盘与回灌截断两处都统一步这个判定。
+     *
+     * @param toolName 工具调用名，可空
+     * @return true 表示工作区工具
+     */
+    public static boolean isWorkspaceTool(String toolName) {
+        if (toolName == null) {
+            return false;
+        }
+        String name = toolName.trim().toLowerCase(Locale.ROOT);
+        return name.startsWith(WORKSPACE_TOOL_PREFIX);
     }
 
     /**

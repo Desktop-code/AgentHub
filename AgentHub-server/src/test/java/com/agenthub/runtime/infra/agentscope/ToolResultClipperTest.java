@@ -107,10 +107,50 @@ class ToolResultClipperTest {
         assertEquals(json, ToolResultClipper.clipText(json, 100));
     }
 
+    /**
+     * 工作区工具结果已在工具侧按读取窗口限长，回灌不得再按通用上限切短。
+     * <p>
+     * 回归点：读取窗口放大后，若这里仍按旧的 8000 字符截断，模型会以为没读完，
+     * 再发起 start_line 续读，等于把窗口又改回一小段。
+     */
+    @Test
+    void workspaceReadResultIsNotReclipped() {
+        String body = "源码".repeat(20_000);
+        List<Msg> clipped = ToolResultClipper.clip(List.of(toolMsg("workspaceReadFile", body)), 8_000);
+        ToolResultBlock block = (ToolResultBlock) clipped.get(0).getContent().get(0);
+        String text = ((TextBlock) block.getOutput().get(0)).getText();
+        assertEquals(body, text);
+        assertFalse(text.contains("truncated"));
+    }
+
+    /**
+     * 非工作区工具仍按通用上限截断，豁免不能扩散成「所有工具都不截」。
+     */
+    @Test
+    void nonWorkspaceResultStillClipped() {
+        String body = "b".repeat(50);
+        List<Msg> clipped = ToolResultClipper.clip(List.of(toolMsg("web_fetch", body)), 40);
+        ToolResultBlock block = (ToolResultBlock) clipped.get(0).getContent().get(0);
+        String text = ((TextBlock) block.getOutput().get(0)).getText();
+        assertTrue(text.length() <= 40);
+        assertTrue(text.contains("truncated"));
+    }
+
     private Msg toolMsg(String text) {
+        return toolMsg("demo", text);
+    }
+
+    /**
+     * 造一条工具结果消息；工具名决定是否命中「工作区工具豁免」。
+     *
+     * @param name 工具调用名
+     * @param text 结果正文
+     * @return 工具角色消息
+     */
+    private Msg toolMsg(String name, String text) {
         return Msg.builder()
                 .role(MsgRole.TOOL)
-                .content(List.of(new ToolResultBlock("1", "demo",
+                .content(List.of(new ToolResultBlock("1", name,
                         List.of(TextBlock.builder().text(text).build()), null)))
                 .build();
     }

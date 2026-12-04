@@ -55,3 +55,85 @@ export function resolveFollowAfterScroll(input: FollowScrollInput): boolean {
   // 情况 3：用户主动上翻，停止跟滚（不抢他正在读的位置）
   return false
 }
+
+/**
+ * 跟滚需要的最小 DOM 形状。只读 scrollTop / scrollHeight / clientHeight，
+ * 与真实 {@link HTMLElement} 结构兼容，便于单测用桩对象替换。
+ */
+export interface FollowScrollElement {
+  scrollTop: number
+  readonly scrollHeight: number
+  readonly clientHeight: number
+}
+
+/**
+ * 单个滚动容器的跟滚状态。每个「思考 / 正文 / 中栏」容器各持一份，不能共用。
+ */
+export interface FollowScrollState {
+  /** 当前是否仍在跟滚；用户上翻后置 false，滚回底部后再置 true */
+  following: boolean
+  /** 上一次程序写入后读回的实际 scrollTop；-1 表示还没写过（首帧 / 复位后强制钉底） */
+  selfScrollTop: number
+}
+
+/**
+ * 新建一份跟滚状态。容器刚挂载时 scrollTop 为 0，先标记「没写过」，
+ * 第一次跟滚无条件钉到底，避免内容一次性铺满时被误判成用户上翻。
+ *
+ * @return 初始状态
+ */
+export function createFollowScrollState(): FollowScrollState {
+  return { following: true, selfScrollTop: -1 }
+}
+
+/**
+ * 复位跟滚状态：新一轮流式 / 结束归零时调用，下一帧重新钉到底。
+ *
+ * @param state 要复位的状态
+ */
+export function resetFollowScrollState(state: FollowScrollState): void {
+  state.following = true
+  state.selfScrollTop = -1
+}
+
+/**
+ * 跟滚一个内部滚动容器（思考四行框 / 收起的正文框 / 中栏）。
+ *
+ * <p>与旧实现的区别：旧实现每次更新都用「距底部是否 > 阈值」判定，
+ * 流式一帧长过阈值就把「内容变高」误判成「用户上翻」，此后永不跟滚。
+ * 这里把上次程序写入的 scrollTop 作为判据：内容变高时 scrollTop 仍是自己写的值，
+ * 视为自己触发的变化继续跟；只有用户真的改了 scrollTop 才停止。
+ *
+ * @param el        可滚动容器
+ * @param state     该容器独立的跟滚状态
+ * @param threshold 距底部多少像素内仍算「在底部」
+ * @return true 表示本次已钉到底
+ */
+export function followScrollElement(
+  el: FollowScrollElement,
+  state: FollowScrollState,
+  threshold: number
+): boolean {
+  // 首帧或复位后：无条件钉到底，并记录浏览器钳制后的真实值
+  if (state.selfScrollTop < 0) {
+    state.following = true
+    el.scrollTop = el.scrollHeight
+    state.selfScrollTop = el.scrollTop
+    return true
+  }
+  state.following = resolveFollowAfterScroll({
+    scrollTop: el.scrollTop,
+    scrollHeight: el.scrollHeight,
+    clientHeight: el.clientHeight,
+    selfScrollTop: state.selfScrollTop,
+    previous: state.following,
+    threshold
+  })
+  if (!state.following) {
+    return false
+  }
+  el.scrollTop = el.scrollHeight
+  // 读回钳制后的真实值：内容不足一屏时会被夹到 0，下次判定要认这个值
+  state.selfScrollTop = el.scrollTop
+  return true
+}
