@@ -102,7 +102,8 @@ agenthub:
     # 运行沙箱：把隔离边界从「字符串路径」改成「独立执行环境」，没有 Docker 时可见降级。
     # 与知识库的隔离模式（PHYSICAL/PUBLIC）无关，不要混用配置。
     sandbox:
-      # auto：启动探测 Docker，通了走容器、不通降目录并留可见标记；
+      # auto：启动探测 Docker，通了走容器、不通降目录并留可见标记；新会话懒启动时会再探，
+      # 已降级的旧会话保持目录，不中途翻成容器；
       # container：强制容器，探测失败则文件/执行工具明确失败，不静默降级；
       # directory：始终目录隔离，供没有 Docker 的开发机使用。
       mode: ${AGENTHUB_WORKSPACE_SANDBOX_MODE:auto}
@@ -110,7 +111,12 @@ agenthub:
       image: ${AGENTHUB_WORKSPACE_SANDBOX_IMAGE:agenthub/sandbox:0.1.0}
       # 会话工作区在容器内的固定挂载路径；对外虚拟路径仍是 /workspace/
       container-workdir: /workspace
+      # 启动探测超时：只在启动时探一次并记日志
       probe-timeout: 5s
+      # 懒启动探活：单次超时 + 短暂失败重试间隔；最多 3 次（含首次），明确失败不重试。
+      # 三次最坏耗时远小于 exec-timeout，不能靠调大工具超时来掩盖探测。
+      lazy-probe-timeout: 2s
+      probe-retry-interval: 200ms
       # 容器创建 + 执行代理就绪的总等待上限
       startup-timeout: 60s
       exec-timeout: 30s

@@ -3,8 +3,11 @@ package com.agenthub.runtime.infra.sandbox;
 import com.agenthub.runtime.domain.service.sandbox.SandboxMode;
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -128,9 +131,142 @@ class SandboxRuntimeStateTest {
         assertEquals(SandboxMode.CONTAINER, state.modeOf("trial-3"));
     }
 
+    /**
+     * 启动探测失败不锁死进程：新会话懒启动时重新探活，旧目录会话保持目录。
+     */
+    @Test
+    void autoNewSessionReProbesAfterStartupFailureAndOldSessionStaysDirectory() {
+        FakeDockerEngine engine = new FakeDockerEngine();
+        engine.probeAvailable = false;
+        SandboxRuntimeState state = new SandboxRuntimeState(properties("auto"), engine);
+        state.initialize();
+        assertEquals(SandboxMode.DIRECTORY, state.effectiveMode());
+
+        // 旧会话按目录开始：一次明确失败后固定为目录
+        assertEquals(SandboxMode.DIRECTORY, state.resolveForTool("trial-old"));
+        assertEquals(SandboxMode.DIRECTORY, state.sessionModeOf("trial-old"));
+
+        // Docker 就绪后，新会话重新探活并拿到容器
+        engine.probeAvailable = true;
+        assertEquals(SandboxMode.CONTAINER, state.resolveForTool("trial-new"));
+        assertEquals(SandboxMode.CONTAINER, state.sessionModeOf("trial-new"));
+        assertEquals(SandboxMode.CONTAINER, state.effectiveMode());
+        // 旧的已降级会话不被新会话成功探活改写
+        assertEquals(SandboxMode.DIRECTORY, state.modeOf("trial-old"));
+    }
+
+    /**
+     * 强制容器探活失败不写目录；下一次解析允许再探，成功后走容器。
+     */
+    @Test
+    void forceContainerReProbesOnNextResolveAfterFailure() {
+        FakeDockerEngine engine = new FakeDockerEngine();
+        engine.probeAvailable = false;
+        SandboxRuntimeState state = new SandboxRuntimeState(properties("container"), engine);
+        state.initialize();
+
+        assertEquals(SandboxMode.CONTAINER, state.resolveForTool("trial-1"));
+        assertTrue(state.containerProbeFailed());
+        assertNull(state.sessionModeOf("trial-1"), "强制容器失败不能把会话固定成目录");
+
+        engine.probeAvailable = true;
+        assertEquals(SandboxMode.CONTAINER, state.resolveForTool("trial-1"));
+        assertFalse(state.containerProbeFailed());
+        assertEquals(SandboxMode.CONTAINER, state.sessionModeOf("trial-1"));
+    }
+
+    /**
+     * 强制目录不探活，也不允许升级成容器。
+     */
+    @Test
+    void forceDirectoryResolveNeverProbes() {
+        FakeDockerEngine engine = new FakeDockerEngine() {
+            @Override
+            public boolean probe(java.time.Duration timeout) {
+                throw new AssertionError("强制目录模式不应探测 Docker");
+            }
+        };
+        SandboxRuntimeState state = new SandboxRuntimeState(properties("directory"), engine);
+        state.initialize();
+
+        assertEquals(SandboxMode.DIRECTORY, state.resolveForTool("trial-1"));
+        assertEquals(SandboxMode.DIRECTORY, state.sessionModeOf("trial-1"));
+        assertEquals(0, engine.probeCount());
+    }
+
+    /**
+     * 短暂失败最多 3 次（含首次），用尽后自动模式本会话固定目录。
+     */
+    @Test
+    void lazyProbeRetriesTransientFailuresUpToThreeTimes() {
+        FakeDockerEngine engine = new FakeDockerEngine();
+        engine.probeAvailable = false;
+        SandboxRuntimeState state = new SandboxRuntimeState(properties("auto"), engine);
+        state.initialize();
+
+        engine.probeFailureRetryable = true;
+        engine.scriptProbes(false, false, false);
+        assertEquals(SandboxMode.DIRECTORY, state.resolveForTool("trial-1"));
+        // 启动 1 次 + 懒启动 3 次
+        assertEquals(4, engine.probeCount());
+        assertEquals(SandboxMode.DIRECTORY, state.sessionModeOf("trial-1"));
+    }
+
+    /**
+     * 短暂失败后恢复：本次懒启动内重试成功即走容器。
+     */
+    @Test
+    void lazyProbeRecoversAfterTransientFailures() {
+        FakeDockerEngine engine = new FakeDockerEngine();
+        engine.probeAvailable = false;
+        SandboxRuntimeState state = new SandboxRuntimeState(properties("auto"), engine);
+        state.initialize();
+
+        engine.probeFailureRetryable = true;
+        engine.scriptProbes(false, true);
+        assertEquals(SandboxMode.CONTAINER, state.resolveForTool("trial-1"));
+        assertEquals(3, engine.probeCount());
+    }
+
+    /**
+     * 未安装、权限不足等明确失败不重试，直接按原规则处理。
+     */
+    @Test
+    void lazyProbeDoesNotRetryExplicitFailure() {
+        FakeDockerEngine engine = new FakeDockerEngine();
+        engine.probeAvailable = false;
+        SandboxRuntimeState state = new SandboxRuntimeState(properties("auto"), engine);
+        state.initialize();
+
+        engine.probeFailureRetryable = false;
+        engine.scriptProbes(false, false, false);
+        assertEquals(SandboxMode.DIRECTORY, state.resolveForTool("trial-1"));
+        // 启动 1 次 + 懒启动 1 次；明确失败不再重试
+        assertEquals(2, engine.probeCount());
+    }
+
+    /**
+     * 只聊天不触发工具调用：除启动探测外不再探活，也不会解析出容器。
+     */
+    @Test
+    void chatOnlySessionDoesNotProbeAgain() {
+        FakeDockerEngine engine = new FakeDockerEngine();
+        SandboxRuntimeState state = new SandboxRuntimeState(properties("auto"), engine);
+        state.initialize();
+        assertEquals(1, engine.probeCount());
+
+        // 调试页 / 查询侧只读模式，不应触发懒启动探活
+        state.modeOf("trial-chat");
+        state.sessionModeOf("trial-chat");
+        assertEquals(1, engine.probeCount());
+    }
+
     private static SandboxProperties properties(String mode) {
         SandboxProperties properties = new SandboxProperties();
         properties.setMode(mode);
+        // 单测缩短重试间隔与单次超时，避免用例变慢；假引擎不真正等待
+        properties.setProbeRetryInterval(Duration.ofMillis(1));
+        properties.setLazyProbeTimeout(Duration.ofMillis(50));
         return properties;
     }
 }

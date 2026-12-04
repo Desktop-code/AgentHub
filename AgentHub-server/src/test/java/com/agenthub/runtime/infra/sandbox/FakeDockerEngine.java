@@ -15,8 +15,10 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
@@ -36,6 +38,12 @@ class FakeDockerEngine implements DockerEngine {
 
     /** 探测结果，可随时翻转以模拟「运行中 Docker 掉了」 */
     volatile boolean probeAvailable = true;
+    /** 探测失败时是否为可重试的短暂失败；默认按明确失败（未安装）处理 */
+    volatile boolean probeFailureRetryable;
+    /** 依次返回的探测结果；为空时回落到 {@link #probeAvailable}，用于模拟恢复过程 */
+    private final Queue<Boolean> probeScript = new ConcurrentLinkedQueue<>();
+    /** 探测调用次数（含启动探测与懒启动重试） */
+    private final AtomicInteger probeCalls = new AtomicInteger();
     /** 本地是否已有镜像 */
     volatile boolean imagePresent = true;
     /** 下一次 startContainer 是否抛错 */
@@ -85,6 +93,42 @@ class FakeDockerEngine implements DockerEngine {
     @Override
     public boolean probe(Duration timeout) {
         return probeAvailable;
+    }
+
+    /**
+     * 按脚本或 {@link #probeAvailable} 返回探测结果；失败时按 {@link #probeFailureRetryable}
+     * 区分短暂 / 明确，便于覆盖重试与不重试两条路径。
+     *
+     * <p>仍然调用 {@link #probe(Duration)} 取默认结果，保证匿名子类覆盖 probe 的断言仍然生效。
+     */
+    @Override
+    public ProbeResult probeDetailed(Duration timeout) {
+        probeCalls.incrementAndGet();
+        Boolean scripted = probeScript.poll();
+        boolean available = scripted != null ? scripted : probe(timeout);
+        if (scripted != null) {
+            probeAvailable = scripted;
+        }
+        if (available) {
+            return ProbeResult.ready();
+        }
+        return probeFailureRetryable
+                ? ProbeResult.transientFailure("模拟短暂不可用")
+                : ProbeResult.explicitFailure("模拟 Docker 未安装");
+    }
+
+    /**
+     * @param values 依次返回的探测结果；用完后回落到 {@link #probeAvailable}
+     */
+    void scriptProbes(Boolean... values) {
+        probeScript.addAll(List.of(values));
+    }
+
+    /**
+     * @return 探测调用次数
+     */
+    int probeCount() {
+        return probeCalls.get();
     }
 
     @Override

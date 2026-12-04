@@ -12,6 +12,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -35,13 +36,71 @@ public class DockerCliEngine implements DockerEngine {
 
     @Override
     public boolean probe(Duration timeout) {
+        return probeDetailed(timeout).available();
+    }
+
+    /**
+     * 探测 Docker 引擎并区分「短暂失败」与「明确失败」。
+     *
+     * <p>短暂失败只包括超时和连接暂不可用（连接拒绝、管道 / 套接字尚未出现）；
+     * 未安装、权限不足等明确失败直接返回不可重试，避免每次都空等重试预算。
+     *
+     * @param timeout 单次探测超时
+     * @return 带分类的探测结果
+     */
+    @Override
+    public ProbeResult probeDetailed(Duration timeout) {
         try {
-            return run(List.of("info", "--format", "{{.ServerVersion}}"), null, timeout).succeeded();
+            ProcessResult result = run(List.of("info", "--format", "{{.ServerVersion}}"), null, timeout);
+            if (result.succeeded()) {
+                return ProbeResult.ready();
+            }
+            // Docker Desktop 正在启动时通常是管道 / 连接类错误，值得在本次懒启动里短暂重试
+            ProbeResult classified = classifyProbeFailure(result);
+            log.warn("[Agent][sandbox] docker 探测失败 retryable={} err={}",
+                    classified.retryable(), brief(classified.detail()));
+            return classified;
         } catch (RuntimeException ex) {
-            // Docker 未安装 / 引擎未启动都走这里：返回 false，由上层决定降级还是拒绝
-            log.warn("[Agent][sandbox] docker 探测失败 err={}", brief(ex.getMessage()));
-            return false;
+            // 无法启动 docker 进程（未安装等）：明确失败，不重试
+            log.warn("[Agent][sandbox] docker 探测失败 retryable=false err={}", brief(ex.getMessage()));
+            return ProbeResult.explicitFailure(ex.getMessage());
         }
+    }
+
+    /**
+     * 按 docker CLI 的输出判断失败类型。包级可见，便于单测直接覆盖本机错误文案。
+     *
+     * @param result 一次失败的探测结果
+     * @return 超时 / 连接暂不可用为短暂失败，其余为明确失败
+     */
+    static ProbeResult classifyProbeFailure(ProcessResult result) {
+        if (result.timedOut()) {
+            return ProbeResult.transientFailure("docker 探测超时");
+        }
+        String text = ((result.stderr() == null ? "" : result.stderr())
+                + " " + (result.stdout() == null ? "" : result.stdout()))
+                .toLowerCase(Locale.ROOT);
+        // 权限不足是明确失败：重试也不会获得权限，直接按原规则降级或拒绝
+        if (text.contains("permission denied") || text.contains("access is denied")
+                || text.contains("operation not permitted")) {
+            return ProbeResult.explicitFailure(brief(text));
+        }
+        // 连接拒绝、守护进程未启动、Windows 管道或 Unix 套接字尚不存在：引擎可能正在启动
+        boolean connectTemporarilyUnavailable = text.contains("cannot connect")
+                || text.contains("error during connect")
+                || text.contains("connection refused")
+                || text.contains("daemon is not running")
+                || text.contains("is the docker daemon running")
+                || text.contains("temporarily unavailable")
+                || text.contains("deadline exceeded")
+                || text.contains("timeout")
+                || (text.contains("pipe") && (text.contains("not found")
+                        || text.contains("cannot find") || text.contains("not exist")))
+                || (text.contains("docker.sock") && (text.contains("no such file")
+                        || text.contains("not found")));
+        return connectTemporarilyUnavailable
+                ? ProbeResult.transientFailure(brief(text))
+                : ProbeResult.explicitFailure(brief(text));
     }
 
     @Override
