@@ -56,7 +56,7 @@ web
 
 ## Evidence on Hand
 
-- 真实产品截图 15 张：`docs/architecture/images/01-对话-单问题.png` … `15-链路追踪-放大展示.png`（对话单/多问题、工作流、Agent 管理、模型管理、工具、Skill、知识库、提示词、多智能体、链路追踪列表与放大）。
+- 真实产品截图 22 张：`docs/architecture/images/01-对话-单问题.png` … `22-skill-明细.png`（对话单/多问题、工作流、Agent 管理、模型管理、工具、Skill、知识库、提示词、多智能体、链路追踪列表与放大）。
 - 可验证的功能事实：`docs/architecture/AgentHub-功能说明.md`、`docs/architecture/AgentHub-架构设计.md`、`docs/功能点/` 下的 REQ 与定稿文档。
 - 可验证的运行事实：根 `README.md` 的快速开始、`.env.example` 的配置项说明、`sql/` 三份脚本、`docker-compose.yml` 端口与服务。
 - **不存在、不得虚构**：客户名称、客户案例、用户量、性能基准、SLA、定价与套餐、第三方测评或媒体引用、用户评价与头像。
