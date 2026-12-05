@@ -403,8 +403,9 @@ public class RouterJudge {
                 }
                 log.info("工作台入口单问判定失败，使用第一条候选 text={} reason={}", text, ex.getMessage());
             } catch (RuntimeException ex) {
+                // 判定模型出站失败已在 ReAct 起源打过完整堆栈，这里只留一行摘要
                 log.warn("工作台入口单问判定异常 text={} type={} cause={}", text,
-                        ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
+                        ex.getClass().getSimpleName(), CauseDigest.of(ex));
             }
         }
         return new RoutedIntent(candidates.get(0), query, "该问题未命中专用目标，使用第一条候选");
@@ -755,8 +756,9 @@ public class RouterJudge {
             }
             throw new TrialFailure("判路由失败：" + ex.getMessage());
         } catch (RuntimeException ex) {
+            // 判定模型出站失败已在 ReAct 起源打过完整堆栈，这里只补一行定位摘要
             log.warn("路由后串行判路由异常 parentId={} type={} cause={}",
-                    rootId(parent), ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
+                    rootId(parent), ex.getClass().getSimpleName(), CauseDigest.of(ex));
             throw new TrialFailure("判路由失败：路由模型调用异常，请稍后重试");
         }
         // 解析放在调用失败之外：模型答非所问属于结果问题，不该被包成「调用失败」

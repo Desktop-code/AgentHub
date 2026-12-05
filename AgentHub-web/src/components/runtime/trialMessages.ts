@@ -688,7 +688,7 @@ export function turnStillWaitingChoice(turn: ChatTurn | undefined): boolean {
  * <p>为什么不要求「还有节点在跑」：运行刚收口、终态卡还没落库的那一拍，
  * 节点可能已经全部结束，但库里仍是这张等待骨架。若此时提前停轮询，页面就会
  * 停在「等待输入」上不再自愈。真正跑完的那张卡由后端写成 {@code SUCCESS} / {@code FAILED}，
- * 卡片头不再是 {@code WAITING_REPLY}，本条判据自然失效；轮询另有 330 秒硬顶兜底。
+ * 卡片头不再是 {@code WAITING_REPLY}，本条判据自然失效；轮询另有 21 分钟硬顶兜底。
  *
  * @param view 工作流卡片视图；可空
  * @return true 表示询问已答复、这一轮还没落终态

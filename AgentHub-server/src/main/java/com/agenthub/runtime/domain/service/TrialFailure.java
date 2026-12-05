@@ -27,8 +27,9 @@ public class TrialFailure extends RuntimeException {
      * 带上原始异常，供日志打全栈与追踪写脱敏 cause。
      *
      * <p>为什么需要它：多数场景先把上游异常转成人话再抛，若不带 cause，
-     * 上层 {@code log.warn(..., ex)} 就只能打到一句业务文案，
-     * 「连通测成功、试跑失败」这类问题会看不出真正原因。
+     * 起源日志与追踪就只能记到一句业务文案，「连通测成功、试跑失败」这类问题会看不出真正原因。
+     * 注意：完整堆栈只在起源打一次；上层 catch 只写 {@code CauseDigest} 一行摘要，
+     * 不要把本异常再当 Throwable 传给 {@code log.warn}，否则同一个 cause 栈会重复打印。
      *
      * @param message      已脱敏的失败说明，会进 error_summary
      * @param finishReason obs.finish_reason，如 timeout、max_rounds；空则按 error

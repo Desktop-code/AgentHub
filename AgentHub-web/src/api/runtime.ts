@@ -76,7 +76,7 @@ export function createMaTrialSession(maId: number) {
   return request.post<Result<TrialSession>>('/api/runtime/trial/sessions/ma', { maId })
 }
 
-/** 同步跑一轮。超时略大于平台墙钟硬顶（300s）。页面发送走 SSE，这条留给需要整包结果的调用。 */
+/** 同步跑一轮。超时略大于平台墙钟硬顶（1200s = 20 分钟），留 1 分钟缓冲。页面发送走 SSE，这条留给需要整包结果的调用。 */
 export function sendTrialMessage(
   id: number,
   content: string,
@@ -84,7 +84,7 @@ export function sendTrialMessage(
   idempotencyKey?: string
 ) {
   return request.post<Result<TrialMessageResult>>(`/api/runtime/trial/sessions/${id}/messages`, { content, images }, {
-    timeout: 310000,
+    timeout: 1_260_000,
     headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined
   })
 }
@@ -732,7 +732,7 @@ export function approveTrialPlan(id: number, routeKey?: string) {
   return request.post<Result<TrialMessageResult>>(
     `/api/runtime/trial/sessions/${id}/plan/approve${routeKey ? `?routeKey=${encodeURIComponent(routeKey)}` : ''}`,
     {},
-    { timeout: 310000 }
+    { timeout: 1_260_000 }
   )
 }
 

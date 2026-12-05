@@ -352,9 +352,9 @@ public class ChildRunner {
                         throw new TrialFailure(TrialFailure.userText(cause, "子 Agent 执行失败"),
                                 LimitHitReasons.TIMEOUT);
                     }
-                    // 包装层会吞掉原始栈，这里带 Throwable 打一次，保证并行子失败也有全栈
+                    // 包装层会把原始栈吞掉，但成员执行起源已打过完整堆栈；这里只留一行定位摘要
                     log.warn("并行子 Agent 执行失败 sessionId={} index={} type={} cause={}",
-                            sessionId, i, cause.getClass().getSimpleName(), CauseDigest.of(cause), cause);
+                            sessionId, i, cause.getClass().getSimpleName(), CauseDigest.of(cause));
                     // 失败段正文会进终答拼接（用户可见）：统一走边界清洗，不给路径/端口/异常码
                     outcomes.add(ChildOutcome.failed(intents.get(i),
                             TrialFailure.userText(cause, "子 Agent 执行失败"))
@@ -454,7 +454,7 @@ public class ChildRunner {
                                 LimitHitReasons.TIMEOUT);
                     }
                     log.warn("嵌套并行子执行失败 sessionId={} index={} type={} cause={}",
-                            sessionId, i, cause.getClass().getSimpleName(), CauseDigest.of(cause), cause);
+                            sessionId, i, cause.getClass().getSimpleName(), CauseDigest.of(cause));
                     outcomes.add(ChildOutcome.failed(intents.get(i),
                             TrialFailure.userText(cause, "子 Agent 执行失败"))
                             .withParticipant(viewOf(intents.get(i))));
@@ -505,7 +505,7 @@ public class ChildRunner {
                 }
                 // 其余单子失败不打断其它子，正文走边界清洗
                 log.warn("嵌套编排子执行失败 agentId={} type={} cause={}",
-                        rootId(parent), ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
+                        rootId(parent), ex.getClass().getSimpleName(), CauseDigest.of(ex));
                 outcomes.add(ChildOutcome.failed(intent, TrialFailure.userText(ex, "子 Agent 执行失败"))
                         .withParticipant(viewOf(intent)));
             }
@@ -721,7 +721,7 @@ public class ChildRunner {
                     }
                     log.warn("并行计划成员执行失败 sessionId={} member={} type={} cause={}",
                             sessionId, work.member().key(), cause.getClass().getSimpleName(),
-                            CauseDigest.of(cause), cause);
+                            CauseDigest.of(cause));
                     finishedOutcomes = List.of(ChildOutcome.failed(work.intent(),
                             TrialFailure.userText(cause, "子 Agent 执行失败"))
                             .withParticipant(viewOf(work.intent())));
@@ -1312,12 +1312,12 @@ public class ChildRunner {
                         }
                         log.warn("固定串行撞限，立即结束本轮 agentId={} step={} type={} cause={}",
                                 rootId(parent), step.stepKey(), ex.getClass().getSimpleName(),
-                                CauseDigest.of(ex), ex);
+                                CauseDigest.of(ex));
                         throw ex;
                     }
                     // 其余执行失败保留「失败继续」：压成占位段，后续步仍能看到「该步未完成」而不是整条序列中断
                     log.warn("固定串行第 {} 步失败 agentId={} type={} cause={}", index + 1,
-                            rootId(parent), ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
+                            rootId(parent), ex.getClass().getSimpleName(), CauseDigest.of(ex));
                     outcome = ChildOutcome.failed(intent, TrialFailure.userText(ex, "子 Agent 执行失败"))
                             .withParticipant(viewOf(intent));
                 } finally {
@@ -2679,9 +2679,9 @@ public class ChildRunner {
             }
             throw pause;
         } catch (RuntimeException ex) {
-            // 子 Agent 失败：并行时被压成失败段（用户可见文案走清洗），但栈必须留在日志里
+            // 子 Agent 失败：完整堆栈由成员执行起源打一次；这里只留一行摘要，并行时被压成失败段
             log.warn("子 Agent 执行失败 agentId={} parallel={} type={} cause={}",
-                    rootId(parent), parallelWorker, ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
+                    rootId(parent), parallelWorker, ex.getClass().getSimpleName(), CauseDigest.of(ex));
             if (trace != null && agentSpan != null) {
                 SpanClose agentErr = new SpanClose();
                 agentErr.setStatus(ObsStatus.ERROR);
