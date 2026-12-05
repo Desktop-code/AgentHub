@@ -250,6 +250,41 @@ class AnthropicAdapterTest extends AclAdapterTestSupport {
     }
 
     /**
+     * 两档空闲超时：只吐了 thinking block、正文还没开始时，长空档要按宽松档兜住，
+     * 不能被正文档提前切断（思考型模型在 Anthropic 这条路径上的等价场景）。
+     */
+    @Test
+    @DisplayName("未出正文（thinking block）时空档按宽松档兜住")
+    void thinkingGapUsesLooseIdleTier() {
+        // 只推 message_start + thinking_delta，随后卡住 1.5s：没有正文，只能等满宽松档
+        respondStalling(MESSAGES_PATH, String.join("",
+                dataFrame("{\"type\":\"message_start\",\"message\":{\"id\":\"m\"}}"),
+                dataFrame("{\"type\":\"content_block_delta\",\"index\":0,"
+                        + "\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"想很久\"}}")),
+                1500);
+
+        AdapterEndpointConfig config = AdapterEndpointConfig.builder()
+                .providerName("anthropic")
+                .baseUrl(baseUrl)
+                .apiKey(FAKE_KEY)
+                .modelName("test-model")
+                .streamIdleTimeout(Duration.ofMillis(200))
+                .streamIdleBeforeOutputTimeout(Duration.ofMillis(800))
+                .build();
+
+        long startedAt = System.nanoTime();
+        List<UnifiedStreamEvent> events = new AnthropicAdapter(config, client(), JSON)
+                .chatStream(minimalRequest()).collectList().block(Duration.ofSeconds(10));
+        long elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L;
+
+        assertNotNull(events);
+        assertTrue(elapsedMs >= 700L, "应按宽松档 800ms 切断，实际 " + elapsedMs + "ms");
+        assertEquals("想很久", concatContent(events, UnifiedStreamEventType.THINKING_DELTA),
+                "已流出的思考必须保留");
+        assertEquals(UnifiedFinishReason.TIMEOUT, assertSingleDoneAtEnd(events).getFinishReason());
+    }
+
+    /**
      * 出站请求差异（一）：system 必须是顶层字段而不是 messages 里的角色；
      * 鉴权头是 x-api-key + anthropic-version，不是 Bearer；max_tokens 必填。
      */

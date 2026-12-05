@@ -28,8 +28,10 @@ public final class AdapterEndpointConfig {
     private final Duration connectTimeout;
     /** 非流式请求整体超时（阻塞等待上限） */
     private final Duration requestTimeout;
-    /** 流式两帧之间的最大空闲时间，超时按 TIMEOUT 收尾并补 done */
+    /** 流式「已经出正文」后两帧之间的最大空闲时间，超时按 TIMEOUT 收尾并补 done */
     private final Duration streamIdleTimeout;
+    /** 流式「还没出正文」（思考 / 工具调用阶段）两帧之间的最大空闲时间；比正文档宽松 */
+    private final Duration streamIdleBeforeOutputTimeout;
 
     private AdapterEndpointConfig(Builder builder) {
         this.providerName = builder.providerName;
@@ -39,6 +41,7 @@ public final class AdapterEndpointConfig {
         this.connectTimeout = builder.connectTimeout;
         this.requestTimeout = builder.requestTimeout;
         this.streamIdleTimeout = builder.streamIdleTimeout;
+        this.streamIdleBeforeOutputTimeout = builder.streamIdleBeforeOutputTimeout;
     }
 
     /**
@@ -92,6 +95,13 @@ public final class AdapterEndpointConfig {
     }
 
     /**
+     * @return 还没出正文时的流式空闲上限；思考阶段的长空档靠它兜住，出正文后改用 {@link #getStreamIdleTimeout()}
+     */
+    public Duration getStreamIdleBeforeOutputTimeout() {
+        return streamIdleBeforeOutputTimeout;
+    }
+
+    /**
      * 日志用摘要。禁止把 apiKey 打进来，故这里显式拼装而不是用 IDE 生成的字段全量输出。
      *
      * @return 含供应商、模型与地址的摘要
@@ -112,7 +122,13 @@ public final class AdapterEndpointConfig {
         private String modelName;
         private Duration connectTimeout = Duration.ofSeconds(10);
         private Duration requestTimeout = Duration.ofSeconds(120);
+        /** 已出正文后的空闲上限：出正文还长时间不吐字节，基本可判定上游卡死 */
         private Duration streamIdleTimeout = Duration.ofSeconds(60);
+        /**
+         * 未出正文时的空闲上限。思考型模型会先连续吐 reasoning，正文迟迟不出；
+         * 60 秒会把「思考中途的长空档」误判成故障，这里放宽到 180 秒（代码默认值，不做配置项）。
+         */
+        private Duration streamIdleBeforeOutputTimeout = Duration.ofSeconds(180);
 
         private Builder() {
         }
@@ -155,6 +171,17 @@ public final class AdapterEndpointConfig {
         public Builder streamIdleTimeout(Duration value) {
             if (value != null && !value.isNegative() && !value.isZero()) {
                 this.streamIdleTimeout = value;
+            }
+            return this;
+        }
+
+        /**
+         * @param value 未出正文时的空闲上限；空值 / 0 / 负数忽略，保留默认值
+         * @return 本构建器
+         */
+        public Builder streamIdleBeforeOutputTimeout(Duration value) {
+            if (value != null && !value.isNegative() && !value.isZero()) {
+                this.streamIdleBeforeOutputTimeout = value;
             }
             return this;
         }
