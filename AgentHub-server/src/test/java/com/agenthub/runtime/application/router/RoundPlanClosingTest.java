@@ -5,6 +5,7 @@ import com.agenthub.agent.domain.model.AgentRoute;
 import com.agenthub.runtime.domain.model.GeneratedFile;
 import com.agenthub.runtime.domain.model.MaPauseMember;
 import com.agenthub.runtime.domain.model.MaPlanCursor;
+import com.agenthub.runtime.domain.model.MaPlanMember;
 import com.agenthub.runtime.domain.model.ParticipantView;
 import com.agenthub.runtime.domain.model.TrialTurn;
 import com.agenthub.runtime.domain.service.TrialProgress;
@@ -260,10 +261,228 @@ class RoundPlanClosingTest {
         assertTrue(RoundPlanClosing.drain().isEmpty());
     }
 
+    /**
+     * 真两路：正文与结构都按线路依赖顺序分组，线路 1 / 线路 2 不再穿插。
+     */
+    @Test
+    void realTwoLanesGroupConclusionsAndStructureByLane() throws Exception {
+        RoutedIntent design = intent("game_design", "玩法设计", "把规则写清楚");
+        RoutedIntent draft = intent("copy_draft", "文稿起草", "写活动宣传文案");
+        RoutedIntent impl = intent("game_implement", "游戏实现", "按规则写代码");
+        RoutedIntent review = intent("copy_review", "文案审核", "检查文案是否可发布");
+        RoutedIntent check = intent("game_check", "游戏体验检查", "按验收标准检查实现");
+        List<RoutedIntent> roster = List.of(design, draft, impl, review, check);
+        List<MaPlanMember> members = List.of(
+                member("game_design", "玩法设计", MaPlanMember.ROLE_WORK),
+                member("copy_draft", "文稿起草", MaPlanMember.ROLE_WORK),
+                member("game_implement", "游戏实现", MaPlanMember.ROLE_WORK, "game_design"),
+                member("copy_review", "文案审核", MaPlanMember.ROLE_GATE, "copy_draft"),
+                member("game_check", "游戏体验检查", MaPlanMember.ROLE_GATE, "game_implement"));
+        List<ChildOutcome> outcomes = List.of(
+                done(design, "p-design", "规则已写好", file("rules.md", 12, "p-design", "玩法设计")),
+                done(draft, "p-draft", "文案初稿完成", file("copy.md", 20, "p-draft", "文稿起草")),
+                done(impl, "p-impl", "已写好可玩页面", file("game.html", 40, "p-impl", "游戏实现")),
+                done(review, "p-review", "通过：文案可发布"),
+                done(check, "p-check", "通过：能玩"));
+        SchemeRoundPlanTracker tracker = plannedTracker(roster, members, outcomes);
+
+        RoundPlanClosing.Document doc = RoundPlanClosing.emit(tracker, "活动研发团队",
+                RoundPlanClosing.fromIntents(roster, outcomes), progress);
+
+        // 正文按线路铺，不再按名单穿插
+        assertEquals(List.of(
+                "玩法设计：规则已写好",
+                "游戏实现：已写好可玩页面",
+                "游戏体验检查：通过：能玩",
+                "文稿起草：文案初稿完成",
+                "文案审核：通过：文案可发布"), List.of(doc.text().split("\n")));
+        // 产物顺序跟随新的成员顺序，仍是同一批文件的引用
+        assertEquals(List.of("rules.md", "game.html", "copy.md"),
+                doc.artifacts().stream().map(RoundPlanClosing.FileRef::fileName).toList());
+
+        JsonNode root = JSON.readTree(doc.bodyJson());
+        JsonNode lanes = root.path("lanes");
+        assertEquals(2, lanes.size());
+        assertEquals("线路 1", lanes.get(0).path("label").asText());
+        assertEquals("线路 2", lanes.get(1).path("label").asText());
+        assertEquals(List.of("玩法设计", "游戏实现", "游戏体验检查"), laneNames(lanes.get(0)));
+        assertEquals(List.of("文稿起草", "文案审核"), laneNames(lanes.get(1)));
+        assertEquals("通过：能玩", lanes.get(0).path("members").get(2).path("conclusion").asText());
+    }
+
+    /**
+     * 一条先后链：仍是名单顺序平铺，不写线路名。
+     */
+    @Test
+    void singleChainStaysFlatWithoutLaneLabels() throws Exception {
+        RoutedIntent design = intent("game_design", "玩法设计", "把规则写清楚");
+        RoutedIntent impl = intent("game_implement", "游戏实现", "按规则写代码");
+        RoutedIntent check = intent("game_check", "代码检查", "验收成品是否满足规则");
+        List<RoutedIntent> roster = List.of(design, impl, check);
+        List<MaPlanMember> members = List.of(
+                member("game_design", "玩法设计", MaPlanMember.ROLE_WORK),
+                member("game_implement", "游戏实现", MaPlanMember.ROLE_WORK, "game_design"),
+                member("game_check", "代码检查", MaPlanMember.ROLE_GATE, "game_implement"));
+        List<ChildOutcome> outcomes = List.of(
+                done(design, "p-design", "规则已写好"),
+                done(impl, "p-impl", "已写好"),
+                done(check, "p-check", "通过：规则满足"));
+        SchemeRoundPlanTracker tracker = plannedTracker(roster, members, outcomes);
+
+        RoundPlanClosing.Document doc = RoundPlanClosing.emit(tracker, "游戏研发团队",
+                RoundPlanClosing.fromIntents(roster, outcomes), progress);
+
+        assertEquals(List.of("玩法设计：规则已写好", "游戏实现：已写好", "代码检查：通过：规则满足"),
+                List.of(doc.text().split("\n")));
+        JsonNode lanes = JSON.readTree(doc.bodyJson()).path("lanes");
+        assertEquals(1, lanes.size());
+        assertFalse(lanes.get(0).has("label"));
+        assertEquals(List.of("玩法设计", "游戏实现", "代码检查"), laneNames(lanes.get(0)));
+    }
+
+    /**
+     * 保守扇出「A 单干 + B→C」不足两路门槛：仍是平铺，不拆成两路。
+     */
+    @Test
+    void conservativeFanOutStaysFlat() throws Exception {
+        RoutedIntent solo = intent("side_note", "资料整理", "顺手整理一份说明");
+        RoutedIntent draft = intent("copy_draft", "文稿起草", "写活动宣传文案");
+        RoutedIntent review = intent("copy_review", "文案审核", "检查文案");
+        List<RoutedIntent> roster = List.of(solo, draft, review);
+        List<MaPlanMember> members = List.of(
+                member("side_note", "资料整理", MaPlanMember.ROLE_WORK),
+                member("copy_draft", "文稿起草", MaPlanMember.ROLE_WORK),
+                member("copy_review", "文案审核", MaPlanMember.ROLE_GATE, "copy_draft"));
+        List<ChildOutcome> outcomes = List.of(
+                done(solo, "p-note", "说明已整理"),
+                done(draft, "p-draft", "文案初稿完成"),
+                done(review, "p-review", "通过：可发布"));
+        SchemeRoundPlanTracker tracker = plannedTracker(roster, members, outcomes);
+
+        RoundPlanClosing.Document doc = RoundPlanClosing.emit(tracker, "活动研发团队",
+                RoundPlanClosing.fromIntents(roster, outcomes), progress);
+
+        assertEquals(List.of("资料整理：说明已整理", "文稿起草：文案初稿完成", "文案审核：通过：可发布"),
+                List.of(doc.text().split("\n")));
+        JsonNode lanes = JSON.readTree(doc.bodyJson()).path("lanes");
+        assertEquals(1, lanes.size());
+        assertFalse(lanes.get(0).has("label"));
+    }
+
+    /**
+     * 真两路里询问与没有结论的成员仍不出现；全都没有结论时保留短收口，不留空线路标题。
+     */
+    @Test
+    void askAndEmptyConclusionStayOutOfLanedClosing() throws Exception {
+        RoutedIntent design = intent("game_design", "玩法设计", "把规则写清楚");
+        RoutedIntent ask = intent("copy_ask", "询问投放渠道", "只负责询问用户渠道");
+        RoutedIntent impl = intent("game_implement", "游戏实现", "按规则写代码");
+        RoutedIntent review = intent("copy_review", "文案审核", "检查文案");
+        List<RoutedIntent> roster = List.of(design, ask, impl, review);
+        List<MaPlanMember> members = List.of(
+                member("game_design", "玩法设计", MaPlanMember.ROLE_WORK),
+                member("copy_ask", "询问投放渠道", MaPlanMember.ROLE_WORK),
+                member("game_implement", "游戏实现", MaPlanMember.ROLE_WORK, "game_design"),
+                member("copy_review", "文案审核", MaPlanMember.ROLE_GATE, "copy_ask"));
+        TrialTurn bare = new TrialTurn();
+        bare.setAssistantText("实现全文但没有结论字段");
+        List<ChildOutcome> outcomes = List.of(
+                done(design, "p-design", "规则已写好"),
+                done(ask, "p-ask", "想投朋友圈"),
+                ChildOutcome.ok(impl, List.of(), bare)
+                        .withParticipant(ParticipantView.agent("p-impl", "游戏实现", "game_implement", 0)),
+                done(review, "p-review", "通过：可发布"));
+        SchemeRoundPlanTracker tracker = plannedTracker(roster, members, outcomes);
+
+        RoundPlanClosing.Document doc = RoundPlanClosing.emit(tracker, "活动研发团队",
+                RoundPlanClosing.fromIntents(roster, outcomes), progress);
+
+        assertEquals(List.of("玩法设计：规则已写好", "文案审核：通过：可发布"), List.of(doc.text().split("\n")));
+        assertFalse(doc.bodyJson().contains("询问投放渠道"));
+        assertFalse(doc.bodyJson().contains("实现全文但没有结论字段"));
+        JsonNode lanes = JSON.readTree(doc.bodyJson()).path("lanes");
+        // 两条线路都还有结论：标题保留；询问与没有结论的成员不占行
+        assertEquals(2, lanes.size());
+        assertEquals("线路 1", lanes.get(0).path("label").asText());
+        assertEquals("线路 2", lanes.get(1).path("label").asText());
+        assertEquals(List.of("玩法设计"), laneNames(lanes.get(0)));
+        assertEquals(List.of("文案审核"), laneNames(lanes.get(1)));
+    }
+
+    /**
+     * 全部成员都没有结论：仍用短收口，结构里没有空线路。
+     */
+    @Test
+    void noConclusionAtAllKeepsShortClosingWithoutEmptyLanes() throws Exception {
+        RoutedIntent design = intent("game_design", "玩法设计", "把规则写清楚");
+        RoutedIntent draft = intent("copy_draft", "文稿起草", "写活动宣传文案");
+        RoutedIntent impl = intent("game_implement", "游戏实现", "按规则写代码");
+        RoutedIntent polish = intent("copy_polish", "文案润色", "把文案改顺");
+        List<RoutedIntent> roster = List.of(design, draft, impl, polish);
+        List<MaPlanMember> members = List.of(
+                member("game_design", "玩法设计", MaPlanMember.ROLE_WORK),
+                member("copy_draft", "文稿起草", MaPlanMember.ROLE_WORK),
+                member("game_implement", "游戏实现", MaPlanMember.ROLE_WORK, "game_design"),
+                member("copy_polish", "文案润色", MaPlanMember.ROLE_WORK, "copy_draft"));
+        List<ChildOutcome> outcomes = List.of(
+                ChildOutcome.ok(design, List.of(), bareTurn("规则全文"))
+                        .withParticipant(ParticipantView.agent("p-design", "玩法设计", "game_design", 0)),
+                ChildOutcome.ok(draft, List.of(), bareTurn("文案全文"))
+                        .withParticipant(ParticipantView.agent("p-draft", "文稿起草", "copy_draft", 0)),
+                ChildOutcome.ok(impl, List.of(), bareTurn("实现全文"))
+                        .withParticipant(ParticipantView.agent("p-impl", "游戏实现", "game_implement", 0)),
+                ChildOutcome.ok(polish, List.of(), bareTurn("润色全文"))
+                        .withParticipant(ParticipantView.agent("p-polish", "文案润色", "copy_polish", 0)));
+        SchemeRoundPlanTracker tracker = plannedTracker(roster, members, outcomes);
+
+        RoundPlanClosing.Document doc = RoundPlanClosing.emit(tracker, "活动研发团队",
+                RoundPlanClosing.fromIntents(roster, outcomes), progress);
+
+        assertEquals(RoundPlanClosing.DONE_LINE, doc.text());
+        assertEquals(0, JSON.readTree(doc.bodyJson()).path("lanes").size());
+    }
+
+    /** @return 只有正文、没有结构化结论的回合 */
+    private static TrialTurn bareTurn(String text) {
+        TrialTurn turn = new TrialTurn();
+        turn.setAssistantText(text);
+        return turn;
+    }
+
     private static SchemeRoundPlanTracker doneTracker(List<RoutedIntent> roster, List<ChildOutcome> outcomes) {
         SchemeRoundPlanTracker tracker = SchemeRoundPlanTracker.start(7L, 0, "", "turn", roster, mock(TrialProgress.class));
         tracker.finish(outcomes);
         return tracker;
+    }
+
+    /**
+     * 按依赖派工的新计划：与现网 `startPlanned` 同一条入口，计划带 dependencyDispatch 标记。
+     *
+     * @param roster  名单顺序的意图（与 members 一一对应）
+     * @param members 计划成员（含 dependsOn）
+     * @param outcomes 本轮结果
+     * @return 已收成 DONE 的跟踪器
+     */
+    private static SchemeRoundPlanTracker plannedTracker(List<RoutedIntent> roster, List<MaPlanMember> members,
+                                                         List<ChildOutcome> outcomes) {
+        SchemeRoundPlanTracker tracker = SchemeRoundPlanTracker.startPlanned(7L, 0, "", "turn", members,
+                List.of(), mock(TrialProgress.class));
+        tracker.finish(outcomes);
+        return tracker;
+    }
+
+    /** @return 计划成员；没有 task / 屏障，只带依赖 */
+    private static MaPlanMember member(String key, String title, String role, String... dependsOn) {
+        return new MaPlanMember(key, title, role, "", List.of(dependsOn), false);
+    }
+
+    /** @return 该线路里写出来的成员名（按 JSON 顺序） */
+    private static List<String> laneNames(JsonNode lane) {
+        List<String> names = new ArrayList<>();
+        for (JsonNode node : lane.path("members")) {
+            names.add(node.path("name").asText());
+        }
+        return names;
     }
 
     private static RoutedIntent intent(String key, String name, String description) {

@@ -241,3 +241,138 @@ test('对话页和调试页都走同一张收口卡', () => {
   assert.match(readSrc('src/components/runtime/chatRowModel.ts'), /buildMaRoundConversation/)
   assert.match(readSrc('src/components/runtime/ma/MaRunFlow.vue'), /buildMaRoundConversation/)
 })
+
+const twoLaneClosingJson = JSON.stringify({
+  roundClosing: true,
+  planId: 'ma-plan-740',
+  text: [
+    '玩法设计：规则已写好',
+    '游戏实现：已写好可玩页面',
+    '游戏体验检查：通过：能玩',
+    '文稿起草：文案初稿完成',
+    '文案审核：通过：文案可发布'
+  ].join('\n'),
+  lanes: [
+    {
+      label: '线路 1',
+      members: [
+        { name: '玩法设计', conclusion: '规则已写好' },
+        { name: '游戏实现', conclusion: '已写好可玩页面' },
+        { name: '游戏体验检查', conclusion: '通过：能玩' }
+      ]
+    },
+    {
+      label: '线路 2',
+      members: [
+        { name: '文稿起草', conclusion: '文案初稿完成' },
+        { name: '文案审核', conclusion: '通过：文案可发布' }
+      ]
+    }
+  ],
+  artifacts: [
+    { fileName: 'game.html', size: 40, participantId: 'p-impl', participantName: '游戏实现' },
+    { fileName: 'copy.md', size: 20, participantId: 'p-draft', participantName: '文稿起草' }
+  ]
+})
+
+const singleLaneClosingJson = JSON.stringify({
+  roundClosing: true,
+  planId: 'ma-plan-740',
+  text: '游戏实现：已写好\n代码检查：通过：规则满足',
+  lanes: [
+    {
+      members: [
+        { name: '游戏实现', conclusion: '已写好' },
+        { name: '代码检查', conclusion: '通过：规则满足' }
+      ]
+    }
+  ],
+  artifacts: []
+})
+
+/** 用一份收口块的助手 JSON 造一轮，其它块与回放测试共用 */
+function closingTurnOf(json: string): ChatTurn {
+  return turnOf([
+    block({ kind: 'route', text: '路由到 游戏研发团队', participantName: '游戏研发团队', participantKind: 'scheme' }),
+    block({ kind: 'route', text: '路由到 游戏实现', participantName: '游戏实现', participantId: 'p-impl' }),
+    block({
+      kind: 'assistant',
+      text: json,
+      participantId: 'ma-close-ma-plan-740',
+      participantName: '游戏研发团队'
+    })
+  ])
+}
+
+test('真两路收口按线路分组，卡内能看到线路 1 / 线路 2 且名称单独可加粗', () => {
+  const conversation = buildMaRoundConversation({
+    turn: closingTurnOf(twoLaneClosingJson),
+    plan: plan()
+  })
+  assert.ok(conversation)
+  const closing = conversation.messages.find((message) => message.key.startsWith('ma-closing:'))
+  assert.ok(closing)
+  const lanes = closing.closingLanes || []
+  assert.equal(lanes.length, 2)
+  assert.equal(lanes[0].label, '线路 1')
+  assert.equal(lanes[1].label, '线路 2')
+  // 组内按该路依赖顺序，不再按名单穿插
+  assert.deepEqual(lanes[0].lines.map((line) => line.name),
+    ['玩法设计', '游戏实现', '游戏体验检查'])
+  assert.deepEqual(lanes[1].lines.map((line) => line.name), ['文稿起草', '文案审核'])
+  // 「：」与结论不进名字，只把名称加粗
+  assert.equal(lanes[0].lines[0].rest, '：规则已写好')
+  assert.equal(lanes[0].lines[2].text, '游戏体验检查：通过：能玩')
+  // 平铺行与分组是同一批行，顺序仍是线路 1 → 线路 2
+  assert.deepEqual(closing.closingLines?.map((line) => line.text),
+    lanes.flatMap((lane) => lane.lines.map((line) => line.text)))
+  // 产物仍是同一张卡下方的一份引用
+  assert.equal(closing.artifacts?.length, 2)
+  assert.equal(closing.card.files.length, 0)
+})
+
+test('单线收口没有线路名，名称仍可加粗', () => {
+  const conversation = buildMaRoundConversation({
+    turn: closingTurnOf(singleLaneClosingJson),
+    plan: plan()
+  })
+  assert.ok(conversation)
+  const closing = conversation.messages.find((message) => message.key.startsWith('ma-closing:'))
+  assert.ok(closing)
+  const lanes = closing.closingLanes || []
+  assert.equal(lanes.length, 1)
+  assert.equal(lanes[0].label, '')
+  assert.deepEqual(lanes[0].lines.map((line) => line.name), ['游戏实现', '代码检查'])
+  assert.equal(lanes[0].lines[1].rest, '：通过：规则满足')
+})
+
+test('旧的扁平 text 收口仍按原顺序展示，不事后猜线路', () => {
+  const conversation = buildMaRoundConversation({ turn: turnOf(roundBlocks()), plan: plan() })
+  assert.ok(conversation)
+  const closing = conversation.messages.find((message) => message.key.startsWith('ma-closing:'))
+  assert.ok(closing)
+  const lanes = closing.closingLanes || []
+  assert.equal(lanes.length, 1)
+  assert.equal(lanes[0].label, '')
+  // 原文本顺序不变；名称按「名称：」前缀切出来加粗
+  assert.deepEqual(lanes[0].lines.map((line) => line.text),
+    ['游戏实现：已写好', '代码检查：通过：规则满足'])
+  assert.deepEqual(lanes[0].lines.map((line) => line.name), ['游戏实现', '代码检查'])
+  assert.equal(lanes[0].lines[0].rest, '：已写好')
+})
+
+test('收口分组只改展示：结构、加粗与线路标题都在同一张方案收口卡里', () => {
+  const turnView = readSrc('src/components/runtime/ma/MaRoundTurn.vue')
+  const card = readSrc('src/components/runtime/workbench/chat/WorkbenchActorCard.vue')
+  const conversation = readSrc('src/components/runtime/ma/maRoundConversation.ts')
+  // 收口正文按结构画：线路标题复用中栏轻样式，只有成员名在 strong 里
+  assert.match(turnView, /#answer-body/)
+  assert.match(turnView, /v-if="group\.label" class="ma-round-lane-head"/)
+  assert.match(turnView, /class="ma-closing-name">\{\{ line\.name \}\}<\/strong>\{\{ line\.rest \}\}/)
+  assert.match(turnView, /\.ma-closing-name\s*\{[^}]*font-weight/)
+  // 共享参与者卡只多一个可选的框内正文插槽，默认仍走 Markdown
+  assert.match(card, /<slot name="answer-body">/)
+  // 结构字段来自收口 JSON，不是从纯文本里猜
+  assert.match(conversation, /lanes: closingLanesOf\(parsed\.lanes\)/)
+  assert.match(conversation, /closingLanes: built\.lanes/)
+})

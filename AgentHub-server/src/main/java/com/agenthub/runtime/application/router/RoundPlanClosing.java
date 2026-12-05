@@ -5,6 +5,7 @@ import com.agenthub.runtime.domain.model.GeneratedFile;
 import com.agenthub.runtime.domain.model.MaPauseMember;
 import com.agenthub.runtime.domain.model.MaPlanCursor;
 import com.agenthub.runtime.domain.model.MaPlanMember;
+import com.agenthub.runtime.domain.model.MaRoundPlan;
 import com.agenthub.runtime.domain.model.ParticipantView;
 import com.agenthub.runtime.domain.model.TrialTurn;
 import com.agenthub.runtime.domain.service.TrialProgress;
@@ -35,6 +36,11 @@ import java.util.Set;
  *   <li>产物只留文件名、大小和写出者，下载仍走原来的 FILE 事件，这里不复制文件内容；</li>
  *   <li>只汇总当前这一层名单。别的参与者名下的文件（嵌套方案）不卷进来。</li>
  * </ul>
+ *
+ * <p>正文顺序复用 {@link PlanLaneLayout} 的线路划分：真两路时按「线路 1 → 线路 2」逐路写，
+ * 组内按该路依赖顺序；单线 / 旧计划 / 达不到门槛的扇出仍按名单顺序平铺。
+ * 结构信息（各线路与其中成员的名称、结论）写进同一份 JSON，前端据此分组和加粗；
+ * {@code text} 仍保留一份按新顺序排好的纯文本，供检索或旧读取路径使用。
  *
  * <p>直播用现成的方案短交接身份再跟一条助手正文；落库由调用方把 {@link #drain()} 交给时间线。
  * 正文 JSON 与直播是同一份，刷新后投影只读这一份。
@@ -96,6 +102,21 @@ public final class RoundPlanClosing {
             fileName = fileName == null ? "" : fileName;
             participantId = participantId == null ? "" : participantId;
             participantName = participantName == null ? "" : participantName;
+        }
+    }
+
+    /**
+     * 汇总卡内的一条展示线路。
+     *
+     * @param label   线路标题（如「线路 1」）；平铺 / 单线时为空串，前端不画标题
+     * @param members 本线路成员，已按该路依赖顺序排好
+     */
+    private record ClosingLane(String label, List<MemberInput> members) {
+
+        /** 空成员归一，避免下游对 null 做分支。 */
+        private ClosingLane {
+            label = label == null ? "" : label;
+            members = members == null ? List.of() : List.copyOf(members);
         }
     }
 
@@ -194,12 +215,15 @@ public final class RoundPlanClosing {
             return null;
         }
         String name = schemeNameOf(schemeName);
-        String text = textOf(roster);
-        List<FileRef> artifacts = artifactsOf(roster);
+        List<ClosingLane> lanes = lanesOf(tracker.plan(), roster);
+        // 正文与产物都按线路顺序排：真两路时同路成员连续，不再按名单穿插
+        List<MemberInput> ordered = flatten(lanes);
+        String text = textOf(ordered);
+        List<FileRef> artifacts = artifactsOf(ordered);
         String planId = tracker.planId().trim();
         String participantId = PARTICIPANT_PREFIX + planId;
-        Document doc = new Document(planId, name, Math.max(0, tracker.depth()), text, bodyJson(planId, text, artifacts),
-                participantId, artifacts);
+        Document doc = new Document(planId, name, Math.max(0, tracker.depth()), text,
+                bodyJson(planId, text, lanes, artifacts), participantId, artifacts);
         // 先占位再推直播：同一计划第二次进来直接返回，不会把正文再推一遍
         if (!remember(doc)) {
             return null;
@@ -333,11 +357,8 @@ public final class RoundPlanClosing {
         StringBuilder out = new StringBuilder();
         if (members != null) {
             for (MemberInput member : members) {
-                if (member == null || member.conclusion().isEmpty()) {
-                    continue;
-                }
-                // 询问只确认不交付，它的答复不属于本轮结论；检查句与其它结论一样按位次写入
-                if (member.askOnly()) {
+                // 询问只确认不交付，没有结论的成员也不写；检查句与其它结论一样按位次写入
+                if (!writesLine(member)) {
                     continue;
                 }
                 appendLine(out, member);
@@ -350,8 +371,107 @@ public final class RoundPlanClosing {
         if (!target.isEmpty()) {
             target.append('\n');
         }
-        String name = member.name().isEmpty() ? member.key() : member.name();
-        target.append(name).append('：').append(member.conclusion());
+        target.append(displayNameOf(member)).append('：').append(member.conclusion());
+    }
+
+    /**
+     * 按本轮计划把成员分到展示线路。
+     *
+     * <p>线路规则来自 {@link PlanLaneLayout}（与前端中栏 / 计划卡同一门槛、同一算法），
+     * 这里只负责把成员输入对上计划成员并按线路顺序排好，不另写一套分路。
+     * 真两路时写「线路 N」标题；单线 / 旧计划 / 达不到门槛的扇出只有一条平铺，不写标题。
+     *
+     * <p>空线路不露出标题：某条线路没有任何可展示结论时，整张卡退回名单顺序平铺，
+     * 免得只剩「线路 2」这种孤零零的标题。成员本身不丢，产物仍按他们的顺序收集。
+     *
+     * @param plan    本轮计划（取 dependencyDispatch / dependsOn / 成员顺序）；可空
+     * @param members 名单顺序的成员输入
+     * @return 展示线路；永远非空（计划为空时是一段按名单顺序的平铺）
+     */
+    static List<ClosingLane> lanesOf(MaRoundPlan plan, List<MemberInput> members) {
+        List<MemberInput> roster = members == null ? List.of() : members;
+        Map<String, MemberInput> byKey = new LinkedHashMap<>();
+        for (MemberInput member : roster) {
+            if (member == null || member.key().isEmpty() || byKey.containsKey(member.key())) {
+                continue;
+            }
+            byKey.put(member.key(), member);
+        }
+        List<PlanLaneLayout.Lane> layout = PlanLaneLayout.of(plan);
+        List<ClosingLane> grouped = new ArrayList<>();
+        Set<String> placed = new HashSet<>();
+        for (PlanLaneLayout.Lane lane : layout) {
+            List<MemberInput> laneMembers = new ArrayList<>();
+            for (MaPlanMember planMember : lane.members()) {
+                MemberInput input = byKey.get(planMember.key());
+                if (input != null && placed.add(planMember.key())) {
+                    laneMembers.add(input);
+                }
+            }
+            // 真两路才写标题；平铺时留空串，前端据此不出线路名
+            String label = layout.size() >= 2 ? "线路 " + (lane.index() + 1) : "";
+            grouped.add(new ClosingLane(label, laneMembers));
+        }
+        // 计划里认不出的成员（续跑快照多带的人 / 脏数据）兜底放最后，绝不丢
+        List<MemberInput> leftovers = new ArrayList<>();
+        for (MemberInput member : roster) {
+            if (member == null) {
+                continue;
+            }
+            if (member.key().isEmpty() || !placed.contains(member.key())) {
+                leftovers.add(member);
+            }
+        }
+        if (!leftovers.isEmpty()) {
+            grouped.add(new ClosingLane("", leftovers));
+        }
+        // 至少两条线路真有结论才按线路展示；否则整张卡退回名单顺序，不留空标题
+        long withConclusion = grouped.stream().filter(RoundPlanClosing::hasConclusionLine).count();
+        if (layout.size() < 2 || withConclusion < 2) {
+            return List.of(new ClosingLane("", roster));
+        }
+        return List.copyOf(grouped);
+    }
+
+    /**
+     * 按展示线路铺平成员：组顺序 → 组内顺序。正文与产物清单都读这一份顺序。
+     *
+     * @param lanes 展示线路
+     * @return 平铺后的成员（含只看询问、没有结论的成员；由各自的组装步骤再过滤）
+     */
+    private static List<MemberInput> flatten(List<ClosingLane> lanes) {
+        List<MemberInput> ordered = new ArrayList<>();
+        if (lanes != null) {
+            for (ClosingLane lane : lanes) {
+                ordered.addAll(lane.members());
+            }
+        }
+        return List.copyOf(ordered);
+    }
+
+    /**
+     * 这条线路上是否有人会写出正文行。询问与没有结论的成员不占行，不能因为他们在就露出空线路。
+     *
+     * @param lane 展示线路
+     * @return true 表示本线路至少有一行正文
+     */
+    private static boolean hasConclusionLine(ClosingLane lane) {
+        for (MemberInput member : lane.members()) {
+            if (writesLine(member)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 该成员是否会在汇总正文里占一行：只看询问与空结论两个排除项，与 {@link #textOf} 同一口径。
+     *
+     * @param member 成员输入；可空
+     * @return true 表示有结构化结论可写
+     */
+    private static boolean writesLine(MemberInput member) {
+        return member != null && !member.conclusion().isEmpty() && !member.askOnly();
     }
 
     private static MemberInput fromIntent(RoutedIntent intent, ChildOutcome outcome) {
@@ -472,11 +592,36 @@ public final class RoundPlanClosing {
         return List.copyOf(dedup.values());
     }
 
-    private static String bodyJson(String planId, String text, List<FileRef> artifacts) {
+    private static String bodyJson(String planId, String text, List<ClosingLane> lanes, List<FileRef> artifacts) {
         ObjectNode root = JSON.createObjectNode();
         root.put("roundClosing", true);
         root.put("planId", planId);
         root.put("text", text);
+        /*
+         * 结构分段：前端按线路渲染标题、成员名加粗，不再从纯文本里猜「线路 1」或加粗标记。
+         * 旧读取路径仍只读 text；没有正文行的空线路不写，避免出现空标题。
+         */
+        ArrayNode laneNodes = root.putArray("lanes");
+        if (lanes != null) {
+            for (ClosingLane lane : lanes) {
+                if (!hasConclusionLine(lane)) {
+                    continue;
+                }
+                ObjectNode laneNode = laneNodes.addObject();
+                if (!lane.label().isEmpty()) {
+                    laneNode.put("label", lane.label());
+                }
+                ArrayNode memberNodes = laneNode.putArray("members");
+                for (MemberInput member : lane.members()) {
+                    if (!writesLine(member)) {
+                        continue;
+                    }
+                    ObjectNode memberNode = memberNodes.addObject();
+                    memberNode.put("name", displayNameOf(member));
+                    memberNode.put("conclusion", member.conclusion());
+                }
+            }
+        }
         ArrayNode nodes = root.putArray("artifacts");
         for (FileRef ref : artifacts) {
             ObjectNode node = nodes.addObject();
@@ -486,6 +631,11 @@ public final class RoundPlanClosing {
             node.put("participantName", ref.participantName());
         }
         return root.toString();
+    }
+
+    /** 正文里用的成员展示名：没有名字时退回路由键，不写空名。 */
+    private static String displayNameOf(MemberInput member) {
+        return member.name().isEmpty() ? member.key() : member.name();
     }
 
     private static void push(TrialProgress progress, Document doc) {

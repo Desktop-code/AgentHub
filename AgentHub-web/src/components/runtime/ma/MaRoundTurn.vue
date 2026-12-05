@@ -79,6 +79,30 @@
           </ol>
         </template>
         <!--
+          收口正文本地按结构渲染：真两路先出「线路 N」轻标题，再出该路成员行；
+          成员名加粗，后面的「：」与结论不加粗。旧扁平收口只有一段无标题的行，
+          名称同样按「名称：」前缀加粗，但绝不事后猜线路。
+        -->
+        <template v-if="message.closingLanes?.length" #answer-body>
+          <div class="ma-closing-body">
+            <section
+              v-for="(group, groupIndex) in message.closingLanes"
+              :key="`${message.key}:closing-lane:${groupIndex}`"
+              class="ma-closing-lane"
+            >
+              <!-- 与中栏线路块同一套轻样式：12px 次要色，不加角标、不加灰底 -->
+              <div v-if="group.label" class="ma-round-lane-head">{{ group.label }}</div>
+              <p
+                v-for="(line, lineIndex) in group.lines"
+                :key="`${message.key}:closing-line:${groupIndex}-${lineIndex}`"
+                class="ma-closing-line"
+              >
+                <strong v-if="line.name" class="ma-closing-name">{{ line.name }}</strong>{{ line.rest }}
+              </p>
+            </section>
+          </div>
+        </template>
+        <!--
           收口挂在正文和成员文件行下面。超长检查原因只下展后半段；
           产物用成员卡同一套文件卡，下载地址仍指向成员卡上那一份。
         -->
@@ -397,6 +421,48 @@ function fileCardOf(file: MaRoundArtifact): TrialFileView {
 .ma-round-section-body.is-lane-body.is-choice-open {
   max-height: none;
   overflow-y: visible;
+}
+
+/* ===== 收口卡正文：线路分组 ===== */
+
+/*
+ * 收口正文：一段是整条平铺（单线 / 旧计划），两段起是真两路。
+ * 组与组之间留出「换一路」的呼吸；组内行距与正文段一致。
+ */
+.ma-closing-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.ma-closing-lane {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+/*
+ * 线路标题直接复用中栏线路块的轻样式（12px、次要色、无角标、无灰底），
+ * 这里只补与首行之间的小间距，不另造一套视觉。
+ */
+.ma-closing-lane > .ma-round-lane-head {
+  margin-bottom: 2px;
+}
+
+/* 成员行：名字在 strong 里加粗，「：」与结论用常规字重 */
+.ma-closing-line {
+  margin: 0;
+  color: #1f2937;
+  font-size: 14px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.ma-closing-name {
+  font-weight: 650;
 }
 
 /* ===== 轻量进度行：一行，不套大卡片 ===== */

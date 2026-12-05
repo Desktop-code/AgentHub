@@ -137,15 +137,21 @@
             @copy="copyResult(answerCopyText())"
             @toggle="toggleMidBoxExpand"
           >
-            <!-- 收口后的一句结论：展开正文时它仍留在上面，不整段换成正文 -->
-            <p v-if="answerView.sentence" class="md answer is-settled-line">{{ answerView.sentence }}</p>
-            <div
-              v-if="answerView.body"
-              :ref="answerTextRef"
-              class="md answer"
-              :class="bodyTextClass()"
-              v-html="markdownText(turn.key + ':' + card.key, displayAnswerText(answerView.body, workbench), turn.status === 'streaming' && card.pending && answerView.mode === 'body')"
-            />
+            <!--
+              上层可按结构接管框内正文（方案收口按线路分组、只把成员名加粗）；
+              不提供该插槽时仍走下面的 Markdown 正文，单 Agent / 工作流 / 成员卡不变。
+            -->
+            <slot name="answer-body">
+              <!-- 收口后的一句结论：展开正文时它仍留在上面，不整段换成正文 -->
+              <p v-if="answerView.sentence" class="md answer is-settled-line">{{ answerView.sentence }}</p>
+              <div
+                v-if="answerView.body"
+                :ref="answerTextRef"
+                class="md answer"
+                :class="bodyTextClass()"
+                v-html="markdownText(turn.key + ':' + card.key, displayAnswerText(answerView.body, workbench), turn.status === 'streaming' && card.pending && answerView.mode === 'body')"
+              />
+            </slot>
           </ResultTextBox>
           <!--
             引用贴在结果框内部、正文下面。数据是卡片上已有的 tool_result，
