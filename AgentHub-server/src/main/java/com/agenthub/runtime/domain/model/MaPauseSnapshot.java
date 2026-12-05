@@ -82,6 +82,11 @@ public class MaPauseSnapshot {
     /** 方案本轮计划版本；续跑沿用同一张计划卡 */
     private int maPlanVersion = 1;
     /**
+     * 本轮计划是否按依赖派工；续跑沿用同一张多路计划卡。
+     * 旧等待行缺省 false，回放仍按当时的单列记录展示。
+     */
+    private boolean maPlanDependencyDispatch;
+    /**
      * 本轮「主及时纠错」的生效值；停等时锁定，续跑即使方案配置被改也按这一份恢复。
      * 默认 false，旧等待行 / 未配置方案按关闭处理。
      */

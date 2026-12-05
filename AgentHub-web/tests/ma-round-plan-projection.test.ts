@@ -171,6 +171,11 @@ test('试跑三栏与对话页共用同一套投影（源码契约）', () => {
   assert.match(planCard, /roleBySeq/)
   assert.match(planCard, /role === 'GATE' \? '检查' : role === 'WORK' \? '执行' : ''/)
 
+  // 计划卡按 dependsOn 画多路；标题不再回到「第 n/m 步」一条龙光标
+  assert.match(planCard, /planLanesOf/)
+  assert.match(planCard, /planRoundTitle/)
+  assert.doesNotMatch(planCard, /Math\.min\(cursor\.stepIndex, total\)/)
+
   const chat = readSrc('src/components/runtime/ChatPanel.vue')
   // 对话页 / 工作台读 row.flow.plan；两页共用 PlanCard，不各画一套
   assert.match(chat, /<PlanCard[\s\S]*?:plan="row\.flow\.plan"/)

@@ -18,6 +18,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.UnaryOperator;
 
 /**
  * 计划与步骤事件正文的序列化/反序列化。所属域：runtime，纯逻辑。
@@ -31,7 +32,7 @@ import java.util.Optional;
  * plan: {"planId":"...","state":"PENDING","steps":[{"seq":1,"title":"...","detail":"..."}]}
  * step: {"seq":1,"title":"...","state":"DONE","text":"该步结果"}
  * </pre>
- * 业务方案本轮计划在同一 plan 根上追加 version / members / gates / join / cursor；
+ * 业务方案本轮计划在同一 plan 根上追加 version / members / gates / join / cursor / dependencyDispatch；
  * 单 Agent 计划没有这些字段，旧 JSON 解析后仍只得到三列，行为不变。
  * 状态更新类 plan 事件不带 steps（前端沿用已有步骤），与 {@link PlanView#stateOnly} 一致。
  */
@@ -44,15 +45,41 @@ public final class PlanJson {
 
     /**
      * @param plan 计划快照
-     * @return JSON 串；序列化失败时返回最小可用结构，不抛异常打断试跑
+     * @return JSON 串；序列化失败时返回最小可用结构，不抛异常打断运行
      */
     public static String planPayload(PlanView plan) {
+        return planNode(plan).toString();
+    }
+
+    /**
+     * 计划事件正文的唯一构造出口：落库与 SSE 出站都调用这里，字段不会再各自漂移。
+     *
+     * @param plan 计划快照
+     * @return 可继续编辑的 JSON 树（SSE 出站还会补 summary / line 等展示字段）
+     */
+    public static ObjectNode planNode(PlanView plan) {
+        return planNode(plan, null);
+    }
+
+    /**
+     * 计划事件正文的共用构造：与 {@link #planPayload(PlanView)} 同字段，只多一次文本映射。
+     *
+     * <p>为什么带 {@code textMapper}：SSE 出站在共用字段之外还要脱敏，落库则先保留原文
+     * 再由写入层统一处理。字段集合由本方法唯一决定，避免「出站少写 dependencyDispatch /
+     * dependsOn」这类漂移；文本映射只改字面值，不增删字段。
+     *
+     * @param plan       计划快照
+     * @param textMapper 标题 / 说明 / 子任务的文本映射；null 表示原样
+     * @return 计划 JSON 树
+     */
+    public static ObjectNode planNode(PlanView plan, UnaryOperator<String> textMapper) {
+        UnaryOperator<String> text = textMapper == null ? UnaryOperator.identity() : textMapper;
         ObjectNode root = JSON.createObjectNode();
         if (plan == null) {
             root.put("planId", "");
             root.put("state", PlanState.FAILED.name());
             root.set("steps", JSON.createArrayNode());
-            return root.toString();
+            return root;
         }
         root.put("planId", plan.planId() == null ? "" : plan.planId());
         root.put("state", plan.state() == null ? PlanState.FAILED.name() : plan.state().name());
@@ -60,16 +87,16 @@ public final class PlanJson {
         for (PlanStep step : plan.steps()) {
             ObjectNode one = JSON.createObjectNode();
             one.put("seq", step.seq());
-            one.put("title", step.title());
-            one.put("detail", step.detail());
+            one.put("title", text.apply(step.title()));
+            one.put("detail", text.apply(step.detail()));
             steps.add(one);
         }
         root.set("steps", steps);
         // 方案级本轮计划：字段只在有值时写，旧单 Agent 计划 JSON 形状保持不变
         if (plan.maPlan() != null) {
-            writeRoundPlan(root, plan.maPlan());
+            writeRoundPlan(root, plan.maPlan(), text);
         }
-        return root.toString();
+        return root;
     }
 
     /**
@@ -77,14 +104,36 @@ public final class PlanJson {
      * @return JSON 串
      */
     public static String stepPayload(StepView step) {
+        return stepNode(step).toString();
+    }
+
+    /**
+     * 步骤事件正文的唯一构造出口：落库与 SSE 出站共用，保证 dependsOn 等字段一致。
+     *
+     * @param step 单步快照
+     * @return 可继续编辑的 JSON 树（SSE 出站还会补 line）
+     */
+    public static ObjectNode stepNode(StepView step) {
+        return stepNode(step, null);
+    }
+
+    /**
+     * 步骤事件正文的共用构造：与 {@link #stepPayload(StepView)} 同字段，只多一次文本映射。
+     *
+     * @param step       单步快照
+     * @param textMapper 标题 / 结果文本的映射；null 表示原样
+     * @return 步骤 JSON 树
+     */
+    public static ObjectNode stepNode(StepView step, UnaryOperator<String> textMapper) {
+        UnaryOperator<String> text = textMapper == null ? UnaryOperator.identity() : textMapper;
         ObjectNode root = JSON.createObjectNode();
         if (step == null) {
-            return root.toString();
+            return root;
         }
         root.put("seq", step.seq());
-        root.put("title", step.title());
+        root.put("title", text.apply(step.title()));
         root.put("state", step.state() == null ? StepState.FAILED.name() : step.state().name());
-        root.put("text", step.text());
+        root.put("text", text.apply(step.text()));
         // 方案级坐标：缺省不写，单 Agent 计划的事件形状保持不变
         if (step.planId() != null) {
             root.put("planId", step.planId());
@@ -110,7 +159,7 @@ public final class PlanJson {
                 root.set("dependsOn", deps);
             }
         }
-        return root.toString();
+        return root;
     }
 
     /**
@@ -160,17 +209,22 @@ public final class PlanJson {
      *
      * @param root     plan 根
      * @param maPlan   本轮计划
+     * @param text     文本映射（SSE 脱敏）；只改字面值，不增删字段
      */
-    private static void writeRoundPlan(ObjectNode root, MaRoundPlan maPlan) {
+    private static void writeRoundPlan(ObjectNode root, MaRoundPlan maPlan, UnaryOperator<String> text) {
         root.put("version", maPlan.version());
         ArrayNode members = JSON.createArrayNode();
         for (MaPlanMember member : maPlan.members()) {
             ObjectNode one = JSON.createObjectNode();
             one.put("key", member.key());
-            one.put("title", member.title());
+            one.put("title", text.apply(member.title()));
             one.put("role", member.role());
             if (member.task() != null && !member.task().isBlank()) {
-                one.put("task", member.task());
+                one.put("task", text.apply(member.task()));
+            }
+            // 屏障标记只在新计划出现：前端开场交接据此只点名真正会先上场的那一位
+            if (member.barrier()) {
+                one.put("barrier", true);
             }
             if (member.dependsOn() != null && !member.dependsOn().isEmpty()) {
                 ArrayNode deps = JSON.createArrayNode();
@@ -201,6 +255,10 @@ public final class PlanJson {
         join.put("timeoutPolicy", maPlan.join().timeoutPolicy());
         join.put("partialPolicy", maPlan.join().partialPolicy());
         root.set("join", join);
+        // 新计划标记按依赖派工；旧计划 / 旧事件不写，回放仍按当时的单列记录展示
+        if (maPlan.dependencyDispatch()) {
+            root.put("dependencyDispatch", true);
+        }
         MaPlanCursor cursor = maPlan.cursor();
         ObjectNode cursorNode = JSON.createObjectNode();
         cursorNode.put("stepIndex", cursor.stepIndex());
@@ -229,7 +287,8 @@ public final class PlanJson {
             for (JsonNode one : memberArray) {
                 members.add(new MaPlanMember(one.path("key").asText(""),
                         one.path("title").asText(""), one.path("role").asText(MaPlanMember.ROLE_WORK),
-                        one.path("task").asText(""), readStringList(one.path("dependsOn"))));
+                        one.path("task").asText(""), readStringList(one.path("dependsOn")),
+                        one.path("barrier").asBoolean(false)));
             }
         }
         List<MaPlanGate> gates = new ArrayList<>();
@@ -253,7 +312,8 @@ public final class PlanJson {
                         cursorNode.path("currentKey").asText(""), cursorNode.path("round").asInt(1),
                         cursorNode.path("state").asText(MaPlanCursor.STATE_EXECUTING))
                 : null;
-        return new MaRoundPlan(planId, version, members, gates, join, cursor);
+        boolean dependencyDispatch = root.path("dependencyDispatch").asBoolean(false);
+        return new MaRoundPlan(planId, version, members, gates, join, cursor, dependencyDispatch);
     }
 
     /**

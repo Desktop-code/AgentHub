@@ -78,7 +78,9 @@ public class SchemePlanPromptFactory {
         prompt.append("只输出一个 JSON 对象，不要 Markdown 代码块以外的解释：\n");
         prompt.append("{\"members\":[{\"key\":\"候选 route_key\",\"task\":\"这一位本轮的一句话子任务\","
                 + "\"dependsOn\":[\"前置成员 key\"]}]}\n");
-        prompt.append("计划数组顺序就是执行顺序：依赖只能指向更早出现的成员；没有依赖写空数组。\n");
+        prompt.append("计划数组顺序只是名单排列，不决定执行顺序；执行顺序严格看 dependsOn："
+                + "互不依赖的成员会同时并行开跑，不要把某人放到数组末尾当成「等所有人做完」。"
+                + "依赖只能指向名单中已出现的成员（按从前到后声明，避免成环）；没有依赖写空数组。\n");
         prompt.append("本轮最多 ").append(Math.max(1, cap)).append(" 位成员。\n");
         prompt.append("方案里显式标记为闸门的候选必须进计划，并放在它所检查的交付之后。\n");
         prompt.append("已经能从上下文或结构化事实里得到的答案不要再问；用户这轮明确改了的，以新选择为准。\n");

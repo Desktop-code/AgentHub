@@ -399,7 +399,7 @@ export interface TrialWorkflowLimitsView {
   nodeDeadlineAt?: number | null
 }
 
-/** 计划中的一步。seq 即执行顺序。 */
+/** 计划中的一步。seq 是名单位置，不是执行先后；执行先后看 member.dependsOn。 */
 export interface TrialPlanStep {
   seq: number
   title: string
@@ -416,6 +416,13 @@ export interface TrialPlanMember {
   task?: string
   /** 本计划内的前置成员 key；空数组表示可以立即开跑 */
   dependsOn?: string[]
+  /**
+   * 是否串行屏障（询问 / 闸门 / 委托目标）。
+   *
+   * <p>屏障一次只派一位，开场交接不能把屏障与普通执行说成同时开跑；
+   * 旧计划没有该字段，按普通成员处理。
+   */
+  barrier?: boolean
 }
 
 /** 闸门约定：本刀只落字段，回修执行器下一刀接。 */
@@ -454,6 +461,20 @@ export interface TrialPlanView {
   members?: TrialPlanMember[]
   gates?: TrialPlanGate[]
   join?: TrialPlanJoin
+  /**
+   * 本轮计划是否按依赖派工。
+   *
+   * <p>旧计划 / 旧事件不写这个字段（undefined），计划卡仍按原来的单列清单展示；
+   * 新计划为 true 时按 dependsOn 画多路，同一时刻允许多位成员在跑。
+   */
+  dependencyDispatch?: boolean
+  /**
+   * 成员 key → 该成员最近一次 STEP 状态（RUNNING / DONE / FAILED / RETRYING）。
+   *
+   * <p>由前端按 STEP 事件原位合并，不落库；刷新回放时按同一串事件重建。
+   * 并行派工后光标只能代表最后开跑的一步，成员是否在跑要以这里为准。
+   */
+  stepStates?: Record<string, string>
   cursor?: TrialPlanCursor
 }
 

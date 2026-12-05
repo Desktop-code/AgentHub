@@ -47,6 +47,10 @@ class SchemePlanPromptFactoryTest {
         assertTrue(prompt.contains("game_check"), prompt);
         assertTrue(prompt.contains("闸门"), prompt);
         assertTrue(prompt.contains("dependsOn"), prompt);
+        // 锁定新口径：数组只是名单排列，执行按依赖；旧说法会把模型带回「一条队」
+        assertTrue(prompt.contains("计划数组顺序只是名单排列，不决定执行顺序"), prompt);
+        assertTrue(prompt.contains("互不依赖的成员会同时并行开跑"), prompt);
+        assertFalse(prompt.contains("计划数组顺序就是执行顺序"), prompt);
         assertTrue(prompt.contains("本轮最多 5 位成员"), prompt);
         assertTrue(prompt.contains("不得发明候选之外的人"), prompt);
     }

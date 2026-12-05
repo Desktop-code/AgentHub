@@ -5,7 +5,8 @@ import java.util.List;
 /**
  * 计划执行模式下的一份计划快照。所属域：runtime。
  * 同时用于：SSE 出站（前端渲染结构化步骤列表）、PLAN 事件正文（落库 JSON）、
- * 以及待批准计划的内存登记项。步骤顺序即执行顺序，禁止重排。
+ * 以及待批准计划的内存登记项。步骤顺序是名单 / 计划位置，执行顺序由
+ * {@link MaRoundPlan#members()} 的 dependsOn 决定，禁止把数组下标当执行进度。
  *
  * <p>planId 是本次计划的稳定标识，随计划一起下发并落进 JSON。计划状态变化时
  * 会再写一条同 planId 的 PLAN 事件（不再重复 steps），前端按 planId 原位更新那张计划卡，
@@ -72,16 +73,17 @@ public record PlanView(String planId, PlanState state, List<PlanStep> steps, MaR
     }
 
     /**
-     * 方案本轮计划的摘要：以光标为准，不把「共 N 步」写成已完成。
+     * 方案本轮计划的摘要：只报轮次与状态，不拿单个光标当「第 n/m 步」的一条龙进度。
      *
-     * @return 例如「本轮计划 · 第 2/3 步 · 第 1 轮 · 执行中」
+     * <p>并行派工后同一时刻可能有多位成员在跑，单个 stepIndex 已不能代表执行进度；
+     * 计划卡内部按 dependsOn 画多路并逐路标状态，标题只保留轮次与整体状态。
+     *
+     * @return 例如「本轮计划 · 第 1 轮 · 执行中」
      */
     private String maPlanSummary() {
         MaPlanCursor cursor = maPlan.cursor();
         String stateText = cursor == null ? stateText() : cursor.stateText();
-        int total = maPlan.size();
-        int current = cursor == null ? 1 : Math.min(cursor.stepIndex(), Math.max(1, total));
         int round = cursor == null ? 1 : cursor.round();
-        return "本轮计划 · 第 " + current + "/" + Math.max(1, total) + " 步 · 第 " + round + " 轮 · " + stateText;
+        return "本轮计划 · 第 " + round + " 轮 · " + stateText;
     }
 }

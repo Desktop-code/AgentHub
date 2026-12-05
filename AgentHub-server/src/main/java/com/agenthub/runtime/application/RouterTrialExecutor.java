@@ -811,8 +811,11 @@ public class RouterTrialExecutor {
             }
             Candidate candidate = byKey == null ? null : byKey.get(member.getRouteKey().trim());
             String role = SchemePlanRoster.isGate(candidate) ? MaPlanMember.ROLE_GATE : MaPlanMember.ROLE_WORK;
+            // 屏障标记按当前候选恢复：计划卡回放时开场交接仍要区分「一次只派一位」的询问 / 闸门
+            boolean barrier = candidate != null && (SchemePlanRoster.isAskOnly(candidate)
+                    || SchemePlanRoster.isGate(candidate) || candidate.delegatedTarget());
             fullMembers.add(new MaPlanMember(member.getRouteKey(), member.getParticipantName(), role,
-                    member.getSubQuery(), member.getDependsOn()));
+                    member.getSubQuery(), member.getDependsOn(), barrier));
             rosterComplete &= addRosterIntent(roster, rosterKeys, member, byKey);
         }
         /*
@@ -831,7 +834,7 @@ public class RouterTrialExecutor {
             return null;
         }
         return SchemeRoundPlanTracker.resumePlanned(planId, state.getMaPlanVersion(), state.getDepth(),
-                fullMembers, gates, progress);
+                fullMembers, gates, state.isMaPlanDependencyDispatch(), progress);
     }
 
     /**

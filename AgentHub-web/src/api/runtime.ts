@@ -158,6 +158,12 @@ export interface TrialPlanChunk {
   members?: TrialPlanMember[]
   gates?: TrialPlanGate[]
   join?: TrialPlanJoin
+  /**
+   * 本轮计划是否按依赖派工。
+   *
+   * <p>直播帧与落库 JSON 同形；缺省视为旧计划，前端按原来的单列计划卡展示。
+   */
+  dependencyDispatch?: boolean
   cursor?: TrialPlanCursor
 }
 
@@ -171,6 +177,8 @@ export interface TrialStepChunk {
   memberKey?: string
   round?: number
   dispatchId?: string
+  /** 本步直接前置成员 key；空表示无依赖，可与同批成员并行 */
+  dependsOn?: string[]
 }
 
 /**

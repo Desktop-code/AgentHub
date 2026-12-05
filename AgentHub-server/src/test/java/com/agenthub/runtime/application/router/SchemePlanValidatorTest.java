@@ -49,6 +49,32 @@ class SchemePlanValidatorTest {
     }
 
     /**
+     * 两条互不依赖的线：文案审核只等文稿起草，不能因为数组里游戏实现排在它前面，
+     * 就把回修对象错认成游戏实现。
+     */
+    @Test
+    void gateReworkTargetFollowsDependencyNotArrayNeighbor() {
+        List<Candidate> candidates = List.of(
+                candidate("draft", 10, "文稿起草", "写活动宣传文案"),
+                candidate("impl", 20, "游戏实现", "写完整可运行程序"),
+                gated("check", 30, "质量守门人", "验收游戏交付"),
+                gated("copy_review", 40, "文案审核", "审核宣传文案"));
+
+        SchemePlanValidator.PlanResult result = validator.validate("""
+                {"members":[
+                  {"key":"draft","task":"写宣传文案"},
+                  {"key":"impl","task":"实现游戏"},
+                  {"key":"check","task":"验收游戏","dependsOn":["impl"]},
+                  {"key":"copy_review","task":"审核文案","dependsOn":["draft"]}
+                ]}
+                """, candidates, 5);
+
+        assertTrue(result.ok(), String.valueOf(result.errors()));
+        assertEquals(Map.of("check", "impl", "copy_review", "draft"), result.gateReworkTargets(),
+                "闸门打回对象必须是它依赖的交付者，不能是数组里排在前面的另一路");
+    }
+
+    /**
      * 候选之外的 key 必须被拒绝，不能把平台外的人拉进计划。
      */
     @Test

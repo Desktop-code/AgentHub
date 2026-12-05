@@ -24,7 +24,8 @@ import { nextBlockId } from './trialTimeline.ts'
 import { readSandboxMarker } from './sandboxMarker.ts'
 import {
   parseChildTitle as parseFixedChildTitle,
-  parseRouteParticipant
+  parseRouteParticipant,
+  reworkHandoffTargetOf
 } from './workbench/workbenchRouteText.ts'
 
 /**
@@ -38,6 +39,15 @@ export function turnsFromEvents(events: TrialEvent[]): ChatTurn[] {
   let assistant: ChatTurn | undefined
   // 上一条 begin 身份：其后的思考 / 工具 / 正文归它，直到下一条身份行。没有身份行就不认人。
   let active: ReplaySpeaker | undefined
+  /*
+   * 本轮出现过的 begin 身份（按展示名登记）。
+   *
+   * <p>回放只有 begin 帧带身份；同一 id 的再次上场后端不再重发 begin，
+   * 打回 / 复检的过程块就只剩「上一条 begin 的人」。路由行里点名了真正上场的那位
+   * （「本轮计划 n/m · X」「交回 X」「交给 Y 复检」），据此找回它的 id / 名字，
+   * 后续正文才不会全被挂到闸门那位身上，再上场的成员卡也就不会是空壳。
+   */
+  const speakers = new Map<string, ReplaySpeaker>()
   // 本轮是否已经出现过入口身份：没出现过却先来一位专家 / 工作流，说明这是断点续作，不是又判了一次入口
   let turnHasEntry = false
   for (const item of ordered) {
@@ -57,6 +67,17 @@ export function turnsFromEvents(events: TrialEvent[]): ChatTurn[] {
       // 只认 begin：begin=false 是直播增量定向，回放不靠它换人
       if (who?.begin) {
         active = who
+        /*
+         * 只登记「能被交回 / 复检点名的执行成员」：入口、方案主、汇总与工作流都不是
+         * 机械交接的目标，登记进来只会在最长名匹配里抢人。
+         */
+        const speakerName = (who.name || '').trim()
+        const speakerKind = who.kind || ''
+        if (speakerName && speakerKind !== 'gateway' && speakerKind !== 'scheme'
+          && speakerKind !== 'scheme-main' && speakerKind !== 'conclusion'
+          && speakerKind !== 'workflow') {
+          speakers.set(speakerName, who)
+        }
         if (who.kind === 'gateway') {
           turnHasEntry = true
           assistant = ensureReplayTurn(turns, assistant, item.id)
@@ -108,8 +129,19 @@ export function turnsFromEvents(events: TrialEvent[]): ChatTurn[] {
     if (!block) {
       continue
     }
-    // 落库的思考 / 正文不带身份列：跟着上一条 participant 行走，不从路由文案猜作者
-    carryReplayIdentity(block, active)
+    /*
+     * 路由行里点名的那一位就是接下来说话的人（MA 计划每步的上场行、打回 / 复检交接行）。
+     * 回放的正文没有身份列，同一 id 再次上场也不会重发 begin：不在这里换人，
+     * 打回后的修复正文会全挂到闸门那位身上，再上场的成员卡就只剩一个空标题。
+     */
+    const announced = replayRouteSpeaker(block, active, speakers)
+    if (announced) {
+      active = announced
+      applyReplaySpeaker(block, announced)
+    } else {
+      // 落库的思考 / 正文不带身份列：跟着上一条 participant 行走，不从路由文案猜作者
+      carryReplayIdentity(block, active)
+    }
     assistant = ensureReplayTurn(turns, assistant, item.id)
     pushBlock(assistant, block, item.sessionId)
     if (block.kind === 'error') {
@@ -474,6 +506,54 @@ function carryReplayIdentity(block: AssistantBlock, active: ReplaySpeaker | unde
     return
   }
   applyReplaySpeaker(block, active)
+}
+
+/**
+ * 路由行里点名的上场成员（回放专用）。所属域：runtime（前端回放）。
+ *
+ * <p>为什么需要：后端的身份帧只在某位成员**第一次**上场时落一条 begin；
+ * 打回 / 复检让同一位再次上场时不再重发 begin。回放只认 begin 换人，
+ * 于是这次修复的思考、工具与正文全贴在闸门那位名下——再上场的成员卡只剩空标题。
+ *
+ * <p>只认两种真实写法，都是平台自己写的「这一位开始作答」：
+ * <ul>
+ *   <li>派工上场行：`本轮计划 2/5 · 游戏实现（game_implement）`（见 {@link parseRouteParticipant}）；</li>
+ *   <li>机械交回行：`未通过检查，交回游戏实现`、`修复完成，交给游戏体验检查复检`；
+ *       目标名从已登记的 begin 身份里取最长匹配，不在本层另写文案规则。</li>
+ * </ul>
+ * 主及时纠错的短句不在此列：那句是方案主自己的 note，成员的上场由随后的路由行带出。
+ *
+ * @param block    本事件转出的块
+ * @param active   当前说话人
+ * @param speakers 本轮已登记的 begin 身份（展示名 → 身份）
+ * @return 接下来说话的人；不是换人路由行、或目标就是当前说话人时 undefined
+ */
+function replayRouteSpeaker(
+  block: AssistantBlock,
+  active: ReplaySpeaker | undefined,
+  speakers: Map<string, ReplaySpeaker>
+): ReplaySpeaker | undefined {
+  if (block.kind !== 'route' || !speakers.size) {
+    return undefined
+  }
+  // 方案主的判定短句不是成员上场行，不能拿它换人（会把整轮纠错当成二次上场）
+  if ((active?.kind || '') === 'scheme-main') {
+    return undefined
+  }
+  const text = (block.text || '').trim()
+  if (!text) {
+    return undefined
+  }
+  const name = (parseRouteParticipant(text)?.name || '').trim()
+    || reworkHandoffTargetOf(text, speakers.keys())
+  if (!name) {
+    return undefined
+  }
+  const who = speakers.get(name)
+  if (!who || who.name === (active?.name || '')) {
+    return undefined
+  }
+  return who
 }
 
 /**
@@ -4093,11 +4173,18 @@ export function parsePlan(raw?: string): TrialPlanView | undefined {
         detail: String(item?.detail || '')
       })),
       version: Number.isFinite(Number(data.version)) ? Number(data.version) : undefined,
+      // dependsOn / task 必须一起解析：计划卡画多路、回放还原等待关系都靠它，
+      // 只留 key/title/role 会让刷新后的计划退化成没有依赖的单列清单。
       members: Array.isArray(data.members)
         ? data.members.map((item) => ({
             key: String(item?.key || ''),
             title: String(item?.title || ''),
-            role: String(item?.role || 'WORK')
+            role: String(item?.role || 'WORK'),
+            task: typeof item?.task === 'string' ? item.task : undefined,
+            dependsOn: Array.isArray(item?.dependsOn)
+              ? item.dependsOn.map((key) => String(key || '')).filter(Boolean)
+              : [],
+            barrier: item?.barrier === true
           }))
         : undefined,
       gates: Array.isArray(data.gates)
@@ -4115,6 +4202,8 @@ export function parsePlan(raw?: string): TrialPlanView | undefined {
             partialPolicy: (data.join as TrialPlanJoin).partialPolicy
           }
         : undefined,
+      // 兼容旧事件：没有这个字段视为未开启依赖派工，保持原来的列表/光标展示。
+      dependencyDispatch: data.dependencyDispatch === true,
       cursor: data.cursor && typeof data.cursor === 'object'
         ? {
             stepIndex: Number((data.cursor as TrialPlanCursor).stepIndex) || 1,
@@ -4154,7 +4243,11 @@ export function parseStep(raw?: string): TrialStepView | undefined {
       planId: typeof data.planId === 'string' ? data.planId : undefined,
       memberKey: typeof data.memberKey === 'string' ? data.memberKey : undefined,
       round: Number.isFinite(Number(data.round)) && data.round !== undefined ? Number(data.round) : undefined,
-      dispatchId: typeof data.dispatchId === 'string' ? data.dispatchId : undefined
+      dispatchId: typeof data.dispatchId === 'string' ? data.dispatchId : undefined,
+      // 依赖只为本轮计划的并行展示服务；旧事件没有该字段时保持 undefined
+      dependsOn: Array.isArray(data.dependsOn)
+        ? data.dependsOn.map((key) => String(key || '')).filter(Boolean)
+        : undefined
     }
   } catch {
     return undefined
@@ -4211,6 +4304,10 @@ export function upsertPlan(turn: ChatTurn, next: TrialPlanView) {
       members: next.members?.length ? next.members : existing.plan.members,
       gates: next.gates?.length ? next.gates : existing.plan.gates,
       join: next.join ?? existing.plan.join,
+      // 状态推进事件可能不带这些派生字段，原位更新时不能把它们冲掉；
+      // 尤其是 stepStates，否则并行时另一路的「执行中」会被下一次 PLAN 帧擦掉。
+      dependencyDispatch: next.dependencyDispatch ?? existing.plan.dependencyDispatch,
+      stepStates: next.stepStates ?? existing.plan.stepStates,
       cursor: next.cursor ?? existing.plan.cursor
     }
     existing.text = existing.plan.summary || planText(existing.plan)
@@ -4224,6 +4321,8 @@ export function upsertPlan(turn: ChatTurn, next: TrialPlanView) {
       members: next.members,
       gates: next.gates,
       join: next.join,
+      dependencyDispatch: next.dependencyDispatch,
+      stepStates: next.stepStates,
       cursor: next.cursor
     }
     turn.blocks.push({ id: nextBlockId(turn), kind: 'plan', text: plan.summary || planText(plan), plan })
@@ -4240,6 +4339,9 @@ export function upsertPlan(turn: ChatTurn, next: TrialPlanView) {
  * @param next 新到的单步视图
  */
 export function upsertStep(turn: ChatTurn, next: TrialStepView) {
+  // 单步状态同时回写到计划卡的 member 状态表：并行时没有唯一「当前步」，
+  // 计划卡和中栏都要能按成员读出自己在跑还是已完成。
+  rememberStepState(turn, next)
   const existing = turn.blocks.find((block) => block.kind === 'step' && block.step?.seq === next.seq)
   if (existing) {
     existing.step = next
@@ -4247,4 +4349,25 @@ export function upsertStep(turn: ChatTurn, next: TrialStepView) {
     return
   }
   turn.blocks.push({ id: nextBlockId(turn), kind: 'step', text: next.line || stepText(next), step: next })
+}
+
+/**
+ * 把 STEP 状态写进对应计划卡的派生状态表。
+ *
+ * <p>只改内存视图，不改后端事件；刷新回放时同一串 STEP 事件会重新合并出同样的状态。
+ * planId / memberKey 缺失（旧事件或单 Agent 计划）时直接跳过，不影响原有单步卡。
+ *
+ * @param turn 本轮的助手卡片
+ * @param step 新到的单步视图
+ */
+function rememberStepState(turn: ChatTurn, step: TrialStepView) {
+  if (!step.planId || !step.memberKey) {
+    return
+  }
+  const block = turn.blocks.find((item) => item.kind === 'plan' && item.plan?.planId === step.planId)
+  if (!block?.plan) {
+    return
+  }
+  const states = { ...(block.plan.stepStates || {}), [step.memberKey]: step.state }
+  block.plan = { ...block.plan, stepStates: states }
 }
