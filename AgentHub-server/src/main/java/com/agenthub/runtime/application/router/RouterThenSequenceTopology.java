@@ -270,7 +270,7 @@ public final class RouterThenSequenceTopology {
             }
             if (progress != null) {
                 progress.route(sequencePlanLine(intents.size(), routed.size(), skipped.size(), cap,
-                        runtime.priorSummaryOn()));
+                        runtime.priorSummaryOn(), roundPlan != null && roundPlan.plan().dependencyDispatch()));
             }
             // 决策块只写「判定出几个意图、分给谁」的人话；机器可读 JSON 仍进 ROUTE span attrs
             // 用判路由的原始命中（本轮计划只进计划与派工，不冒充模型点了计划里的人）
@@ -418,7 +418,7 @@ public final class RouterThenSequenceTopology {
     /**
      * 把方案主计划成员还原成可执行意图。
      *
-     * @param members    计划成员（顺序即执行顺序）
+     * @param members    计划成员（数组顺序只是名单排列，执行顺序看 dependsOn）
      * @param candidates 本轮候选
      * @param userText   用户原文（task 为空时的兜底子问）
      * @return 与 members 同序的意图
@@ -540,15 +540,16 @@ public final class RouterThenSequenceTopology {
      * @param skipped      超出上限被跳过的步数
      * @param cap          配置的串行上限（复用 maxRouteChildren）
      * @param priorSummary 是否按前置摘要拼后步输入
+     * @param dependencyDispatch 是否按 dependsOn 派工（新计划）；旧计划仍按名单顺序串行
      * @return 中文说明
      */
     private static String sequencePlanLine(int planned, int routed, int skipped, int cap,
-                                           boolean priorSummary) {
+                                           boolean priorSummary, boolean dependencyDispatch) {
         StringBuilder line = new StringBuilder("路由后串行：本轮计划 ")
                 .append(Math.max(1, planned)).append(" 步")
                 .append("（判路由命中 ").append(Math.max(0, routed)).append(" 个）")
-                .append("，按计划顺序串行执行");
-        line.append(priorSummary ? "（后步会看到前面专家的成文结论）" : "（上下文隔离，后步看不到前置正文）");
+                .append(dependencyDispatch ? "，按依赖派工（互不依赖的成员同时开跑）" : "，按计划顺序串行执行");
+        line.append(priorSummary ? "（后步会看到依赖成员的成文结论）" : "（上下文隔离，后步看不到前置正文）");
         if (skipped > 0) {
             line.append("；另 ").append(skipped).append(" 个超出串行上限 ").append(cap).append(" 已跳过");
         }

@@ -17,8 +17,9 @@ import java.util.Map;
  * 按闸门声明找到回修对象；生成停等问用户的选项。不做路由判定、不临时选人、
  * 不让方案主读检查正文后再决定。
  *
- * <p>闸门声明来自 {@link SchemePlanRoster#gatesOf(List)}：交回对象固定为闸门前面
- * 最近一位非闸门、非询问型的交付者。回修上限用 {@link MaPlanGate#maxRounds()}。
+ * <p>闸门声明来自计划校验（优先交回闸门 {@code dependsOn} 里的交付者）或
+ * {@link SchemePlanRoster#gatesOf(List)}（旧方案按闸门前最近一位交付者）。
+ * 回修上限用 {@link MaPlanGate#maxRounds()}，不会临时换人。
  *
  * <p>缺结论停等另有「重新检查」次数上限：到顶后不再只剩一条会空转的「重新检查」，
  * 选项改为补充要求或先停住；「先停在这里」与停用意向的自填答复由续跑入口识别后真正收口。

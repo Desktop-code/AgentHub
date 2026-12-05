@@ -51,6 +51,7 @@ class MaRunWaitRepositoryGateReworksTest {
         state.setGateReworks(Map.of("game_experience_check", 2));
         state.setMainReworks(Map.of("game_implement", 1));
         state.setGateMissingRetries(Map.of("game_experience_check", 1));
+        state.setMaPlanDependencyDispatch(true);
         state.setPlanGates(List.of(new MaPlanGate("game_experience_check", "game_implement", 2,
                 MaPlanGate.ON_EXHAUST_STOP)));
 
@@ -61,12 +62,16 @@ class MaRunWaitRepositoryGateReworksTest {
         assertThat(entity.getPlanGatesJson()).contains("game_experience_check");
         assertThat(entity.getMainReworksJson()).contains("miss::game_experience_check");
         assertThat(entity.getMainReworksJson()).contains("game_implement");
+        // 派工口径标记与计数合写同一列，但读回时不能被当成某位成员的次数
+        assertThat(entity.getMainReworksJson()).contains("meta::dependencyDispatch");
         // 闸门次数不得混进 main 列
         assertThat(entity.getMainReworksJson()).doesNotContain("\"game_experience_check\":2");
 
         MaPauseSnapshot back = (MaPauseSnapshot) toSnapshot.invoke(repository, entity);
         assertThat(back.getGateReworks()).containsEntry("game_experience_check", 2);
         assertThat(back.getMainReworks()).containsEntry("game_implement", 1);
+        assertThat(back.getMainReworks()).doesNotContainKey("meta::dependencyDispatch");
+        assertThat(back.isMaPlanDependencyDispatch()).isTrue();
         assertThat(back.getGateMissingRetries()).containsEntry("game_experience_check", 1);
         assertThat(back.getPlanGates()).hasSize(1);
         assertThat(back.getPlanGates().get(0).reworkToKey()).isEqualTo("game_implement");

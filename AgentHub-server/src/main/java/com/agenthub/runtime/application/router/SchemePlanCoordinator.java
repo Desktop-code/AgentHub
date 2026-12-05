@@ -59,7 +59,7 @@ public class SchemePlanCoordinator {
     /**
      * 一次合法规划结果。
      *
-     * @param members         计划成员（顺序即执行顺序）
+     * @param members         计划成员（数组顺序只是名单排列，执行顺序看 dependsOn）
      * @param gateTargets     闸门 key → 交回的交付者 key
      * @param raw             模型最后一次原文（只用于日志长度，不落库）
      */

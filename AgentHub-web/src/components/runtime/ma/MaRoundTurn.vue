@@ -7,29 +7,46 @@
     不各自重算计划、不把多人正文拼成一段总答，也不在底部另画一次选项。
   -->
   <div class="ma-round">
-    <!-- 每位成员一条署名消息；中间夹方案主署名的短交接 -->
-    <div
-      v-for="message in conversation.messages"
-      :key="message.key"
-      class="ma-round-message"
-      :class="`is-${message.kind}`"
+    <!--
+      方案段按「段」铺：非两路新计划只有一段主轴，外观与改前一致；
+      两路新计划是「主轴开场 → 线路 1 块 → 线路 2 块 → 主轴交接 / 收口」。
+      段内消息仍来自同一份投影，不另跑一套渲染。
+    -->
+    <section
+      v-for="section in displaySections"
+      :key="section.key"
+      class="ma-round-section"
+      :class="{ 'is-lane': section.lane }"
     >
-      <!--
-        四块（思考 / 工具气泡 / 正文 / 附件）与单 Agent 完全同一套组件：
-        这里只交投影好的卡片。成员正文沿用单 Agent 非综答的「约四行 + 展开全文 / 收起」，
-        收口后不自动铺开；单 Agent / 工作流行为不变。
-      -->
-      <WorkbenchActorCard
-        :turn="turnOf(message)"
-        :card="message.card"
-        :workbench="true"
-        :hold="false"
-        :choice-enabled="message.kind === 'member' && choiceEnabled"
-        :page-active="pageActive"
-        :before-attachments="NO_ATTACHMENTS"
-        @choose="onChoose"
-        @other="emit('other')"
+      <!-- 线路块标题：块内成员卡不再重复打同一线路标签 -->
+      <div v-if="section.lane" class="ma-round-lane-head">{{ section.lane.label }}</div>
+      <div
+        class="ma-round-section-body"
+        :class="{ 'is-lane-body': section.lane, 'is-choice-open': !!section.lane && hasPendingChoice(section) }"
       >
+        <!-- 每位成员一条署名消息；主轴段里夹方案主署名的短交接 -->
+        <div
+          v-for="message in section.messages"
+          :key="message.key"
+          class="ma-round-message"
+          :class="`is-${message.kind}`"
+        >
+          <!--
+            四块（思考 / 工具气泡 / 正文 / 附件）与单 Agent 完全同一套组件：
+            这里只交投影好的卡片。成员正文沿用单 Agent 非综答的「约四行 + 展开全文 / 收起」，
+            收口后不自动铺开；单 Agent / 工作流行为不变。
+          -->
+          <WorkbenchActorCard
+            :turn="turnOf(message)"
+            :card="message.card"
+            :workbench="true"
+            :hold="false"
+            :choice-enabled="message.kind === 'member' && choiceEnabled"
+            :page-active="pageActive"
+            :before-attachments="NO_ATTACHMENTS"
+            @choose="onChoose"
+            @other="emit('other')"
+          >
         <!--
           名单进度挂在方案头上：作为方案头卡片自己的「名字下面那一行」渲染，
           不再当作方案头上方的兄弟节点——那样会夹在入口卡与方案名之间。
@@ -37,6 +54,10 @@
           完成打勾；不再出「执行计划」大卡。入口段 / 成员 / 相邻交接都不出进度。
         -->
         <template #under-title>
+          <!--
+            名单进度只服务单线方案：跨线的一条「1…N」步进条在两路分块里会跟右侧
+            计划卡打架，因此两路新计划不渲染它，改由线路块标题 + 成员卡自身状态表达。
+          -->
           <ol
             v-if="showsProgress(message)"
             class="ma-round-progress"
@@ -91,8 +112,10 @@
             />
           </div>
         </template>
-      </WorkbenchActorCard>
-    </div>
+          </WorkbenchActorCard>
+        </div>
+      </div>
+    </section>
   </div>
 </template>
 
@@ -101,7 +124,10 @@
  * 方案本轮计划的对话渲染。所属域：runtime（前端展示）。
  *
  * <p>职责：把 {@link MaRoundConversation}（纯函数投影）画成一轮有主有子的对话：
- * - 名单进度作为方案头卡片自己名字下面的一行（under-title 插槽），原位更新；
+ * - 方案段按投影的 {@code sections} 铺：非两路新计划只有一段主轴，外观与改前一致；
+ *   两路新计划是「主轴开场 → 各线路块 → 主轴交接 / 收口」，线路块固定高度、块内滚动
+ *   （块里挂着未答复的选项时改为撑开，选项完整可见）；
+ * - 名单进度作为方案头卡片自己名字下面的一行（under-title 插槽），原位更新；两路分块不画；
  * - 每位成员自己的署名消息，复用 {@link WorkbenchActorCard} 的四块；
  * - 相邻成员之间由方案主署名的短交接；
  * - 选项与「您的选择」回执挂在询问者自己的卡里，不落到整轮最底部；
@@ -116,7 +142,8 @@ import type { ChatTurn, TrialFileView } from '@/types/runtime'
 import type {
   MaRoundArtifact,
   MaRoundConversation,
-  MaRoundMessage
+  MaRoundMessage,
+  MaRoundSection
 } from '@/components/runtime/ma/maRoundConversation'
 import FileCard from '@/components/runtime/FileCard.vue'
 import type { UserAttachmentView } from '@/components/runtime/userMessageImages'
@@ -160,17 +187,49 @@ const progressText = computed(() =>
 )
 
 /**
+ * 方案段的渲染分段。
+ *
+ * <p>投影在门槛分支里已经算好 sections；入口段等旧投影没有这个字段时兜底成一段主轴，
+ * 外观与改前一致。这里只读投影，不重算线路、不复制消息。
+ */
+const displaySections = computed<MaRoundSection[]>(() =>
+  props.conversation.sections?.length
+    ? props.conversation.sections
+    : [{ key: 'ma-axis', messages: props.conversation.messages }]
+)
+
+/** 中栏是否进入「新两路计划」分块分支；false 时仍是一条时间线。 */
+const parallelMode = computed(() => props.conversation.parallel === true)
+
+/**
  * 这条消息要不要画名单进度。
  *
  * <p>只认投影里标了方案头（{@code head}）的那一条：进度是「{方案名} 方案」这张头卡自己
  * 的一部分，挂在名字下面。入口段（网关卡）与相邻交接、成员卡都不画，
- * 即使它们排在第一、即使本轮有进度。
+ * 即使它们排在第一、即使本轮有进度。两路分块里不再用跨线的「1…N」步进条，
+ * 由线路块标题与成员卡自身状态表达，避免和右侧计划卡打架。
  *
  * @param message 当前署名消息
  * @return true 表示把进度交给这张卡的 under-title 插槽
  */
 function showsProgress(message: MaRoundMessage): boolean {
-  return message.head === true && props.conversation.progress.length > 0
+  return !parallelMode.value && message.head === true && props.conversation.progress.length > 0
+}
+
+/**
+ * 这一块里是否还挂着没答复的询问 / 待确认选项。
+ *
+ * <p>线路块默认固定高度、块内滚动；块里一旦有选项，就必须按内容撑开，
+ * 否则「希望用哪种语言实现？」这类选项会被 420px 的滚动裁掉，
+ * 用户得滚到底才能看全、点全。单段主轴没有线路块，本来就不裁。
+ *
+ * @param section 当前渲染段（主轴段或线路块）
+ * @return true 表示这一块要撑开到选项完整可见
+ */
+function hasPendingChoice(section: MaRoundSection): boolean {
+  return section.messages.some((message) =>
+    (message.choice?.options?.length || 0) > 0 && !(message.choice?.reply || '').trim()
+  )
 }
 
 /**
@@ -256,12 +315,88 @@ function fileCardOf(file: MaRoundArtifact): TrialFileView {
 </script>
 
 <style scoped>
-/* 一轮的内部节奏：消息之间留出「换人说话」的呼吸（名单进度已收进方案头卡片内部） */
+/* 一轮的内部节奏：段与段之间留出「换人说话」的呼吸；段内消息同节奏 */
 .ma-round {
   display: flex;
   flex-direction: column;
   gap: 14px;
   min-width: 0;
+}
+
+/* 方案段内部的一段：主轴段 / 线路块；主轴段只负责消息间距，视觉与改前一致 */
+.ma-round-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ma-round-section-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+/*
+ * 线路块：轻分组——组头在卡片上方单独一行，整组只用左侧一条很浅的强调线示意，
+ * 不再「灰底深井 + 再套一层白卡」。两块上下排，不做左右分屏，
+ * 也不把整条中栏改成线路看板。
+ *
+ * 右侧留出固定空隙（只加在线路块上，不进中栏容器的内边距）：
+ * 线路块自己有块内滚动条，若块缘贴着中栏滚动条，两根滚动条几乎叠在同一条缝里，
+ * 用户抓不住块内那一根。这里让整组右缘离中栏右缘一段距离，
+ * 块内滚动条 → 这段空隙 → 中栏滚动条彼此分开，可各自单独操作；
+ * 18px 是「够放开手点 / 拖」的保守值，也不会把成员卡的正文压窄。
+ * 单线方案 / 单 Agent 没有线路块，不受影响，中栏与原有主轴排版宽度不变。
+ */
+.ma-round-section.is-lane {
+  margin-right: 18px;
+  padding-left: 12px;
+  border-left: 2px solid #ece9ff;
+  gap: 10px;
+}
+
+/*
+ * 组头：放在这一路卡片上方，不骑在框角、不与第一张成员卡的头像 / 名字抢位置。
+ * 底色只靠上面那条左侧强调线表达「这是一组」，组头本身只用次要字色。
+ */
+.ma-round-lane-head {
+  color: var(--ah-text-muted, #6b7280);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 18px;
+  letter-spacing: 0.04em;
+}
+
+/*
+ * 线路块固定高度、块内滚动：一路继续加卡只滚动自己，不把另一路顶走。
+ * 这正是「不切分块时担心一路把另一路挤走」的兜底方式，而不是退回交叉时间线。
+ */
+.ma-round-section-body.is-lane-body {
+  max-height: 420px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  /* 底部内边距：滚到最底下时最后一张卡不贴视口边缘，也不被切成半截 */
+  padding: 0 4px 12px 0;
+  /*
+   * 视口最底 12px 的淡出：这一路超高时白底卡片淡入页底色，不在 420px 处被硬切一刀。
+   * 用 mask 淡出到透明而不是盖一层渐变——对话页是白底、MA 调试页是浅灰底，
+   * 只有淡出到透明才能两页都对。只作用在最底 12px（正好是上面的内边距），
+   * 块内滚动条其余部分照常可点、可拖，结论行 / 展开全文的既有规则也不变。
+   */
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 12px), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 12px), transparent);
+}
+
+/*
+ * 块内还挂着未答复的选项：整块按内容撑开，选项完整可见。
+ * 只改这一块的限高，不动停等协议：选项仍挂在发问的成员卡上，整轮停等仍在主轴。
+ */
+.ma-round-section-body.is-lane-body.is-choice-open {
+  max-height: none;
+  overflow-y: visible;
 }
 
 /* ===== 轻量进度行：一行，不套大卡片 ===== */

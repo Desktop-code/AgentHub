@@ -150,6 +150,8 @@ public class MaRunWaitRepositoryImpl implements MaRunWaitRepository {
         CountsSplit split = splitCounts(pauseJson.readCounts(entity.getMainReworksJson()));
         state.setMainReworks(split.mainReworks());
         state.setGateMissingRetries(split.missingRetries());
+        // 本轮计划按依赖派工的标记与计数合写在同一列；旧行没有该键，按单列口径续跑
+        state.setMaPlanDependencyDispatch(split.dependencyDispatch());
         // 闸门回修次数单独一列：老行缺字段时 readCounts 返回空表，续跑按「未打回过」处理，不启动报错
         state.setGateReworks(pauseJson.readCounts(entity.getGateReworksJson()));
         // 门禁声明按快照恢复；老行缺字段视为空表，由续跑路径决定是否兜底重算
@@ -207,7 +209,8 @@ public class MaRunWaitRepositoryImpl implements MaRunWaitRepository {
         entity.setMaMainCorrection(state.isMaMainCorrection() ? 1 : 0);
         // miss:: 键与主纠错次数合写；不得覆盖或丢掉缺结论重试
         entity.setMainReworksJson(pauseJson.writeCounts(mergeCounts(
-                state.getMainReworks(), state.getGateMissingRetries())));
+                state.getMainReworks(), state.getGateMissingRetries(),
+                state.isMaPlanDependencyDispatch())));
         // 闸门回修次数单独落库，绝不与 main_reworks_json 混写
         entity.setGateReworksJson(pauseJson.writeCounts(state.getGateReworks()));
         // 本轮已锁定的闸门声明随停等落库，续跑不再从当前候选重算
@@ -220,20 +223,27 @@ public class MaRunWaitRepositoryImpl implements MaRunWaitRepository {
 
     /** 缺结论重试次数落在 main_reworks_json 时的键前缀；与成员交回次数互不撞名。 */
     private static final String MISS_PREFIX = "miss::";
+    /** 本轮计划按依赖派工的标记键；带保留前缀，避免与成员 route_key 撞名。 */
+    private static final String DEPENDENCY_DISPATCH_KEY = "meta::dependencyDispatch";
 
     /**
-     * 把主纠错次数与缺结论重试次数合进同一份 JSON（后者带前缀）。
+     * 把主纠错次数、缺结论重试次数与按依赖派工标记合进同一份 JSON（后两者带前缀 / 专用键）。
      *
-     * @param mainReworks    主纠错次数
-     * @param missingRetries 缺结论重试次数
+     * @param mainReworks       主纠错次数
+     * @param missingRetries    缺结论重试次数
+     * @param dependencyDispatch 本轮计划是否按依赖派工
      * @return 合并后的映射
      */
     private static java.util.Map<String, Integer> mergeCounts(
             java.util.Map<String, Integer> mainReworks,
-            java.util.Map<String, Integer> missingRetries) {
+            java.util.Map<String, Integer> missingRetries,
+            boolean dependencyDispatch) {
         java.util.LinkedHashMap<String, Integer> merged = new java.util.LinkedHashMap<>();
         if (mainReworks != null) {
             merged.putAll(mainReworks);
+        }
+        if (dependencyDispatch) {
+            merged.put(DEPENDENCY_DISPATCH_KEY, 1);
         }
         if (missingRetries != null) {
             for (java.util.Map.Entry<String, Integer> entry : missingRetries.entrySet()) {
@@ -256,6 +266,7 @@ public class MaRunWaitRepositoryImpl implements MaRunWaitRepository {
     private static CountsSplit splitCounts(java.util.Map<String, Integer> combined) {
         java.util.LinkedHashMap<String, Integer> main = new java.util.LinkedHashMap<>();
         java.util.LinkedHashMap<String, Integer> missing = new java.util.LinkedHashMap<>();
+        boolean dependencyDispatch = false;
         if (combined != null) {
             for (java.util.Map.Entry<String, Integer> entry : combined.entrySet()) {
                 String key = entry.getKey() == null ? "" : entry.getKey().trim();
@@ -263,7 +274,10 @@ public class MaRunWaitRepositoryImpl implements MaRunWaitRepository {
                 if (key.isEmpty() || value == null) {
                     continue;
                 }
-                if (key.startsWith(MISS_PREFIX)) {
+                // 派工口径标记不是计数，读出后从主纠错表里摘掉，避免续跑重写时被当次数
+                if (DEPENDENCY_DISPATCH_KEY.equals(key)) {
+                    dependencyDispatch = value > 0;
+                } else if (key.startsWith(MISS_PREFIX)) {
                     String gateKey = key.substring(MISS_PREFIX.length()).trim();
                     if (!gateKey.isEmpty() && value > 0) {
                         missing.put(gateKey, value);
@@ -273,17 +287,19 @@ public class MaRunWaitRepositoryImpl implements MaRunWaitRepository {
                 }
             }
         }
-        return new CountsSplit(main, missing);
+        return new CountsSplit(main, missing, dependencyDispatch);
     }
 
     /**
      * main_reworks_json 拆分结果。
      *
-     * @param mainReworks    主纠错次数
-     * @param missingRetries 缺结论重试次数
+     * @param mainReworks        主纠错次数
+     * @param missingRetries     缺结论重试次数
+     * @param dependencyDispatch 本轮计划是否按依赖派工
      */
     private record CountsSplit(java.util.Map<String, Integer> mainReworks,
-                               java.util.Map<String, Integer> missingRetries) {
+                               java.util.Map<String, Integer> missingRetries,
+                               boolean dependencyDispatch) {
     }
 
     /**

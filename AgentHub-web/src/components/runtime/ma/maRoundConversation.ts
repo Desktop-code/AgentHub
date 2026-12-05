@@ -5,7 +5,10 @@
  * - 方案身份（方案头只写自己的本名，不再承载入口来源）；
  * - 名单（计划成员，按顺序）与当前光标，供方案头下面那行轻量进度原位更新；
  * - 各成员自己的署名消息（思考 / 工具 / 正文 / 附件 / 选项）；
- * - 相邻成员之间由方案主署名的短交接。
+ * - 相邻成员之间由方案主署名的短交接；
+ * - 新两路计划额外把方案段拆成「主轴开场 → 各线路块 → 主轴停等 / 收口」：
+ *   成员卡与同一路内部的机械交接进各自线路，方案主的开场、跨路交接、
+ *   整轮停等 / 失败 / 收口留在主轴。
  *
  * <p>入口分发段不在这里：从智能网关发出时，入口卡由 `maEntrySegment.ts` 独立投影，
  * 与方案段在同一行按段组合，互不遮蔽。
@@ -27,7 +30,38 @@ import { simpleProcessSteps } from '../trialMessages.ts'
 import type { ParticipantCard } from '@/components/runtime/workbench/workbenchParticipantFeed'
 import type { ExpertLookView } from '@/components/runtime/workbench/workbenchThinkTimeline'
 import { resolveFallbackRobotAvatar } from '../../../constants/agentLooks.ts'
+import { planLanesOf } from '../planLanes.ts'
 import { entryIsOwnScheme } from './maEntryIdentity.ts'
+import { isReworkHandoffLine, reworkHandoffTargetOf } from '../workbench/workbenchRouteText.ts'
+
+/**
+ * 方案段里的一条线路块。
+ *
+ * <p>只在新计划（dependencyDispatch）且确实拆出两条以上线路时出现；旧会话 / 单线方案
+ * 不生成线路段，中栏结构与改前完全一致。
+ */
+export interface MaRoundLane {
+  /** 线路下标，从 0 开始 */
+  index: number
+  /** 块标题，如「线路 1」 */
+  label: string
+}
+
+/**
+ * 方案段内部的一段渲染区：主轴段或线路块。
+ *
+ * <p>线路块带 {@link lane} 时渲染块标题 + 固定高度、块内滚动的消息区；主轴段不带，
+ * 直接按顺序铺消息。两种段都引用同一份 {@link MaRoundMessage} 对象，不是第二套数据源，
+ * 也不是两路各跑一个渲染循环。
+ */
+export interface MaRoundSection {
+  /** 稳定渲染 key */
+  key: string
+  /** 线路块信息；主轴段为空 */
+  lane?: MaRoundLane
+  /** 这一段包含的消息（仍按事件发生顺序） */
+  messages: MaRoundMessage[]
+}
 
 /** 进度行的一步：完成打勾、当前高亮、未开始置灰 */
 export interface MaRoundProgressStep {
@@ -89,6 +123,13 @@ export interface MaRoundMessage {
    * 只有检查原因特别长时，后半段才放在 {@code more}，不把整句「通过：／不通过：」折进展开全文。
    */
   closingLines?: ClosingDisplayLine[]
+  /**
+   * 这条机械交接应落进哪条线路块（仅新两路计划、且交接前后两位在同一路时有值）。
+   *
+   * <p>有值时进对应线路块，夹在该路成员卡之间；跨路交接、开场、整轮停等 / 失败 / 收口
+   * 不写这个字段，继续留在方案段主轴。它只决定展示分桶，不是第二套事件坐标。
+   */
+  laneIndex?: number
 }
 
 /**
@@ -117,6 +158,23 @@ export interface MaRoundConversation {
   progress: MaRoundProgressStep[]
   /** 按时间顺序排列的署名消息（含方案主短交接） */
   messages: MaRoundMessage[]
+  /**
+   * 是否「新计划且真有并行支路」。
+   *
+   * <p>为 true 时中栏方案段按线路成块：成员卡与同路交接按 dependsOn 落进各自线路块，
+   * 开场 / 跨路交接 / 整轮停等 / 收口留在主轴；false / 缺省表示走原来的单条时间线。
+   * 一条先后链、dependsOn 没写全的假多路、单 Agent、工作流、单线方案与旧会话回放
+   * 都拿不到这个标记，中栏与改前一致。
+   */
+  parallel?: boolean
+  /**
+   * 方案段内部的渲染分段（主轴 / 各条线路）。
+   *
+   * <p>门槛通过时：开场主轴段 → 线路 1 块 → 线路 2 块 → 跨路交接 / 停等 / 收口主轴段；
+   * 其它情况只有一段主轴。各段引用 {@link messages} 里的同一批消息对象，
+   * 直播与回放读同一份匹配结果，不是第二套事件流。
+   */
+  sections?: MaRoundSection[]
 }
 
 /** 构造投影的入参 */
@@ -147,7 +205,8 @@ export interface MaRoundConversationInput {
 }
 
 /** 单个成员的收集桶；只为投影临时使用，不参与落库 */
-interface MemberBucket {  /** 计划步骤序号（从 1 开始） */
+interface MemberBucket {
+  /** 计划步骤序号（从 1 开始） */
   seq: number
   /** 计划锁定的展示名 */
   title: string
@@ -155,6 +214,13 @@ interface MemberBucket {  /** 计划步骤序号（从 1 开始） */
   visit: number
   /** 本访次开始时的机械路由行（补课 / 复检）；普通访次可空 */
   routeText?: string
+  /**
+   * 二次上场时把活交回来的那一位（同路最近一次上场的成员）。
+   *
+   * <p>不能拿「投影里的上一条消息」当交棒方：直播两路并行时，另一路的成员块
+   * 可能刚好插在交回句之前，那样就会把这一路的打回判成跨路交接、甩到主轴尾。
+   */
+  cameFrom?: string
   /** 该成员是否为闸门角色（WORK / GATE） */
   gate: boolean
   /** 参与者身份 id（有就带上，便于缓存与排查） */
@@ -195,16 +261,6 @@ interface MainNoteEvent {
 }
 
 /**
- * 补课 / 复检的机械路由行特征。
- *
- * <p>认三种机械行：「未通过检查，交回 X」「修复完成，交给 Y 复检」「重新检查 · Y」。
- * 普通成员路由行（「路由到 …」「路由后串行 …」）不会命中，因此不会把同一位成员的
- * 结论路由行误切成第二次上场。缺结论停等后用户点「让检查重新检查」时，后端会补一行
- * 「重新检查 · Y」；它和上一轮的交回 / 复检一样，表示该成员开始了新访次。
- */
-const GATE_HANDOFF_LINE = /(交回|复检|重新检查)/
-
-/**
  * 固定机器人形象：未配置头像时与对话页其它参与者同一套兜底。
  *
  * @param name 参与者展示名
@@ -239,7 +295,8 @@ function memberNameOfRoute(raw: string): string {
     const rest = text.slice('路由到'.length).trim()
     return (rest.split(/[（，,]/)[0] || '').replace(/[，,。；;·\s]+$/g, '').trim()
   }
-  const matched = /^(?:竞争选优|固定并行|固定串行|路由后串行)\s*\d*(?:\s*\/\s*\d+)?\s*·\s*([^（·，,]+)/.exec(text)
+  // 「本轮计划 n/m · X」是按依赖并行派工的成员上场行，与固定模板同形状
+  const matched = /^(?:竞争选优|固定并行|固定串行|路由后串行|本轮计划)\s*\d*(?:\s*\/\s*\d+)?\s*·\s*([^（·，,]+)/.exec(text)
   return matched ? (matched[1] || '').replace(/[，,。；;·\s]+$/g, '').trim() : ''
 }
 
@@ -254,17 +311,8 @@ function memberNameOfRoute(raw: string): string {
  * @return 被交回的成员名；普通路由行返回空串
  */
 function gateHandoffTargetOf(raw: string, titles: string[]): string {
-  const text = (raw || '').trim()
-  if (!text || !GATE_HANDOFF_LINE.test(text) || text.startsWith('路由到') || text.startsWith('路由后串行')) {
-    return ''
-  }
-  let hit = ''
-  for (const title of titles) {
-    if (title && text.includes(title) && title.length > hit.length) {
-      hit = title
-    }
-  }
-  return hit
+  // 与回放层共用同一套「机械交接行」口径，避免中栏和调试页各认一套文案
+  return reworkHandoffTargetOf(raw, titles)
 }
 
 /** 角色口径，不是展示名。标题和交接句都不能拿它当这个人的名字 */
@@ -347,8 +395,182 @@ function memberTitlesOf(plan: TrialPlanView): string[] {
   return titles
 }
 
+/** 新两路计划的线路元数据；旧计划 / 单线方案为 undefined。 */
+interface MaLanePlanMeta {
+  /** 线路块（按下标顺序） */
+  lanes: MaRoundLane[]
+  /** 成员展示名 → 所在线路 */
+  byTitle: Map<string, MaRoundLane>
+}
+
 /**
- * 成员展示状态：终态帧优先，其次计划光标；整轮已结束且没有光标推进时按完成处理。
+ * 算出新两路计划的线路元数据。
+ *
+ * <p>门槛分两步写死：
+ * <ol>
+ *   <li>{@code dependencyDispatch === true}：这是按 dependsOn 派工的新计划，旧计划不补分块；</li>
+ *   <li>{@link planLanesOf} 拆出两条以上「真正的并行支路」：至少两条线各自带后续成员。
+ *       一条先后链、或 dependsOn 没写全的假多路在那里已经收成一段主轴，这里拿不到多路。</li>
+ * </ol>
+ *
+ * <p>{@code dependencyDispatch === true} 只说明计划按依赖派工，不等于中栏一定分块：
+ * 实际是一位接一位上场时必须仍是一段主轴。计划卡读同一个函数，两边结论一致。
+ *
+ * @param plan 本轮计划
+ * @return 线路元数据；不满足门槛时 undefined
+ */
+function laneMetaOf(plan: TrialPlanView): MaLanePlanMeta | undefined {
+  // 旧计划 / 旧会话不补分块，仍按当时记录回放
+  if (plan.dependencyDispatch !== true) {
+    return undefined
+  }
+  // 已由 planLanesOf 收过「假多路」：这里拿到的 ≥2 路一定各自带后续成员
+  const lanes = planLanesOf(plan)
+  if (lanes.length < 2) {
+    return undefined
+  }
+  const marks: MaRoundLane[] = lanes.map((lane) => ({
+    index: lane.index,
+    label: `线路 ${lane.index + 1}`
+  }))
+  const byTitle = new Map<string, MaRoundLane>()
+  for (const lane of lanes) {
+    const mark = marks[lane.index]
+    for (const step of lane.steps) {
+      // 消息标题在投影里已经 trim 过，这里用同一口径对齐，避免首尾空格让成员掉出线路块
+      const title = (step.title || '').trim()
+      if (title) {
+        byTitle.set(title, mark)
+      }
+    }
+  }
+  return { lanes: marks, byTitle }
+}
+
+/**
+ * 一句机械交接该落进哪条线路：只有交棒双方在同一路时才给线路下标。
+ *
+ * <p>判断依据是「两位成员在计划线路里的归属」，不是「是不是第一次上场」，
+ * 也不是文案里有没有「打回 / 复检」几个字：首次按 dependsOn 的交接、闸门打回、
+ * 修复后再交复检，只要前后两位同路，就都进这一路的框。跨路交接返回 undefined，
+ * 仍留方案段主轴——不能把一路的交接塞进另一路。
+ *
+ * @param meta      线路元数据；单线 / 旧计划为 undefined
+ * @param fromTitle 交棒方成员名
+ * @param toTitle   接棒方成员名
+ * @return 双方共同所在线路下标；不同路或认不出时 undefined
+ */
+function sameLaneOfHandoff(
+  meta: MaLanePlanMeta | undefined,
+  fromTitle: string,
+  toTitle: string
+): number | undefined {
+  if (!meta) {
+    return undefined
+  }
+  const from = meta.byTitle.get((fromTitle || '').trim())?.index
+  const to = meta.byTitle.get((toTitle || '').trim())?.index
+  return from !== undefined && from === to ? from : undefined
+}
+
+/**
+ * 把方案段消息排成「主轴开场 → 各线路块 → 主轴跨路交接 / 收口」。
+ *
+ * <p>成员卡按计划 dependsOn 算出的线路落进对应块；同一路内部的机械交接也跟着进那一路，
+ * 不再掉到框外把两路交棒挤在主轴。跨路交接、方案主开场、主及时纠错、整轮停等 / 失败
+ * 与收口仍留主轴。
+ * 分组只重排展示，不复制卡片、不另造事件：所有段引用同一批消息对象。
+ *
+ * @param messages 已过滤掉空交接的消息列表（事件顺序）
+ * @param meta     线路元数据；不满足门槛时 undefined
+ * @return 渲染段；不满足门槛时只有一段主轴
+ */
+function sectionsOf(messages: MaRoundMessage[], meta: MaLanePlanMeta | undefined): MaRoundSection[] {
+  if (!meta) {
+    return [{ key: 'ma-axis', messages }]
+  }
+  const sections: MaRoundSection[] = []
+  /** 真正存在的线路下标；只把落在这些线路上的交接从主轴摘走，脏下标仍兜底留主轴 */
+  const laneIndexes = new Set(meta.lanes.map((lane) => lane.index))
+  // 开场是方案主在主轴上的第一句；线路块从它下面开始
+  const opening = messages.filter((message) => message.head === true)
+  if (opening.length) {
+    sections.push({ key: 'ma-axis-open', messages: opening })
+  }
+  // 线路块按线路顺序上下排；即使这一路还没有人上场，也保留空块表示它尚未派出
+  for (const lane of meta.lanes) {
+    sections.push({
+      key: `ma-lane-${lane.index}`,
+      lane,
+      messages: messages.filter((message) => {
+        if (message.kind === 'member') {
+          return meta.byTitle.get(message.title)?.index === lane.index
+        }
+        // 同一路的前后两位之间的机械交接夹在这一路里；跨路交接没有 laneIndex
+        return message.kind === 'handoff' && message.laneIndex === lane.index
+      })
+    })
+  }
+  /*
+   * 主轴尾部：跨路交接、主及时纠错、整轮停等 / 失败、收口都留在这里。
+   * 认不出线路的成员（脏数据）也兜底放主轴，绝不丢消息。
+   */
+  const tail = messages.filter((message) => message.head !== true
+    && !(message.kind === 'handoff' && message.laneIndex !== undefined
+      && laneIndexes.has(message.laneIndex))
+    && (message.kind !== 'member' || !meta.byTitle.has(message.title)))
+  if (tail.length) {
+    sections.push({ key: 'ma-axis-tail', messages: tail })
+  }
+  return sections
+}
+
+/**
+ * 读取成员最近一次 STEP 状态。
+ *
+ * <p>并行派工后计划光标只能指向最后开跑的一位，不能再用它判断别的成员是否在跑；
+ * 前端按 STEP 事件合并出的 stepStates 才是每位成员自己的状态源。
+ *
+ * @param plan  本轮计划
+ * @param title 成员展示名
+ * @return RUNNING / DONE / FAILED / RETRYING；旧计划或事件缺失时 undefined
+ */
+function memberStateOf(plan: TrialPlanView, title: string): string | undefined {
+  // 旧计划当时按一条队记录：仍用原光标判断，不能拿今天合并出的 stepStates 改写历史
+  if (plan.dependencyDispatch !== true) {
+    return undefined
+  }
+  const member = (plan.members || []).find((item) => (item.title || '').trim() === title)
+  if (!member) {
+    return undefined
+  }
+  return plan.stepStates?.[member.key]
+}
+
+/**
+ * 某位成员的直接前置成员名。
+ *
+ * <p>只取 dependsOn 里的直接前置，不把整段历史都写成交接对象：
+ * 游戏实现只等玩法设计，不能因为文稿起草更早完成就把交接说成「文稿起草已完成，交给游戏实现」。
+ *
+ * @param plan  本轮计划
+ * @param title 成员展示名
+ * @return 直接前置成员名；空数组表示可以立即开跑
+ */
+function dependencyTitlesOf(plan: TrialPlanView, title: string): string[] {
+  const members = plan.members || []
+  const member = members.find((item) => (item.title || '').trim() === title)
+  if (!member) {
+    return []
+  }
+  const titleByKey = new Map(members.map((item) => [item.key, (item.title || '').trim()]))
+  return (member.dependsOn || [])
+    .map((key) => titleByKey.get(key) || '')
+    .filter((item) => !!item)
+}
+
+/**
+ * 成员展示状态：终态帧优先，其次成员 STEP 状态 / 计划光标；整轮已结束按完成处理。
  *
  * @param bucket 成员收集桶
  * @param plan   本轮计划
@@ -374,6 +596,28 @@ function memberStatusOf(
   }
   if (bucket.closed === 'done') {
     return 'done'
+  }
+  /*
+   * 成员自己的 STEP 状态优先于整轮光标：两路并行时 A 在跑、B 已完成，
+   * 光标只可能停在最后开跑的一位身上，拿光标比步骤号会把另一路误画成未开始。
+   */
+  const stepState = memberStateOf(plan, bucket.title)
+  if (stepState === 'DONE') {
+    return 'done'
+  }
+  if (stepState === 'FAILED') {
+    return 'error'
+  }
+  if (stepState === 'RUNNING' || stepState === 'RETRYING') {
+    return roundOver ? (turn.status === 'error' ? 'error' : 'done') : 'running'
+  }
+  /*
+   * 并行新计划不再用单线 cursor 推断成员状态：cursor 只指向最后开跑的一位，
+   * 拿 cursor.stepIndex > seq 判完成，会把尚未派工、也没有 STEP 的成员提前标成已完成。
+   * 这里只认该成员自己的 STEP 状态与收集桶是否已上场；没有状态就按「等待」处理。
+   */
+  if (plan.dependencyDispatch === true) {
+    return roundOver ? (turn.status === 'error' ? 'error' : 'done') : 'running'
   }
   const cursor = plan.cursor
   if (cursor) {
@@ -419,6 +663,18 @@ function memberStatusOf(
 function memberStarted(bucket: MemberBucket, plan: TrialPlanView): boolean {
   if (bucket.started || bucket.closed) {
     return true
+  }
+  // 并行时成员可能先被派工、光标还没落到它身上；STEP 状态到了就应当有署名消息
+  if (memberStateOf(plan, bucket.title)) {
+    return true
+  }
+  /*
+   * 并行新计划只认「这位自己有没有开始」：桶里有内容，或它自己的 STEP 已到。
+   * 不再读 plan.state === DONE / cursor.stepIndex，否则尚未派工的检查会被提前造成员卡，
+   * 并顺带生出一条「实现已完成，交给检查」的幽灵交接。
+   */
+  if (plan.dependencyDispatch === true) {
+    return false
   }
   if (plan.state === 'DONE') {
     return true
@@ -521,18 +777,58 @@ function cardOf(
 }
 
 /**
- * 方案主的开场短交接文案：点第一位成员的名字，机械生成一句。
+ * 本轮开跑时同时上场的成员名。
+ *
+ * <p>依赖派工按 dependsOn 取根节点；互不依赖的多路会同时开跑，开场交接必须一起点名，
+ * 不能只报数组第一位、把另一路说成「下一位」。旧计划 / 未开启依赖派工仍只点第一位。
+ *
+ * @param plan   本轮计划
+ * @param titles 计划成员标题（保持名单顺序）
+ * @return 开场要交接的成员名；计划还没到为空数组
+ */
+function openingTitlesOf(plan: TrialPlanView | undefined, titles: string[]): string[] {
+  if (!plan || !titles.length) {
+    return []
+  }
+  if (plan.dependencyDispatch === true && (plan.members || []).length) {
+    const roots = (plan.members || [])
+      .filter((member) => !(member.dependsOn || []).length)
+    /*
+     * 屏障（询问 / 闸门 / 委托）按执行器口径优先且一次只派一位：
+     * 开场只点名第一位屏障，不能把它和同批普通执行说成「一起上场」。
+     */
+    const firstBarrier = roots.find((member) => member.barrier === true
+      || (member.role || '').toUpperCase() === 'GATE')
+    if (firstBarrier) {
+      const title = (firstBarrier.title || '').trim()
+      return title ? [title] : []
+    }
+    const titlesOfRoots = roots
+      .map((member) => (member.title || '').trim())
+      .filter((title) => !!title)
+    if (titlesOfRoots.length) {
+      return titlesOfRoots
+    }
+  }
+  return [titles[0]]
+}
+
+/**
+ * 方案主的开场短交接文案：点名这一刻一起上场的成员，机械生成一句。
  *
  * <p>不调模型、不借用路由卡，也不写「我派谁、我再汇总」的长正文；
- * 用户先看到方案主把话交给谁，再看到那位成员自己的署名消息。
+ * 两位以上同时开跑时用「先交给 X 与 Y」表达并行，不假装还在走一条队。
  *
- * @param firstTitle 计划第一位成员的展示名
+ * @param titles 开跑时同时上场的成员名
  * @return 可展示的一句话，例如「先交给询问实现语言」
  */
-function openingHandoffTextOf(firstTitle: string): string {
-  const title = (firstTitle || '').trim()
-  // 计划帧还没到时没有第一位成员：返回空串，调用方据此不出空白方案主卡
-  return title ? `先交给${title}` : ''
+function openingHandoffTextOf(titles: string[]): string {
+  const names = titles.map((title) => (title || '').trim()).filter((title) => !!title)
+  if (!names.length) {
+    // 计划帧还没到时没有第一位成员：返回空串，调用方据此不出空白方案主卡
+    return ''
+  }
+  return `先交给${names.join(names.length === 2 ? ' 与 ' : '、')}`
 }
 
 /**
@@ -899,7 +1195,8 @@ function handoffTextOf(
 ): string {
   if (nextBucket.visit > 1) {
     const line = (nextBucket.routeText || '').trim()
-    if (line && GATE_HANDOFF_LINE.test(line)) {
+    // 打回 / 复检直接复用后端那句（同一套机械交接口径），老数据缺句时按角色兜底
+    if (line && isReworkHandoffLine(line)) {
       return line
     }
     return prevGate ? `未通过检查，交回${next.title}` : `修复完成，交给${next.title}复检`
@@ -989,6 +1286,12 @@ export function buildMaRoundConversation(input: MaRoundConversationInput): MaRou
   if (plan && !(plan.members || []).length) {
     return undefined
   }
+  /*
+   * 中栏分块门槛：新本轮计划、且按 dependsOn 算出的线路里真有并行支路时才写线路标记。
+   * 一条先后链 / dependsOn 没写全的假多路在这里已收成一段主轴，
+   * 单线、旧计划、单 Agent、工作流都拿不到 laneMeta，后续渲染与改前一致。
+   */
+  const laneMeta = plan ? laneMetaOf(plan) : undefined
   const memberTitles = new Set(titles)
   const gateTitles = new Set<string>()
   for (const member of (plan && plan.members) || []) {
@@ -1120,18 +1423,46 @@ export function buildMaRoundConversation(input: MaRoundConversationInput): MaRou
   }
 
   /**
+   * 目标成员所在线路里最近一次上场的访次。
+   *
+   * <p>二次上场的交棒方要从「这一路」里找，而不是投影里紧挨着的上一条消息：
+   * 直播两路并行时，另一路的成员块可能正好插在交回句前面。同路里最后上场的那位
+   * 才是真正把活交回来的人（打回是闸门，复检是刚修复完的成员）。
+   *
+   * @param title 即将再次上场的成员名
+   * @return 同路最近访次；单线 / 认不出线路时 undefined
+   */
+  const laneMateBeforeOf = (title: string): MemberBucket | undefined => {
+    const lane = laneMeta?.byTitle.get((title || '').trim())?.index
+    if (lane === undefined) {
+      return undefined
+    }
+    let hit: MemberBucket | undefined
+    for (const visit of visits) {
+      if (laneMeta?.byTitle.get(visit.title)?.index === lane) {
+        hit = visit
+      }
+    }
+    return hit
+  }
+
+  /**
    * 为同一成员开一个新访次（补课 / 复检）。
    *
    * @param title     成员展示名
    * @param routeText 机械交接行（可为空）
+   * @param cameFrom  把活交回来的那位（同路最近一次上场；可空）
    * @return 新访次桶
    */
-  const openVisit = (title: string, routeText: string): MemberBucket => {
+  const openVisit = (title: string, routeText: string, cameFrom = ''): MemberBucket => {
     const list = visitsByTitle.get(title)
     const base = list && list.length ? list[0] : undefined
     const bucket = newBucket(title, base ? base.seq : 0, list ? list.length + 1 : 1, base?.gate === true)
     if (routeText) {
       bucket.routeText = routeText
+    }
+    if (cameFrom) {
+      bucket.cameFrom = cameFrom
     }
     if (base?.participantId) {
       // 同一 route_key 的参与者 id 稳定；沿用后卡片的排查口径不变
@@ -1216,9 +1547,11 @@ export function buildMaRoundConversation(input: MaRoundConversationInput): MaRou
       const handoffTarget = gateHandoffTargetOf(routeText, titles)
       if (handoffTarget) {
         const last = lastVisitOf(handoffTarget)
+        // 交棒方从「这一路」里取，不能拿事件流里紧挨着的上一条（可能是另一路的成员）
+        const cameFrom = (laneMateBeforeOf(handoffTarget)?.title || '').trim()
         let visit = last
         if (hasContent(last)) {
-          visit = openVisit(handoffTarget, routeText)
+          visit = openVisit(handoffTarget, routeText, cameFrom)
         } else if (last) {
           if (routeText) {
             last.routeText = routeText
@@ -1400,7 +1733,8 @@ export function buildMaRoundConversation(input: MaRoundConversationInput): MaRou
    * 方案头只写自己的本名与「先交给 X」；计划帧还没到时这句为空，
    * 此时**不先画一张只有头像和「方案」标签的空卡**。
    */
-  const openingText = openingHandoffTextOf(ordered[0] ? ordered[0].title : '')
+  const openingTitles = openingTitlesOf(plan, titles)
+  const openingText = openingHandoffTextOf(openingTitles)
   if (openingText) {
     const opening = handoffMessageOf(
       planId,
@@ -1422,7 +1756,15 @@ export function buildMaRoundConversation(input: MaRoundConversationInput): MaRou
    * 计划一到由下面的分支原位补进度行与成员卡，直播、刷新、回放同一条口径。
    */
   if (!plan) {
-    return { planId, mainName, progress: [], messages: messages.filter(handoffHasContent) }
+    const visible = messages.filter(handoffHasContent)
+    return {
+      planId,
+      mainName,
+      progress: [],
+      messages: visible,
+      sections: sectionsOf(visible, undefined),
+      parallel: false
+    }
   }
   /** 已由主交接署过话的成员访次：这一段不再补机械交接，避免同一处出现两条 */
   const noteAnchors = new Set<MemberBucket>()
@@ -1452,19 +1794,68 @@ export function buildMaRoundConversation(input: MaRoundConversationInput): MaRou
     // 上一位已经发过言、这一位又上场了：中间补一条方案主短交接；
     // 这一处若已由主及时纠错署过话，就不再补机械交接
     const previous = messages[messages.length - 1]
-    if (previous && previous.kind === 'member'
+    if (plan.dependencyDispatch === true && bucket.visit <= 1) {
+      /*
+       * 依赖派工：交接对象只认这位成员的直接前置，不认「数组里的下一位」。
+       * 两路并行时上一条消息可能是另一路的人，不能再拿它当交接对象。
+       */
+      const deps = dependencyTitlesOf(plan, bucket.title)
+      if (deps.length) {
+        const previousIsDep = previous?.kind === 'member' && deps.includes(previous.title)
+        const suppressed = previousIsDep && !!renderedBucket && noteAnchors.has(renderedBucket)
+        if (!suppressed) {
+          const handoffText = `${deps.join('、')}已完成，交给${bucket.title}`
+          const handoff = handoffMessageOf(
+            planId,
+            mainName,
+            `dag:${bucket.seq}`,
+            handoffText,
+            input.lookOf
+          )
+          /*
+           * 交接前后两位在同一路时，把这句机械交接一起放进该线路块；
+           * 分属两路则不带 laneIndex，仍留主轴，不能把一路的交接塞进另一路。
+           */
+          const ownLane = laneMeta?.byTitle.get((bucket.title || '').trim())?.index
+          const depLanes = deps.map((dep) => laneMeta?.byTitle.get(dep)?.index)
+          if (ownLane !== undefined && depLanes.length
+            && depLanes.every((index) => index === ownLane)) {
+            handoff.laneIndex = ownLane
+          }
+          messages.push(handoff)
+        }
+      }
+    } else if (previous && previous.kind === 'member'
       && !(renderedBucket && noteAnchors.has(renderedBucket))) {
-      const prevGate = gateTitles.has(previous.title)
+      /*
+       * 交棒方：二次上场（打回 / 复检）用这一路里最近上场的那位，其余仍用上一条消息。
+       * 两路并行时另一路的成员块可能正好插在交回句前面；拿「上一条」当交棒方，
+       * 会把这一路内部的返工误判成跨路交接，交接句就掉到主轴尾。
+       */
+      const fromTitle = bucket.visit > 1 && bucket.cameFrom ? bucket.cameFrom : previous.title
+      const prevGate = gateTitles.has(fromTitle)
       const handoffText = handoffTextOf(previous, message, bucket, prevGate)
       // 没有交接文案就不出方案主卡：空卡只有头像和「方案」标签，用户读不到任何信息
       if (handoffText) {
-        messages.push(handoffMessageOf(
+        const handoff = handoffMessageOf(
           planId,
           mainName,
           `${previous.card.key}-${message.card.key}`,
           handoffText,
           input.lookOf
-        ))
+        )
+        /*
+         * 打回 / 复检这类二次上场也按「交棒双方是否同路」归类：
+         * 上一刀只在首次 dependsOn 分支写了 laneIndex，这里漏了，交回句就掉到主轴尾、
+         * 堆在输入框上面。同路就插回该线路块（检查 → 实现修复 → 再检查之间），
+         * 跨路仍不带 laneIndex 留主轴；单线没有线路元数据，同样留主轴。
+         * 这里不区分「是不是打回 / 复检」文案，只看两位成员的计划线路归属。
+         */
+        const laneIndex = sameLaneOfHandoff(laneMeta, fromTitle, bucket.title)
+        if (laneIndex !== undefined) {
+          handoff.laneIndex = laneIndex
+        }
+        messages.push(handoff)
       }
     }
     messages.push(message)
@@ -1473,8 +1864,9 @@ export function buildMaRoundConversation(input: MaRoundConversationInput): MaRou
     for (const note of mainNotes) {
       if (note.anchor === bucket) {
         renderedNotes.add(note)
-        messages.push(mainNoteMessageOf(planId, mainName, note,
-          mainNotes.indexOf(note), input.lookOf))
+        const noteMessage = mainNoteMessageOf(planId, mainName, note,
+          mainNotes.indexOf(note), input.lookOf)
+        messages.push(noteMessage)
       }
     }
   }
@@ -1485,8 +1877,9 @@ export function buildMaRoundConversation(input: MaRoundConversationInput): MaRou
   for (const note of mainNotes) {
     if (!renderedNotes.has(note)) {
       renderedNotes.add(note)
-      messages.push(mainNoteMessageOf(planId, mainName, note,
-        mainNotes.indexOf(note), input.lookOf))
+      const noteMessage = mainNoteMessageOf(planId, mainName, note,
+        mainNotes.indexOf(note), input.lookOf)
+      messages.push(noteMessage)
     }
   }
 
@@ -1526,10 +1919,24 @@ export function buildMaRoundConversation(input: MaRoundConversationInput): MaRou
     let state: MaRoundProgressStep['state'] = 'pending'
     if (last) {
       const status = memberStatusOf(last, plan, turn)
+      const stepState = memberStateOf(plan, bucket.title)
       if (status === 'done' || status === 'cancelled') {
         state = 'done'
       } else if (status === 'error') {
         state = 'error'
+      } else if (stepState === 'DONE') {
+        state = 'done'
+      } else if (stepState === 'FAILED') {
+        state = 'error'
+      } else if (stepState === 'RUNNING' || stepState === 'RETRYING') {
+        // 并行时允许多位同时是 current；不要再用唯一光标把另一路压成 pending
+        state = 'current'
+      } else if (plan.dependencyDispatch === true) {
+        /*
+         * 并行计划没有该成员的 STEP 就不再拿 cursor 推断：
+         * 已上场但尚未出 STEP 的显示为 current，其余保持等待，不能凭光标偏后标成 done。
+         */
+        state = status === 'running' ? 'current' : 'pending'
       } else if (plan.cursor?.state === 'DONE') {
         state = 'done'
       } else if (plan.cursor && bucket.seq < plan.cursor.stepIndex) {
@@ -1543,5 +1950,14 @@ export function buildMaRoundConversation(input: MaRoundConversationInput): MaRou
     return { seq: bucket.seq, title: bucket.title, state }
   })
 
-  return { planId, mainName, progress, messages: messages.filter(handoffHasContent) }
+  const visible = messages.filter(handoffHasContent)
+  return {
+    planId,
+    mainName,
+    progress,
+    messages: visible,
+    // 门槛写死：只有新两路计划才把方案段拆成线路块 + 主轴
+    sections: sectionsOf(visible, laneMeta),
+    parallel: !!laneMeta
+  }
 }

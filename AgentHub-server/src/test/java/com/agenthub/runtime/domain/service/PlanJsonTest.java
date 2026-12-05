@@ -94,6 +94,33 @@ class PlanJsonTest {
     }
 
     /**
+     * 按依赖派工标记随计划卡落库：新计划回读仍是 true，旧计划 / 旧事件缺省 false。
+     * 前端据此区分「画多路」与「按当时的一条队回放」。
+     */
+    @Test
+    void dependencyDispatchFlagRoundTripsOnlyForNewPlans() {
+        MaRoundPlan newPlan = new MaRoundPlan("ma-8-0-root-13", 1,
+                List.of(new MaPlanMember("draft", "文稿起草", MaPlanMember.ROLE_WORK,
+                                "写文案", List.of(), true),
+                        new MaPlanMember("design", "玩法设计", MaPlanMember.ROLE_WORK)),
+                List.of(), MaPlanJoin.DEFAULT, null, true);
+        PlanView parsedNew = PlanJson.parsePlan(PlanJson.planPayload(
+                new PlanView("ma-8-0-root-13", PlanState.EXECUTING, List.of(), newPlan))).orElseThrow();
+        assertTrue(parsedNew.maPlan().dependencyDispatch());
+        assertTrue(parsedNew.maPlan().members().get(0).barrier(),
+                "屏障标记要随计划落库，回放才能把屏障与普通成员分开");
+
+        MaRoundPlan oldPlan = new MaRoundPlan("ma-8-0-root-12", 1,
+                List.of(new MaPlanMember("draft", "文稿起草", MaPlanMember.ROLE_WORK)),
+                List.of(), MaPlanJoin.DEFAULT, null);
+        String oldPayload = PlanJson.planPayload(
+                new PlanView("ma-8-0-root-12", PlanState.EXECUTING, List.of(), oldPlan));
+        assertTrue(!oldPayload.contains("dependencyDispatch"), "旧计划不写新字段，回放形状不变");
+        PlanView parsedOld = PlanJson.parsePlan(oldPayload).orElseThrow();
+        assertTrue(!parsedOld.maPlan().dependencyDispatch());
+    }
+
+    /**
      * 用户中断的计划：落库回读仍是 CANCELLED，文案是「已结束」，
      * 不能被当成执行中或执行失败。
      */

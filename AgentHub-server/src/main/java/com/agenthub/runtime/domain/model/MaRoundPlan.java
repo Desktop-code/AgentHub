@@ -9,19 +9,27 @@ import java.util.List;
  * 本模型是方案主给一组子 Agent 排人、排顺序并记录执行光标。两者复用同一张计划卡，
  * 因此 {@link PlanView} 只多挂一个本对象，不另造前端看不懂的结构。
  *
- * <p>本刀只跑单路串行：{@link #gates} 为空，{@link #join} 固定等齐，{@link #cursor}
- * 按 STEP 推进。闸门回修、并行 join、动态加人打开态由下一刀接执行器；
- * 本模型已按全量字段定稿，后续只填值、不推翻结构。
+ * <p>执行顺序只由 {@link MaPlanMember#dependsOn()} 决定：依赖已满足的普通执行成员
+ * 可以同时派工，询问 / 闸门 / 委托目标仍是串行屏障；{@link #cursor} 只记录最近一次
+ * STEP 的展示坐标，不能拿它当「唯一正在跑的人」。
  *
- * @param planId  本轮计划稳定标识：{@code ma-<maDefId>-<depth>-<parentKey|root>-<turnSeq>}
- * @param version 计划版本，从 1 开始；改规划 / 动态补人时同一 planId 递增并原位更新
- * @param members 本轮成员，顺序即执行顺序；key 必须来自本方案启用候选的 route_key
- * @param gates   闸门声明；本刀为空
- * @param join    多路汇合约定；本刀单路串行仍写默认值，给并行留位
- * @param cursor  当前执行光标；刷新后据此恢复第几步 / 第几轮
+ * @param planId              本轮计划稳定标识：{@code ma-<maDefId>-<depth>-<parentKey|root>-<turnSeq>}
+ * @param version             计划版本，从 1 开始；改规划 / 动态补人时同一 planId 递增并原位更新
+ * @param members             本轮成员，顺序是计划名单顺序，不是执行顺序；key 必须来自本方案启用候选的 route_key
+ * @param gates               闸门声明
+ * @param join                多路汇合约定
+ * @param cursor              最近一次 STEP 的展示坐标；刷新后据此恢复轮次 / 状态
+ * @param dependencyDispatch  true 表示本计划按依赖派工（新计划）；旧快照缺省 false，回放仍按当时的单列记录展示
  */
 public record MaRoundPlan(String planId, int version, List<MaPlanMember> members,
-                          List<MaPlanGate> gates, MaPlanJoin join, MaPlanCursor cursor) {
+                          List<MaPlanGate> gates, MaPlanJoin join, MaPlanCursor cursor,
+                          boolean dependencyDispatch) {
+
+    /** 旧形状 / 旧快照兼容构造：没有按依赖派工标记，回放按当时的单列计划展示。 */
+    public MaRoundPlan(String planId, int version, List<MaPlanMember> members,
+                       List<MaPlanGate> gates, MaPlanJoin join, MaPlanCursor cursor) {
+        this(planId, version, members, gates, join, cursor, false);
+    }
 
     /** 防御性归一：容器不可变、版本 / 轮次至少 1、光标缺省为执行中第一步。 */
     public MaRoundPlan {
@@ -84,7 +92,17 @@ public record MaRoundPlan(String planId, int version, List<MaPlanMember> members
      * @return 同一 planId / version / 成员，只推进光标
      */
     public MaRoundPlan withCursor(MaPlanCursor newCursor) {
-        return new MaRoundPlan(planId, version, members, gates, join, newCursor);
+        return new MaRoundPlan(planId, version, members, gates, join, newCursor, dependencyDispatch);
+    }
+
+    /**
+     * 标记本计划是否按依赖派工；续跑 / 收口重建计划时必须原样带上。
+     *
+     * @param enabled true 表示执行只看 dependsOn，展示可画多路
+     * @return 同一计划只改派工标记
+     */
+    public MaRoundPlan withDependencyDispatch(boolean enabled) {
+        return new MaRoundPlan(planId, version, members, gates, join, cursor, enabled);
     }
 
     /**

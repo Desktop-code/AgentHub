@@ -2369,6 +2369,8 @@ async function runSend(
           members: plan.members,
           gates: plan.gates,
           join: plan.join,
+          // 直播帧也带依赖派工标记：缺了它计划卡与中栏会退回单列，刷新后才变成多路
+          dependencyDispatch: plan.dependencyDispatch,
           cursor: plan.cursor
         })
         touchSnapshot()
@@ -2384,7 +2386,8 @@ async function runSend(
           planId: step.planId,
           memberKey: step.memberKey,
           round: step.round,
-          dispatchId: step.dispatchId
+          dispatchId: step.dispatchId,
+          dependsOn: step.dependsOn
         })
         touchSnapshot()
       },

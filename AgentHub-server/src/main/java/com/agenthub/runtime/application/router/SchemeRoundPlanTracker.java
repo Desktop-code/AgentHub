@@ -148,7 +148,7 @@ public final class SchemeRoundPlanTracker {
      * @param depth     嵌套层级
      * @param parentKey 当前层方案路由键；根层为空
      * @param turnKey   本轮稳定键（事件序号）
-     * @param members   方案主计划成员（顺序即执行顺序）
+     * @param members   方案主计划成员（数组顺序只是名单排列，执行只看 dependsOn）
      * @param gates     闸门声明；可为空
      * @param progress  计划 / 步骤出口；可空
      * @return 跟踪器；成员为空时返回 null
@@ -165,7 +165,8 @@ public final class SchemeRoundPlanTracker {
             }
         }
         String planId = planId(maDefId, depth, parentKey, turnKey);
-        MaRoundPlan plan = new MaRoundPlan(planId, 1, List.copyOf(members), gates, MaPlanJoin.DEFAULT, null);
+        // 方案主产出的计划按依赖派工：标记随计划卡落库，刷新 / 回放仍能画多路
+        MaRoundPlan plan = new MaRoundPlan(planId, 1, List.copyOf(members), gates, MaPlanJoin.DEFAULT, null, true);
         return new SchemeRoundPlanTracker(progress, plan, 0, depth);
     }
 
@@ -227,26 +228,27 @@ public final class SchemeRoundPlanTracker {
      * @param planId  原计划 id
      * @param version 原计划版本
      * @param depth   嵌套层级
-     * @param members 完整计划成员（顺序即原计划顺序）
-     * @param gates   已锁定的闸门声明
-     * @param progress 计划 / 步骤出口
+     * @param members            完整计划成员（顺序即原计划名单顺序）
+     * @param gates              已锁定的闸门声明
+     * @param dependencyDispatch 原计划是否按依赖派工；旧等待行缺省 false
+     * @param progress           计划 / 步骤出口
      * @return 跟踪器；planId 为空或 members 为空时返回 null
      */
     public static SchemeRoundPlanTracker resumePlanned(String planId, int version, int depth,
                                                        List<MaPlanMember> members, List<MaPlanGate> gates,
-                                                       TrialProgress progress) {
+                                                       boolean dependencyDispatch, TrialProgress progress) {
         if (planId == null || planId.isBlank() || members == null || members.isEmpty()) {
             return null;
         }
         MaRoundPlan plan = new MaRoundPlan(planId.trim(), version, List.copyOf(members),
-                gates == null ? List.of() : List.copyOf(gates), MaPlanJoin.DEFAULT, null);
+                gates == null ? List.of() : List.copyOf(gates), MaPlanJoin.DEFAULT, null, dependencyDispatch);
         return new SchemeRoundPlanTracker(progress, plan, 0, depth);
     }
 
     /**
      * @return 本轮计划稳定 id
      */
-    public String planId() {
+    public synchronized String planId() {
         return plan.planId();
     }
 
@@ -280,22 +282,25 @@ public final class SchemeRoundPlanTracker {
     /**
      * @return true 表示本轮启用主及时纠错（旧方案 / 未配置恒为 false）
      */
-    public boolean maMainCorrectionOn() {
+    public synchronized boolean maMainCorrectionOn() {
         return maMainCorrection;
     }
 
     /**
      * 生成第一版计划卡：状态直接 EXECUTING，不发 PENDING（那是单 Agent 的待批准）。
      */
-    public void start() {
+    public synchronized void start() {
         List<PlanStep> steps = new ArrayList<>(plan.size());
         for (int i = 0; i < plan.size(); i++) {
             MaPlanMember member = plan.members().get(i);
+            /*
+             * 结构信息只留「角色 / 等待谁」：数组序号不是执行进度，不再写「顺序 n/m」，
+             * 计划卡按 dependsOn 画多路；单 Agent P&E 的步骤说明不走这里，外观不变。
+             */
             StringBuilder detail = new StringBuilder("角色：")
-                    .append(MaPlanMember.ROLE_GATE.equals(member.role()) ? "检查" : "执行")
-                    .append(" · 顺序 ").append(i + 1).append("/").append(plan.size());
+                    .append(MaPlanMember.ROLE_GATE.equals(member.role()) ? "检查" : "执行");
             if (!member.dependsOn().isEmpty()) {
-                detail.append(" · 等待 ").append(String.join("、", member.dependsOn()));
+                detail.append(" · 等待 ").append(waitTitlesOf(member));
             }
             if (!member.task().isBlank()) {
                 detail.append(" · ").append(member.task());
@@ -307,12 +312,28 @@ public final class SchemeRoundPlanTracker {
     }
 
     /**
+     * 把依赖 key 换成展示名，计划卡直接读「等待：谁」。
+     *
+     * @param member 当前成员
+     * @return 依赖成员展示名，按 dependsOn 顺序用、连接；找不到时回落 key
+     */
+    private String waitTitlesOf(MaPlanMember member) {
+        List<String> titles = new ArrayList<>();
+        for (String key : member.dependsOn()) {
+            MaPlanMember dependency = plan.memberAt(plan.indexOf(key));
+            String title = dependency == null ? "" : dependency.title();
+            titles.add(title.isBlank() ? key : title);
+        }
+        return String.join("、", titles);
+    }
+
+    /**
      * 某一步真正开跑：先推计划光标，再推 STEP RUNNING。
      *
      * @param localIndex intents 内的下标（0 开始）；续跑会自动加上 offset
      * @param intent     该步意图
      */
-    public void beforeStep(int localIndex, RoutedIntent intent) {
+    public synchronized void beforeStep(int localIndex, RoutedIntent intent) {
         // 续跑快照可能让「已完成成员」夹在停等成员之后：按 key 定位原计划步序号，
         // 不用队列下标硬推，计划卡的 STEP / 光标才能原位更新。
         String key = intent == null || intent.candidate() == null || intent.candidate().route() == null
@@ -335,7 +356,7 @@ public final class SchemeRoundPlanTracker {
      * @param key 成员路由键
      * @return 步序号；不在计划里返回 0
      */
-    public int beginStepAt(String key) {
+    public synchronized int beginStepAt(String key) {
         int stepIndex = plan.indexOf(key);
         if (stepIndex <= 0) {
             return 0;
@@ -372,7 +393,7 @@ public final class SchemeRoundPlanTracker {
      * @param localIndex intents 内的下标
      * @param outcome    该步结果
      */
-    public void afterStep(int localIndex, ChildOutcome outcome) {
+    public synchronized void afterStep(int localIndex, ChildOutcome outcome) {
         int stepIndex = offset + localIndex + 1;
         finishStepAt(stepIndex, outcome);
     }
@@ -384,7 +405,7 @@ public final class SchemeRoundPlanTracker {
      * @param key     成员路由键
      * @param outcome 该步结果
      */
-    public void afterStepAt(String key, ChildOutcome outcome) {
+    public synchronized void afterStepAt(String key, ChildOutcome outcome) {
         finishStepAt(plan.indexOf(key), outcome);
     }
 
@@ -414,7 +435,7 @@ public final class SchemeRoundPlanTracker {
      *
      * @param text 步骤结果短文案（进计划卡，不承载完整正文）
      */
-    public void closeAnsweredStep(String text) {
+    public synchronized void closeAnsweredStep(String text) {
         closeAnsweredStep(null, text);
     }
 
@@ -424,7 +445,7 @@ public final class SchemeRoundPlanTracker {
      * @param key  被答复成员路由键；空则退回旧的 offset 规则
      * @param text 步骤结果短文案
      */
-    public void closeAnsweredStep(String key, String text) {
+    public synchronized void closeAnsweredStep(String key, String text) {
         int stepIndex = key == null || key.isBlank() ? offset : plan.indexOf(key.trim());
         if (stepIndex <= 0) {
             stepIndex = offset;
@@ -439,7 +460,7 @@ public final class SchemeRoundPlanTracker {
     /**
      * 中途停等：保留 EXECUTING 光标，不把等待中的成员标成完成。
      */
-    public void pause() {
+    public synchronized void pause() {
         int stepIndex = lastStepIndex <= 0 ? plan.cursor().stepIndex() : lastStepIndex;
         MaPlanMember member = memberAt(stepIndex);
         if (member != null) {
@@ -454,7 +475,7 @@ public final class SchemeRoundPlanTracker {
      *
      * @param cause 失败原因（只记日志与步骤短文案，不把整段堆栈写进计划正文）
      */
-    public void fail(Throwable cause) {
+    public synchronized void fail(Throwable cause) {
         failAt(null, cause);
     }
 
@@ -471,7 +492,7 @@ public final class SchemeRoundPlanTracker {
      * @param memberKey 失败成员的路由键；空则退回最后一步
      * @param cause     失败原因；空时步骤短文案用「未完成」
      */
-    public void failAt(String memberKey, Throwable cause) {
+    public synchronized void failAt(String memberKey, Throwable cause) {
         // 执行器与拓扑可能各调一次：同一计划只收一次，避免重复 PLAN / STEP 帧
         if (failed) {
             return;
@@ -501,7 +522,7 @@ public final class SchemeRoundPlanTracker {
      * 计划卡要停在「已结束」，刷新 / 回放都不能把未跑成员显示成已完成，
      * 也不能让右栏继续显示「执行中」。
      */
-    public void cancel() {
+    public synchronized void cancel() {
         // 中断会穿过多层 catch（拓扑 + 续跑入口）：同一计划只收一次，避免重复 PLAN 帧
         if (MaPlanCursor.STATE_CANCELLED.equals(plan.cursor().state())) {
             return;
@@ -520,7 +541,7 @@ public final class SchemeRoundPlanTracker {
      *
      * @param outcomes 本轮执行结果
      */
-    public void finish(List<ChildOutcome> outcomes) {
+    public synchronized void finish(List<ChildOutcome> outcomes) {
         boolean anyFailed = outcomes != null && outcomes.stream()
                 .anyMatch(item -> !item.skipped() && item.turn() == null);
         finishCursor(anyFailed ? MaPlanCursor.STATE_FAILED : MaPlanCursor.STATE_DONE, plan.size());
@@ -529,14 +550,14 @@ public final class SchemeRoundPlanTracker {
     /**
      * @return 当前计划快照，供停等快照 / 测试读取
      */
-    public MaRoundPlan plan() {
+    public synchronized MaRoundPlan plan() {
         return plan;
     }
 
     /**
      * @return 本轮闸门声明；没有闸门时为空列表
      */
-    public List<MaPlanGate> gates() {
+    public synchronized List<MaPlanGate> gates() {
         return plan.gates();
     }
 
@@ -546,7 +567,7 @@ public final class SchemeRoundPlanTracker {
      * @param gateKey 闸门 route_key
      * @return 闸门声明；没有时 null
      */
-    public MaPlanGate gateOf(String gateKey) {
+    public synchronized MaPlanGate gateOf(String gateKey) {
         if (gateKey == null || gateKey.isBlank()) {
             return null;
         }
@@ -562,7 +583,7 @@ public final class SchemeRoundPlanTracker {
      * @param stepIndex 步序号（从 1 开始）
      * @return true 表示该步是闸门角色
      */
-    public boolean isGateStep(int stepIndex) {
+    public synchronized boolean isGateStep(int stepIndex) {
         MaPlanMember member = memberAt(stepIndex);
         return member != null && MaPlanMember.ROLE_GATE.equals(member.role());
     }
@@ -571,7 +592,7 @@ public final class SchemeRoundPlanTracker {
      * @param key 路由键
      * @return 步序号；不在计划里返回 0
      */
-    public int stepIndexOf(String key) {
+    public synchronized int stepIndexOf(String key) {
         return plan.indexOf(key);
     }
 
@@ -579,14 +600,14 @@ public final class SchemeRoundPlanTracker {
      * @param gateKey 闸门路由键
      * @return 该闸门已经发生的回修轮次；首轮为 0
      */
-    public int reworkCount(String gateKey) {
+    public synchronized int reworkCount(String gateKey) {
         return reworkRounds.getOrDefault(gateKey == null ? "" : gateKey, 0);
     }
 
     /**
      * @return 本轮所有闸门的已回修轮次快照；停等续跑时据此恢复上限计数
      */
-    public Map<String, Integer> reworkCounts() {
+    public synchronized Map<String, Integer> reworkCounts() {
         return Map.copyOf(reworkRounds);
     }
 
@@ -594,14 +615,14 @@ public final class SchemeRoundPlanTracker {
      * @param gateKey 闸门路由键
      * @return 该闸门因缺结论已经重新检查的次数；首轮为 0
      */
-    public int missingVerdictCount(String gateKey) {
+    public synchronized int missingVerdictCount(String gateKey) {
         return missingVerdictRetries.getOrDefault(gateKey == null ? "" : gateKey.trim(), 0);
     }
 
     /**
      * @return 本轮各闸门缺结论重试次数；停等续跑时据此恢复上限
      */
-    public Map<String, Integer> missingVerdictCounts() {
+    public synchronized Map<String, Integer> missingVerdictCounts() {
         return Map.copyOf(missingVerdictRetries);
     }
 
@@ -611,7 +632,7 @@ public final class SchemeRoundPlanTracker {
      * @param gateKey 闸门路由键
      * @return 累加后的次数
      */
-    public int bumpMissingVerdict(String gateKey) {
+    public synchronized int bumpMissingVerdict(String gateKey) {
         String key = gateKey == null ? "" : gateKey.trim();
         if (key.isEmpty()) {
             return 0;
@@ -676,7 +697,7 @@ public final class SchemeRoundPlanTracker {
      * @param gateKey 闸门路由键
      * @return 回修票据；闸门不存在、没有回修目标或成员不在计划里时 null
      */
-    public ReworkTicket beginRework(String gateKey) {
+    public synchronized ReworkTicket beginRework(String gateKey) {
         MaPlanGate gate = gateOf(gateKey);
         if (gate == null || gate.reworkToKey().isEmpty()) {
             return null;
@@ -700,14 +721,14 @@ public final class SchemeRoundPlanTracker {
      * @param memberKey 成员路由键
      * @return 该成员已被主及时纠错交回的次数；没有时 0
      */
-    public int mainCorrectionCount(String memberKey) {
+    public synchronized int mainCorrectionCount(String memberKey) {
         return mainRounds.getOrDefault(memberKey == null ? "" : memberKey.trim(), 0);
     }
 
     /**
      * @return 本轮各成员的主纠错次数快照；停等续跑时据此恢复上限计数
      */
-    public Map<String, Integer> mainCorrectionCounts() {
+    public synchronized Map<String, Integer> mainCorrectionCounts() {
         return Map.copyOf(mainRounds);
     }
 
@@ -743,7 +764,7 @@ public final class SchemeRoundPlanTracker {
      * @param memberKey 被交回的成员路由键
      * @return 交回票据；成员不在计划里时 null
      */
-    public MainTicket beginMainCorrection(String memberKey) {
+    public synchronized MainTicket beginMainCorrection(String memberKey) {
         String key = memberKey == null ? "" : memberKey.trim();
         int stepIndex = plan.indexOf(key);
         if (stepIndex <= 0) {

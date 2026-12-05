@@ -44,7 +44,7 @@ public class SchemePlanValidator {
     /**
      * 校验结果。
      *
-     * @param members          合法计划成员（顺序即执行顺序）；不合法时为空
+     * @param members          合法计划成员（数组顺序只是名单排列，执行顺序看 dependsOn）；不合法时为空
      * @param gateReworkTargets 闸门 key → 交回的交付者 key；不合法时为空
      * @param errors           失败原因；空表示合法
      */
@@ -139,7 +139,10 @@ public class SchemePlanValidator {
             }
             members.add(new MaPlanMember(key, RouterTexts.childLabel(candidate.agent()),
                     SchemePlanRoster.isGate(candidate) ? MaPlanMember.ROLE_GATE : MaPlanMember.ROLE_WORK,
-                    task, deps));
+                    task, deps,
+                    // 询问 / 闸门 / 委托目标一次只派一位；前端开场交接据此不把屏障和普通成员说成同时开跑
+                    SchemePlanRoster.isAskOnly(candidate) || SchemePlanRoster.isGate(candidate)
+                            || candidate.delegatedTarget()));
             indexByKey.put(lower, members.size());
         }
         if (members.isEmpty()) {
@@ -178,7 +181,7 @@ public class SchemePlanValidator {
                 errors.add("方案已显式标记闸门「" + gateKey + "」，计划里不能省略");
                 continue;
             }
-            String deliverer = nearestDeliverer(members, gateAt - 1, candidateByKey);
+            String deliverer = nearestDeliverer(members, gateAt - 1, candidateByKey, members.get(gateAt - 1));
             if (deliverer.isEmpty()) {
                 errors.add("闸门「" + gateKey + "」前没有可交回的交付者，必须安排在交付之后");
             } else {
@@ -244,15 +247,35 @@ public class SchemePlanValidator {
     }
 
     /**
-     * 闸门前最近一位可交回的交付者：非闸门、非询问型。
+     * 闸门可交回的交付者：优先取闸门 {@code dependsOn} 里的直接交付者。
+     *
+     * <p>按依赖派工后数组顺序不是执行顺序，闸门后面可能还夹着另一路的交付者；
+     * 只按「前面最近一位」找会把别的路当成回修对象。没有依赖声明的旧计划仍按原口径
+     * 向前找最近一位非闸门、非询问型成员。
      *
      * @param members          计划成员
-     * @param from             从该下标开始向前找
+     * @param from             从该下标开始向前找（旧计划兜底）
      * @param candidateByKey   候选索引（小写 key → 候选）
+     * @param gate             闸门成员
      * @return 交付者 key；没有时为空串
      */
     private static String nearestDeliverer(List<MaPlanMember> members, int from,
-                                           Map<String, Candidate> candidateByKey) {
+                                           Map<String, Candidate> candidateByKey, MaPlanMember gate) {
+        // 1) 新计划：闸门等谁就交回谁，避免回修串到另一路
+        for (String dep : gate.dependsOn()) {
+            for (int i = 0; i <= from; i++) {
+                MaPlanMember member = members.get(i);
+                if (!member.key().equalsIgnoreCase(dep)) {
+                    continue;
+                }
+                Candidate candidate = candidateByKey.get(member.key().toLowerCase(Locale.ROOT));
+                if (candidate != null && !SchemePlanRoster.isGate(candidate)
+                        && !SchemePlanRoster.isAskOnly(candidate)) {
+                    return member.key();
+                }
+            }
+        }
+        // 2) 旧计划没有依赖声明：退回「闸门前最近一位交付者」的原口径
         for (int i = from; i >= 0; i--) {
             MaPlanMember member = members.get(i);
             Candidate candidate = candidateByKey.get(member.key().toLowerCase(Locale.ROOT));
