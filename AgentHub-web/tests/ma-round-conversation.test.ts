@@ -495,6 +495,28 @@ test('三位成员各是一条署名消息，设计稿与代码不互相叠', ()
   assert.equal(members[0].card.files.length, 0, '文件不会挂到询问者消息上')
 })
 
+test('同一成员被工具/思考切开的正文拼回原文，不凭空插换行', () => {
+  const blocks: AssistantBlock[] = [
+    block({ kind: 'route', text: '路由到 游戏研发团队', participantName: '游戏研发团队', participantKind: 'scheme' }),
+    block({ kind: 'assistant', text: '由', participantName: '游戏实现' }),
+    block({
+      kind: 'tool',
+      text: 'workspaceReadFile',
+      detail: '{"path":"brief.md"}',
+      toolName: 'workspaceReadFile',
+      toolState: 'done',
+      participantName: '游戏实现'
+    }),
+    block({ kind: 'assistant', text: '谁主办', participantName: '游戏实现' })
+  ]
+  const conversation = buildMaRoundConversation({ turn: assistantTurn(blocks), plan: threeMemberPlan() })
+  assert.ok(conversation)
+  const member = conversation.messages.find((message) => message.title === '游戏实现')
+  assert.ok(member)
+  // 块之间只是被工具事件切开：正文按原文拼接，不再补 \n\n 把短句拆成多段
+  assert.equal(member.card.answer, '由谁主办')
+})
+
 test('选项回执绑在询问者那条消息上，不落到实现代码最底部', () => {
   const conversation = conversationOf()
   const ask = conversation.messages.find((message) => message.title === '询问实现语言')

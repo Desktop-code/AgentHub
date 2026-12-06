@@ -129,6 +129,7 @@ public class ModelAdapterFactory {
                 .connectTimeout(config.getConnectTimeout())
                 .requestTimeout(config.getRequestTimeout())
                 .streamIdleTimeout(config.getStreamIdleTimeout())
+                .streamIdleBeforeOutputTimeout(config.getStreamIdleBeforeOutputTimeout())
                 .build();
     }
 

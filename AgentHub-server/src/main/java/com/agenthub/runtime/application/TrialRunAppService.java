@@ -241,11 +241,15 @@ public class TrialRunAppService {
     }
 
     /**
-     * 记录带 cause 的 {@link TrialFailure}。
+     * 记录一次已映射失败的摘要。
      *
      * <p>为什么不一律当「预期内失败」静默：{@code TrialFailure} 既可能是「撞限」「未绑模型」这类
      * 正常业务拒绝，也可能是上游真正炸了才被包成人话。前者不需要栈，后者必须能查。
-     * 因此只在<b>挂了 cause</b> 时打 WARN 全栈，纯业务拒绝保持安静。
+     *
+     * <p>但完整堆栈只在起源打一次（成员执行在 {@code ReActTrialExecutor}，规划 / 单步在各自的
+     * 出站 catch）。这里不再把 {@link TrialFailure} 当 Throwable 传进去，否则 SLF4J 会把它的
+     * cause 栈再印一遍，看起来像同一失败发生了好几次。只留一行：标签、会话 / Agent、
+     * 异常类型、已有 cause 摘要。
      *
      * @param label   日志用标签，如「试跑失败」
      * @param scope   定位用 id（会话 / Agent）
@@ -257,7 +261,7 @@ public class TrialRunAppService {
             return;
         }
         log.warn("{} id={} type={} msg={} cause={}", label, scope, failure.getClass().getSimpleName(),
-                message, CauseDigest.of(failure.getCause()), failure);
+                message, CauseDigest.of(failure.getCause()));
     }
 
     /**
@@ -394,9 +398,9 @@ public class TrialRunAppService {
             logTrialFailure("试跑流失败（已映射）", sessionId, ex, ex.getMessage());
             end.fail("试跑失败");
         } catch (RuntimeException ex) {
-            // 流式路径的兜底 catch：带栈打，否则 SSE 断了以后控制台只剩一行类名
+            // 流式路径的兜底 catch：底下的模型 / 成员失败已在起源打过栈，这里只留一行摘要
             log.warn("试跑流失败 sessionId={} type={} cause={}",
-                    sessionId, ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
+                    sessionId, ex.getClass().getSimpleName(), CauseDigest.of(ex));
             end.fail("试跑失败");
         }
     }
@@ -451,7 +455,7 @@ public class TrialRunAppService {
             end.fail("运行失败");
         } catch (RuntimeException ex) {
             log.warn("运行流续作失败 sessionId={} type={} cause={}",
-                    sessionId, ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
+                    sessionId, ex.getClass().getSimpleName(), CauseDigest.of(ex));
             end.fail("运行失败");
         }
     }
@@ -604,8 +608,9 @@ public class TrialRunAppService {
             settled = true;
             return failed;
         } catch (RuntimeException ex) {
+            // 续作失败：底下的成员执行已打过完整堆栈，这里只补一行定位摘要
             log.warn("续作失败 sessionId={} type={} cause={}",
-                    sessionId, ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
+                    sessionId, ex.getClass().getSimpleName(), CauseDigest.of(ex));
             obs.finishError(trace, "运行失败", null, ex);
             MessageResp failed = fail(session, written, "运行失败", label);
             settled = true;
@@ -752,7 +757,7 @@ public class TrialRunAppService {
             throw ex;
         } catch (RuntimeException ex) {
             log.warn("方案点选续跑异常 sessionId={} type={} cause={}",
-                    sessionId, ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
+                    sessionId, ex.getClass().getSimpleName(), CauseDigest.of(ex));
             obs.finishError(trace, "运行失败", null, ex);
             throw ex;
         } finally {
@@ -1047,7 +1052,7 @@ public class TrialRunAppService {
             return turn;
         } catch (RuntimeException ex) {
             log.warn("续作执行失败 agentId={} type={} cause={}",
-                    agent.getId(), ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
+                    agent.getId(), ex.getClass().getSimpleName(), CauseDigest.of(ex));
             if (trace != null) {
                 SpanClose agentErr = new SpanClose();
                 agentErr.setStatus(ObsStatus.ERROR);
@@ -1119,9 +1124,9 @@ public class TrialRunAppService {
             settled = true;
             return failed;
         } catch (RuntimeException ex) {
-            // 批准续跑失败：带栈 + 脱敏 cause，便于区分「模型出站失败」与「装配缺失」
+            // 批准续跑失败：完整堆栈已由计划执行层打过，这里只留一行摘要
             log.warn("批准计划后执行失败 sessionId={} type={} cause={}",
-                    sessionId, ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
+                    sessionId, ex.getClass().getSimpleName(), CauseDigest.of(ex));
             obs.finishError(trace, "试跑失败", null, ex);
             MessageResp failed = fail(session, written, "试跑失败", pending.userText(), false);
             settled = true;
@@ -1601,9 +1606,9 @@ public class TrialRunAppService {
             settled = true;
             return failed;
         } catch (RuntimeException ex) {
-            // 同步路径兜底 catch：带栈打，保证「再传图失败」时控制台有完整栈
+            // 同步路径兜底 catch：起源已打过完整堆栈，这里只补一行摘要，保证控制台能定位
             log.warn("试跑失败 sessionId={} type={} cause={}",
-                    sessionId, ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
+                    sessionId, ex.getClass().getSimpleName(), CauseDigest.of(ex));
             obs.finishError(trace, "试跑失败", null, ex);
             MessageResp failed = fail(session, written, "试跑失败", titleSeed);
             settled = true;
@@ -1807,9 +1812,9 @@ public class TrialRunAppService {
             memory.afterAssistant(session, turn.getAssistantText());
             return turn;
         } catch (RuntimeException ex) {
-            // AGENT 根步骤失败：先打全栈，再带脱敏 cause 关 span，页面与日志两侧都能定位
+            // AGENT 根步骤失败：完整堆栈已在起源打过，这里只留一行并带脱敏 cause 关 span
             log.warn("Agent 执行失败 agentId={} type={} cause={}",
-                    agent.getId(), ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
+                    agent.getId(), ex.getClass().getSimpleName(), CauseDigest.of(ex));
             if (trace != null) {
                 SpanClose agentErr = new SpanClose();
                 agentErr.setStatus(ObsStatus.ERROR);
@@ -1967,8 +1972,9 @@ public class TrialRunAppService {
             planned = planRunner.plan(agent, content, modelUser, session.getUserId(), session.getId(), recorder);
         } catch (RuntimeException ex) {
             // 规划失败也要把已产生的帧写掉，否则时间线上看不到「为什么没有计划」
+            // 规划出站失败已在 ReAct 层打过完整堆栈，这里只留一行摘要
             log.warn("计划阶段失败 sessionId={} type={} cause={}",
-                    session.getId(), ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
+                    session.getId(), ex.getClass().getSimpleName(), CauseDigest.of(ex));
             timeline.appendPlanFrames(session.getId(), seq, recorder.drain(), written);
             throw ex;
         }
@@ -2008,8 +2014,9 @@ public class TrialRunAppService {
             executed = planRunner.execute(agent, pending, recorder);
         } catch (RuntimeException ex) {
             // 失败也要落计划/步骤帧：时间线要能看出「执行到第几步、失败在哪」
+            // 步骤失败已在起源打过完整堆栈，这里只留一行摘要
             log.warn("计划执行阶段失败 sessionId={} type={} cause={}",
-                    session.getId(), ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
+                    session.getId(), ex.getClass().getSimpleName(), CauseDigest.of(ex));
             timeline.appendPlanFrames(session.getId(), seq, recorder.drain(), written);
             throw ex;
         }

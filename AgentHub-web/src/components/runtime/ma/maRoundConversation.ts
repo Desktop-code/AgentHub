@@ -767,8 +767,10 @@ function cardOf(
     closed: status === 'done' ? 'done' : status === 'error' ? 'failed' : status === 'cancelled' ? 'aborted' : undefined,
     lines: [],
     steps,
-    // 正文保持完整：选项回执由卡内的 ChoiceChips 接在正文下面，不把问句从正文里抠走
-    answer: bucket.answers.join('\n\n'),
+    // 正文保持完整：选项回执由卡内的 ChoiceChips 接在正文下面，不把问句从正文里抠走。
+    // 分段按原文直接拼接：模型/工具交替只切开事件块，并没有在正文里换行，
+    // 这里再加 \n\n 会凭空把一句话拆成多段（中栏窄时就是一行几个字）。
+    answer: bucket.answers.join(''),
     conclusion: bucket.conclusion,
     // 选项挂在询问者自己的卡上：点选 / 回执都随这条消息原位收口，不落到整轮最底部
     choice: bucket.choice,
@@ -1766,8 +1768,9 @@ export function buildMaRoundConversation(input: MaRoundConversationInput): MaRou
       continue
     }
     if (block.kind === 'assistant') {
-      const text = (block.text || '').trim()
-      if (text) {
+      // 保留分段原文（含自身的换行/空格）：拼接后还原模型实际输出，不在这里造换行
+      const text = block.text || ''
+      if (text.trim()) {
         bucket.answers.push(text)
         bucket.started = true
         lastVisit = bucket

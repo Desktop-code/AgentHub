@@ -150,9 +150,9 @@ public class PlanTrialExecutor {
             }
             return new PlannedTurn(planId, steps, state, plan, modelUser);
         } catch (RuntimeException ex) {
-            // 规划失败要能定位到具体出站：带 Throwable 打全栈，并在 PLAN 步骤写脱敏 cause
+            // 规划出站失败已在 ReAct 层打过完整堆栈；这里只补 PLAN 步骤的脱敏 cause 与一行摘要
             log.warn("计划生成失败 agentId={} type={} cause={}",
-                    agent.getId(), ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
+                    agent.getId(), ex.getClass().getSimpleName(), CauseDigest.of(ex));
             if (trace != null) {
                 SpanClose err = new SpanClose();
                 err.setStatus(ObsStatus.ERROR);
@@ -260,9 +260,9 @@ public class PlanTrialExecutor {
             }
             throw ex;
         } catch (RuntimeException ex) {
-            // 计划整体失败：带栈，并在根 AGENT 上写脱敏 cause
+            // 计划整体失败：步骤 / 子成员已在起源打过完整堆栈；这里只留一行摘要并在根 AGENT 写脱敏 cause
             log.warn("计划执行失败 planId={} type={} cause={}",
-                    pending.planId(), ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
+                    pending.planId(), ex.getClass().getSimpleName(), CauseDigest.of(ex));
             pushPlan(progress, new PlanView(pending.planId(), PlanState.FAILED, List.of()));
             if (trace != null) {
                 closeSpan(trace, rootSpan, ObsStatus.ERROR, ex.getMessage(), ex.getMessage(), ex);
@@ -328,10 +328,10 @@ public class PlanTrialExecutor {
                     throw ex;
                 }
             } catch (RuntimeException ex) {
-                // 单步失败可能是工具出站或模型出站：带栈，并在 STEP 上写脱敏 cause
+                // 单步执行失败已在成员 / 出站起源打过完整堆栈；这里只留一行摘要，并在 STEP 写脱敏 cause
                 log.warn("计划步骤失败 sessionId={} seq={} attempt={} type={} cause={}",
                         pending.sessionId(), step.seq(), attempt, ex.getClass().getSimpleName(),
-                        CauseDigest.of(ex), ex);
+                        CauseDigest.of(ex));
                 last = ex;
                 if (trace != null) {
                     closeSpan(trace, stepSpan, ObsStatus.ERROR, ex.getMessage(), ex.getMessage(), ex);

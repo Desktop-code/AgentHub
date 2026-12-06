@@ -208,8 +208,9 @@ public final class CompeteTopology {
             List<String> lines = segments.stream().map(RouteSegment::routeLine).toList();
             return new RoutedTurn(String.join("；", lines), null, segments, notices, turn, null);
         } catch (RuntimeException ex) {
+            // 子成员 / 评委出站失败已在起源打过完整堆栈，这里只留一行摘要并收口路由卡
             log.warn("竞争选优执行失败 parentId={} type={} cause={}",
-                    rootId, ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
+                    rootId, ex.getClass().getSimpleName(), CauseDigest.of(ex));
             route.error("竞争选优失败", ex);
             throw ex;
         } finally {
@@ -282,11 +283,12 @@ public final class CompeteTopology {
             if (LimitHitReasons.TIMEOUT.equals(ex.getFinishReason())) {
                 throw ex;
             }
-            log.warn("竞争选优评委调用失败 sessionId={} err={}", sessionId, ex.getMessage(), ex);
+            log.warn("竞争选优评委调用失败 sessionId={} type={} cause={}", sessionId,
+                    ex.getClass().getSimpleName(), CauseDigest.of(ex));
             return degradeToFirst(first, "评选模型调用失败，已按「首个成功子」出终答");
         } catch (RuntimeException ex) {
             log.warn("竞争选优评委调用异常 sessionId={} type={} cause={}",
-                    sessionId, ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
+                    sessionId, ex.getClass().getSimpleName(), CauseDigest.of(ex));
             return degradeToFirst(first, "评选模型调用异常，已按「首个成功子」出终答");
         } finally {
             if (trace != null) {

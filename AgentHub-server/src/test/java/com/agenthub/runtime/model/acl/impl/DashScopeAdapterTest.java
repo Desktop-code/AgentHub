@@ -276,6 +276,37 @@ class DashScopeAdapterTest extends AclAdapterTestSupport {
         assertSingleDoneAtEnd(events);
     }
 
+    /**
+     * 两档空闲超时：只吐了 reasoning_content、正文还没开始时，长空档要按宽松档兜住，
+     * 不能被正文档提前切断（灵积推理模型的 thinking 阶段）。
+     */
+    @Test
+    @DisplayName("未出正文（reasoning_content）时空档按宽松档兜住")
+    void thinkingGapUsesLooseIdleTier() {
+        // 只推一帧思考，随后卡住 1.5s：没有正文，只能等满宽松档
+        respondStalling(NATIVE_PATH, dataFrame(thinkingFrame("想很久")), 1500);
+
+        AdapterEndpointConfig config = AdapterEndpointConfig.builder()
+                .providerName("dashscope")
+                .baseUrl(baseUrl)
+                .apiKey(FAKE_KEY)
+                .modelName("test-model")
+                .streamIdleTimeout(Duration.ofMillis(200))
+                .streamIdleBeforeOutputTimeout(Duration.ofMillis(800))
+                .build();
+
+        long startedAt = System.nanoTime();
+        List<UnifiedStreamEvent> events = new DashScopeAdapter(config, client(), JSON)
+                .chatStream(minimalRequest()).collectList().block(Duration.ofSeconds(10));
+        long elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L;
+
+        assertNotNull(events);
+        assertTrue(elapsedMs >= 700L, "应按宽松档 800ms 切断，实际 " + elapsedMs + "ms");
+        assertEquals("想很久", concatContent(events, UnifiedStreamEventType.THINKING_DELTA),
+                "已流出的思考必须保留");
+        assertEquals(UnifiedFinishReason.TIMEOUT, assertSingleDoneAtEnd(events).getFinishReason());
+    }
+
     // ---------- 以下为测试辅助 ----------
 
     /**
@@ -324,6 +355,17 @@ class DashScopeAdapterTest extends AclAdapterTestSupport {
         String contentField = content == null ? "" : ",\"content\":\"" + escape(content) + "\"";
         return "{\"output\":{\"choices\":[{\"message\":{\"role\":\"assistant\"" + contentField
                 + "},\"finish_reason\":" + finish + "}]}}";
+    }
+
+    /**
+     * 构造一帧只带思考的原生流式响应。
+     *
+     * @param thinking 思考片段
+     * @return 帧 JSON（不含 data: 前缀）
+     */
+    private static String thinkingFrame(String thinking) {
+        return "{\"output\":{\"choices\":[{\"message\":{\"role\":\"assistant\",\"reasoning_content\":\""
+                + escape(thinking) + "\"},\"finish_reason\":\"null\"}]}}";
     }
 
     /**

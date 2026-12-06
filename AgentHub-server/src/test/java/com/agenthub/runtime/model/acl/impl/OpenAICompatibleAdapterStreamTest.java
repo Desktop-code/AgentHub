@@ -6,12 +6,16 @@ import com.agenthub.runtime.model.acl.UnifiedMessage;
 import com.agenthub.runtime.model.acl.UnifiedStreamEvent;
 import com.agenthub.runtime.model.acl.UnifiedStreamEventType;
 import com.agenthub.runtime.model.acl.UnifiedToolCall;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
 import org.springframework.web.reactive.function.client.WebClient;
 
 import java.io.IOException;
@@ -298,6 +302,152 @@ class OpenAICompatibleAdapterStreamTest {
         assertEquals("中文测试", text);
     }
 
+    /**
+     * 两档空闲超时的代码默认值：还没出正文 180s，已经出正文 60s。
+     * 这是纯默认值约定（无配置页、无开关），改默认值必须先改这里。
+     */
+    @Test
+    @DisplayName("空闲超时默认值：未出正文 180s、已出正文 60s")
+    void idleTimeoutDefaultsAreTwoTier() {
+        AdapterEndpointConfig endpoint = AdapterEndpointConfig.builder()
+                .baseUrl(baseUrl)
+                .apiKey("sk-test-not-real")
+                .modelName("test-model")
+                .build();
+        assertEquals(java.time.Duration.ofSeconds(180), endpoint.getStreamIdleBeforeOutputTimeout(),
+                "未出正文的宽松档默认 180s");
+        assertEquals(java.time.Duration.ofSeconds(60), endpoint.getStreamIdleTimeout(),
+                "已出正文的收紧档仍是 60s");
+
+        OpenAICompatibleConfig compatible = OpenAICompatibleConfig.builder()
+                .baseUrl(baseUrl)
+                .apiKey("sk-test-not-real")
+                .modelName("test-model")
+                .build();
+        assertEquals(java.time.Duration.ofSeconds(180), compatible.getStreamIdleBeforeOutputTimeout());
+        assertEquals(java.time.Duration.ofSeconds(60), compatible.getStreamIdleTimeout());
+    }
+
+    /**
+     * 本变更的主场景：思考已经写出来、正文还没开始，空档长于收紧档但短于宽松档时不能切断。
+     */
+    @Test
+    @DisplayName("未出正文时思考空档长于正文档、短于宽松档，不判超时")
+    void thinkingGapUnderLooseTierKeepsStreamAlive() {
+        respondWith(out -> {
+            writeTo(out, "data: " + thinking("想了一会儿") + "\n\n");
+            // 空档 600ms：大于正文档 300ms，小于宽松档 1200ms；若仍按单档 300ms 会误判
+            sleepQuietly(600);
+            writeTo(out, "data: " + content("正文") + "\n\n");
+            writeTo(out, finishChunk("stop"));
+            writeTo(out, "data: [DONE]\n\n");
+        });
+
+        List<UnifiedStreamEvent> events = collect(adapter(
+                java.time.Duration.ofMillis(300), java.time.Duration.ofMillis(1200)));
+
+        assertFalse(hasError(events), "思考阶段的空档不应被判成超时");
+        assertEquals("正文", concatOf(events, UnifiedStreamEventType.MESSAGE_DELTA));
+        assertEquals(UnifiedStreamEventType.DONE, lastType(events));
+        assertEquals(UnifiedFinishReason.STOP, events.get(events.size() - 1).getFinishReason());
+    }
+
+    /**
+     * 没有结束信号的静默仍然是真超时，只是要等满宽松档：正文一个字都没出，
+     * 不能被当成「已经在写正文」提前切断。
+     */
+    @Test
+    @DisplayName("未出正文时空档达到宽松档才超时，日志 timeoutMs 为该档")
+    void thinkingGapReachingLooseTierTimesOut() {
+        respondWith(out -> {
+            writeTo(out, "data: " + thinking("想很久") + "\n\n");
+            // 之后一个字节都不再写：只有宽松档能兜住，收紧档会提前切断
+            sleepQuietly(2500);
+        });
+
+        ListAppender<ILoggingEvent> appender = attachIdleLogAppender();
+        try {
+            long startedAt = System.nanoTime();
+            List<UnifiedStreamEvent> events = collect(adapter(
+                    java.time.Duration.ofMillis(200), java.time.Duration.ofMillis(800)));
+            long elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L;
+
+            assertTrue(elapsedMs >= 700L, "应按宽松档 800ms 切断，实际 " + elapsedMs + "ms");
+            assertTrue(hasError(events), "没有结束信号的静默仍要判超时");
+            assertEquals("模型流式响应超时", errorText(events), "用户可见文案保持不变");
+            assertEquals(UnifiedFinishReason.TIMEOUT, events.get(events.size() - 1).getFinishReason());
+
+            String log = lastIdleTimeoutLog(appender);
+            assertTrue(log.contains("timeoutMs=800"), "日志应写宽松档：" + log);
+            assertTrue(log.contains("lastFrame=thinking"), "思考阶段停在 thinking：" + log);
+            assertTrue(log.contains("outputChars=0"), "正文还没开始：" + log);
+            assertTrue(log.contains("thinkingChars=3"), "已流出的思考字数要保留：" + log);
+            assertTrue(log.contains("completed=false"), log);
+            assertTrue(log.contains("doneSeen=false"), log);
+        } finally {
+            detachIdleLogAppender(appender);
+        }
+    }
+
+    /**
+     * 正文已经开始：空档必须按收紧档切断，不能再等宽松档；
+     * 日志里的 timeoutMs 也要写成收紧档，便于和「还没出正文」区分。
+     */
+    @Test
+    @DisplayName("出正文后空档按正文档超时，不再等宽松档")
+    void contentGapTimesOutAtTightTier() {
+        respondWith(out -> {
+            writeTo(out, "data: " + content("开头") + "\n\n");
+            sleepQuietly(2500);
+        });
+
+        ListAppender<ILoggingEvent> appender = attachIdleLogAppender();
+        try {
+            long startedAt = System.nanoTime();
+            List<UnifiedStreamEvent> events = collect(adapter(
+                    java.time.Duration.ofMillis(200), java.time.Duration.ofMillis(1500)));
+            long elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L;
+
+            assertTrue(elapsedMs < 1400L, "已出正文必须收紧，不能等宽松档 1500ms，实际 " + elapsedMs + "ms");
+            assertTrue(hasError(events), "出正文后长时间静默仍是超时");
+            assertEquals(UnifiedFinishReason.TIMEOUT, events.get(events.size() - 1).getFinishReason());
+            assertEquals("开头", concatOf(events, UnifiedStreamEventType.MESSAGE_DELTA),
+                    "超时前已到达的正文必须保留");
+
+            String log = lastIdleTimeoutLog(appender);
+            assertTrue(log.contains("timeoutMs=200"), "日志应写收紧档：" + log);
+            assertTrue(log.contains("outputChars=2"), "正文已开始：" + log);
+        } finally {
+            detachIdleLogAppender(appender);
+        }
+    }
+
+    /**
+     * 心跳 / keep-alive 注释帧不产出业务事件，但仍然是字节，必须重置当前档的计时。
+     */
+    @Test
+    @DisplayName("心跳 keep-alive 注释帧仍重置当前档计时")
+    void heartbeatCommentsResetIdleTimerBeforeOutput() {
+        respondWith(out -> {
+            writeTo(out, "data: " + thinking("先想想") + "\n\n");
+            // 每 100ms 一条注释，累计 600ms 已超过宽松档 400ms；若注释不重置计时就会误判超时
+            for (int i = 0; i < 6; i++) {
+                sleepQuietly(100);
+                writeTo(out, ": keep-alive\n\n");
+            }
+            writeTo(out, "data: " + content("正文") + "\n\n");
+            writeTo(out, finishChunk("stop"));
+            writeTo(out, "data: [DONE]\n\n");
+        });
+
+        List<UnifiedStreamEvent> events = collect(adapter(
+                java.time.Duration.ofMillis(150), java.time.Duration.ofMillis(400)));
+
+        assertFalse(hasError(events), "心跳注释应重置空闲计时");
+        assertEquals("正文", concatOf(events, UnifiedStreamEventType.MESSAGE_DELTA));
+        assertEquals(UnifiedStreamEventType.DONE, lastType(events));
+    }
+
     // ---------- 以下为测试辅助 ----------
 
     /**
@@ -312,22 +462,35 @@ class OpenAICompatibleAdapterStreamTest {
      * 组装一个完整的 Adapter，指向本地假上游。
      */
     private OpenAICompatibleAdapter adapter() {
-        return adapter(java.time.Duration.ofSeconds(5));
+        return adapter(java.time.Duration.ofSeconds(5), java.time.Duration.ofSeconds(5));
     }
 
     /**
-     * 按指定空闲阈值组装 Adapter，供「结束帧已到但连接不关」的用例缩短等待。
+     * 按同一个空闲阈值组装 Adapter，供「结束帧已到但连接不关」这类只看切断与否的用例沿用。
      *
-     * @param idleTimeout 两帧之间的空闲阈值
+     * @param idleTimeout 两档共用的空闲阈值
      * @return 指向本地假上游的 Adapter
      */
     private OpenAICompatibleAdapter adapter(java.time.Duration idleTimeout) {
+        return adapter(idleTimeout, idleTimeout);
+    }
+
+    /**
+     * 按两档空闲阈值组装 Adapter。
+     *
+     * @param bodyIdleTimeout         已出正文后的空闲阈值
+     * @param beforeOutputIdleTimeout 还没出正文时的空闲阈值
+     * @return 指向本地假上游的 Adapter
+     */
+    private OpenAICompatibleAdapter adapter(java.time.Duration bodyIdleTimeout,
+                                            java.time.Duration beforeOutputIdleTimeout) {
         OpenAICompatibleConfig config = OpenAICompatibleConfig.builder()
                 .providerName("test")
                 .baseUrl(baseUrl)
                 .apiKey("sk-test-not-real")
                 .modelName("test-model")
-                .streamIdleTimeout(idleTimeout)
+                .streamIdleTimeout(bodyIdleTimeout)
+                .streamIdleBeforeOutputTimeout(beforeOutputIdleTimeout)
                 .build();
         WebClient client = WebClient.builder().baseUrl(baseUrl).build();
         return new OpenAICompatibleAdapter(config, client, JSON);
@@ -440,5 +603,126 @@ class OpenAICompatibleAdapterStreamTest {
         } catch (Exception ex) {
             return false;
         }
+    }
+
+    /**
+     * 注册一个「按脚本分多次写、中间可停顿」的 SSE 响应，用于验证空闲超时的分档与心跳重置。
+     * 脚本跑完即关闭连接；脚本里自行 Thread.sleep 模拟上游卡住。
+     *
+     * @param script 写响应体的脚本
+     */
+    private void respondWith(Consumer<OutputStream> script) {
+        server.createContext("/chat/completions", exchange -> {
+            exchange.getResponseHeaders().add("Content-Type", "text/event-stream");
+            exchange.sendResponseHeaders(200, 0);
+            try (OutputStream out = exchange.getResponseBody()) {
+                script.accept(out);
+            } catch (IOException ex) {
+                throw new java.io.UncheckedIOException(ex);
+            }
+        });
+    }
+
+    /**
+     * 写一段 SSE 文本并立即 flush，确保客户端能把它当成独立字节块收到。
+     *
+     * @param out  响应体
+     * @param text SSE 文本
+     */
+    private static void writeTo(OutputStream out, String text) {
+        try {
+            out.write(text.getBytes(StandardCharsets.UTF_8));
+            out.flush();
+        } catch (IOException ex) {
+            throw new java.io.UncheckedIOException(ex);
+        }
+    }
+
+    /**
+     * 在假上游脚本里睡眠，模拟两帧之间的空档。
+     *
+     * @param millis 睡眠毫秒数
+     */
+    private static void sleepQuietly(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * @return 思考增量帧的 data 内容（DeepSeek 风格 reasoning_content）
+     */
+    private static String thinking(String text) {
+        return "{\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"" + text + "\"}}]}";
+    }
+
+    /**
+     * @return 是否出现过 error 事件
+     */
+    private static boolean hasError(List<UnifiedStreamEvent> events) {
+        return events.stream().anyMatch(e -> e.getType() == UnifiedStreamEventType.ERROR);
+    }
+
+    /**
+     * @return 首条 error 事件的用户可见文案；没有 error 时返回空串
+     */
+    private static String errorText(List<UnifiedStreamEvent> events) {
+        return events.stream()
+                .filter(e -> e.getType() == UnifiedStreamEventType.ERROR)
+                .map(UnifiedStreamEvent::getContent)
+                .findFirst()
+                .orElse("");
+    }
+
+    /**
+     * @return 指定类型事件的 content 拼接结果
+     */
+    private static String concatOf(List<UnifiedStreamEvent> events, UnifiedStreamEventType type) {
+        return events.stream()
+                .filter(e -> e.getType() == type)
+                .map(UnifiedStreamEvent::getContent)
+                .filter(java.util.Objects::nonNull)
+                .reduce("", String::concat);
+    }
+
+    /**
+     * 给 {@link StreamAssembler} 挂一个本用例内有效的日志收集器，用来断言空闲超时日志里的档位字段。
+     *
+     * @return 已启动的收集器；用完必须 detach
+     */
+    private static ListAppender<ILoggingEvent> attachIdleLogAppender() {
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        assemblerLogger().addAppender(appender);
+        return appender;
+    }
+
+    /**
+     * 摘掉日志收集器，避免污染其它用例。
+     *
+     * @param appender 待摘除的收集器
+     */
+    private static void detachIdleLogAppender(ListAppender<ILoggingEvent> appender) {
+        assemblerLogger().detachAppender(appender);
+    }
+
+    /**
+     * @return 最后一条空闲超时日志文本；没有则返回空串
+     */
+    private static String lastIdleTimeoutLog(ListAppender<ILoggingEvent> appender) {
+        return appender.list.stream()
+                .map(ILoggingEvent::getFormattedMessage)
+                .filter(message -> message.contains("模型流式空闲超时"))
+                .reduce((first, second) -> second)
+                .orElse("");
+    }
+
+    /**
+     * @return 流式装配器的 logback logger（测试 classpath 下 SLF4J 绑定为 logback）
+     */
+    private static Logger assemblerLogger() {
+        return (Logger) LoggerFactory.getLogger(StreamAssembler.class);
     }
 }

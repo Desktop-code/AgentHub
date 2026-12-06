@@ -165,13 +165,13 @@ public final class CriticLoopTopology {
                         throw ex;
                     }
                     log.warn("评审环评审失败 parentId={} round={} type={} cause={}",
-                            rootId, round, ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
+                            rootId, round, ex.getClass().getSimpleName(), CauseDigest.of(ex));
                     degradeNote = "评审未完成，已返回执行稿";
                     segments.add(new RouteSegment(reviewLine + " · 未完成", null, null));
                     break;
                 } catch (RuntimeException ex) {
                     log.warn("评审环评审异常 parentId={} round={} type={} cause={}",
-                            rootId, round, ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
+                            rootId, round, ex.getClass().getSimpleName(), CauseDigest.of(ex));
                     degradeNote = "评审未完成，已返回执行稿";
                     segments.add(new RouteSegment(reviewLine + " · 未完成", null, null));
                     break;
@@ -205,13 +205,13 @@ public final class CriticLoopTopology {
                         throw ex;
                     }
                     log.warn("评审环回修失败 parentId={} round={} type={} cause={}",
-                            rootId, round, ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
+                            rootId, round, ex.getClass().getSimpleName(), CauseDigest.of(ex));
                     degradeNote = "回修未完成，已返回上一版执行稿";
                     segments.add(new RouteSegment(reviseLine + " · 未完成", null, null));
                     break;
                 } catch (RuntimeException ex) {
                     log.warn("评审环回修异常 parentId={} round={} type={} cause={}",
-                            rootId, round, ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
+                            rootId, round, ex.getClass().getSimpleName(), CauseDigest.of(ex));
                     degradeNote = "回修未完成，已返回上一版执行稿";
                     segments.add(new RouteSegment(reviseLine + " · 未完成", null, null));
                     break;
@@ -251,7 +251,7 @@ public final class CriticLoopTopology {
             return new RoutedTurn(summary, null, segments, notices, turn, null);
         } catch (RuntimeException ex) {
             log.warn("评审环执行失败 parentId={} type={} cause={}",
-                    rootId, ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
+                    rootId, ex.getClass().getSimpleName(), CauseDigest.of(ex));
             route.error("评审环失败", ex);
             throw ex;
         } finally {

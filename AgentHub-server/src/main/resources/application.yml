@@ -199,8 +199,8 @@ agenthub:
       # 幂等记录在 Redis 的存活秒数；过期后回落 DB 判定
       ttl-sec: ${AGENTHUB_RUN_IDEMPOTENCY_TTL_SEC:1800}
       # RUNNING 陈旧窗口（秒）：进程崩溃后同键可接管，避免键被永久占死。
-      # 必须大于平台单轮墙钟硬顶（limits.timeout-ms.max，默认 300 秒）
-      stale-sec: ${AGENTHUB_RUN_IDEMPOTENCY_STALE_SEC:600}
+      # 必须大于平台单轮墙钟硬顶（limits.timeout-ms.max，默认 1200 秒 = 20 分钟）
+      stale-sec: ${AGENTHUB_RUN_IDEMPOTENCY_STALE_SEC:1800}
     # 试跑 SSE 出站。正文增量（assistant / reasoning）按「时间窗 + 单帧字节」双上限合批，
     # 只改帧数，不改事件名 / 字段 / 顺序；控制帧（phase / route / tool / plan / step / done…）
     # 写出前会先 flush，收尾与取消路径也强制 flush，不丢尾字。
@@ -218,14 +218,14 @@ agenthub:
     # 平台硬顶 + 默认。Agent 列可空覆盖；空=跟 default；保存必须 ≤ max；生效 min(覆盖或default, max)
     limits:
       timeout-ms:
-        default: 120000
-        max: 300000
+        default: 600000
+        max: 1200000
       max-rounds:
-        default: 8
+        default: 16
         max: 32
       tool-timeout-ms:
-        default: 30000
-        max: 120000
+        default: 120000
+        max: 300000
       tool-max-retries:
         default: 0
         max: 3

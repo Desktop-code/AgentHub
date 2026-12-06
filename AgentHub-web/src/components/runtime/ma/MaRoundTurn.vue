@@ -406,8 +406,9 @@ function fileCardOf(file: MaRoundArtifact): TrialFileView {
   color: #1f2937;
   font-size: 14px;
   line-height: 1.6;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
+  white-space: normal;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 
 .ma-closing-name {
@@ -514,10 +515,13 @@ function fileCardOf(file: MaRoundArtifact): TrialFileView {
  * MA 成员正文的块级排版兜底：模型常把长表格塞进正文，表格按卡片宽度固定列宽并允许
  * 单元格换行，展开全文时也不在卡片底部撑出横向滚动条。只作用于 MA 这条消息，
  * 单 Agent / 工作流的表格样式保持原样。
+ * 正文本身按正常中文断行：overflow-wrap:anywhere 会改变最小内容宽度，
+ * 在窄栏 / flex 容器里把一句话拆成一行几个字；长 token 交给 break-word。
  */
 .ma-round-message :deep(.md.answer) {
   max-width: 100%;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 
 .ma-round-message :deep(.md.answer .md-table) {
