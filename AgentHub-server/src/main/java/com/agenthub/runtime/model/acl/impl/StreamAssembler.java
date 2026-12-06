@@ -23,6 +23,8 @@ import java.util.concurrent.atomic.AtomicLong;
  * 2. 上游缺结束标识直接断流 → 同上，结束原因按已观察到的状态推导；
  * 3. 上游报错（非 2xx / 解析崩溃）→ 先补 completed，再 error，再 done；
  * 4. 读空闲超时 → 未收到结束信号时 error(TIMEOUT) + done(TIMEOUT)；
+ *    空闲阈值按 {@link StreamIdleBudget} 分两档（未出正文宽松 / 已出正文收紧），
+ *    由装配器在首个可见正文增量处切换，切换只发生在同一条 SSE 请求内；
  *    若上游已给出 finish_reason / message_stop / [DONE]，只是连接不收尾，则按正常完成补 completed + done；
  * 5. 客户端取消 → 下游已无接收方，无法投递事件，只能标记并让 Reactor 释放上游连接。
  * 线程约束：无状态；所有可变状态都在 {@link #assemble} 的单次订阅闭包内新建。
@@ -35,25 +37,17 @@ final class StreamAssembler {
     }
 
     /**
-     * 组装带 done 兜底的统一事件流（不参与排查日志的供应商标签）。
-     *
-     * @param body          上游字节流（已带上请求、超时与非 2xx 映射）
-     * @param decoderFactory 每次订阅新建解码器；用于隔离多路复用 Adapter 实例上的流内状态
-     * @return 事件流；正常与异常路径末尾都有且仅有一个 done
-     */
-    static Flux<UnifiedStreamEvent> assemble(Flux<DataBuffer> body, DecoderFactory decoderFactory) {
-        return assemble(body, decoderFactory, "unknown");
-    }
-
-    /**
      * 组装带 done 兜底的统一事件流。
      *
-     * @param body          上游字节流（已带上请求、超时与非 2xx 映射）
+     * @param body          上游字节流（已带上请求与非 2xx 映射）；空闲超时由调用方按
+     *                      {@link StreamIdleBudget} 的两档阈值施加在这条字节流上
      * @param decoderFactory 每次订阅新建解码器；用于隔离多路复用 Adapter 实例上的流内状态
      * @param streamLabel   排查日志用的「供应商/模型」短标签，不得包含 Key 或请求头
+     * @param idleBudget    本次订阅的空闲预算；装配器在看到首个可见正文增量时把它切到收紧档
      * @return 事件流；正常与异常路径末尾都有且仅有一个 done
      */
-    static Flux<UnifiedStreamEvent> assemble(Flux<DataBuffer> body, DecoderFactory decoderFactory, String streamLabel) {
+    static Flux<UnifiedStreamEvent> assemble(Flux<DataBuffer> body, DecoderFactory decoderFactory,
+                                             String streamLabel, StreamIdleBudget idleBudget) {
         return Flux.defer(() -> {
             VendorStreamDecoder decoder = decoderFactory.create();
             // done 只允许发一次：正常收尾与异常收尾竞争，用 CAS 决定归属
@@ -99,7 +93,12 @@ final class StreamAssembler {
                     // 只累计「已输出长度」，供超时日志判断停在了正文还是思考阶段
                     .doOnNext(event -> {
                         if (event.getType() == UnifiedStreamEventType.MESSAGE_DELTA) {
-                            outputChars.addAndGet(lengthOf(event.getContent()));
+                            long outputDelta = lengthOf(event.getContent());
+                            outputChars.addAndGet(outputDelta);
+                            // 可见正文一开始，本次请求的空闲时限就从宽松档收紧；空增量不算开始
+                            if (outputDelta > 0) {
+                                idleBudget.markOutputStarted();
+                            }
                         } else if (event.getType() == UnifiedStreamEventType.THINKING_DELTA) {
                             thinkingChars.addAndGet(lengthOf(event.getContent()));
                         }
@@ -156,7 +155,7 @@ final class StreamAssembler {
      * 还是结束信号其实已到却被误判；这也是本次手测最难定性的原因。
      *
      * @param streamLabel    供应商/模型短标签
-     * @param error          空闲超时异常，携带阈值
+     * @param error          空闲超时异常，携带实际生效的那一档阈值（未出正文 180s / 已出正文 60s）
      * @param decoder        当前解码器，用于读取最后一帧短类型与 completed 状态
      * @param completed      是否已收到可识别的结束信号（finish_reason / message_stop / [DONE]）
      * @param doneSeen       是否收到过 [DONE]

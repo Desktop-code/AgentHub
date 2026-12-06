@@ -10,6 +10,7 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.web.reactive.function.client.WebClient;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
 
 /**
  * OpenAI 兼容协议的模型适配器。所属域：runtime（模型出站 ACL）。
@@ -60,31 +61,45 @@ public class OpenAICompatibleAdapter implements ModelProviderAdapter {
      * done 兜底（正常结束 / 缺 [DONE] 截断 / 上游报错 / 读超时 / 客户端取消）统一在
      * {@link StreamAssembler#assemble} 内完成，本方法只负责把上游字节流交出去。
      *
+     * <p>空闲超时分两档：还没出正文（思考 / 工具调用阶段）用宽松档，正文一开始收紧到 60 秒；
+     * 两档都只看「这一次模型请求」内两次字节之间的空档，工具执行等请求外时间不计。
+     *
      * @param request 统一请求
      * @return 事件流；正常与异常路径末尾都有且仅有一个 type=done
      */
     @Override
     public Flux<UnifiedStreamEvent> chatStream(UnifiedChatRequest request) {
-        Flux<DataBuffer> body = webClient.post()
-                .uri(chatUri())
-                .header(HttpHeaders.AUTHORIZATION, "Bearer " + config.getApiKey())
-                .contentType(MediaType.APPLICATION_JSON)
-                .accept(MediaType.TEXT_EVENT_STREAM)
-                .bodyValue(requestMapper.build(request, config.getModelName(), true))
-                .retrieve()
-                // 非 2xx 统一转成带状态码的异常，避免把响应体原文抛给前端
-                .onStatus(status -> status.isError(), response -> response.bodyToMono(String.class)
-                        .defaultIfEmpty("")
-                        .map(text -> UpstreamFailures.http(response.statusCode().value(), text)))
-                .bodyToFlux(DataBuffer.class)
-                // 两帧之间长时间无数据即视为读超时，必须走 TIMEOUT 收尾而不是一直挂着
-                .timeout(config.getStreamIdleTimeout(), Flux.defer(() ->
-                        Flux.error(UpstreamFailures.idleTimeout(config.getStreamIdleTimeout()))));
+        // 每次订阅各建一份空闲预算：同一 Adapter 实例可能被多路复用，两档档位状态绝不能共享
+        return Flux.defer(() -> {
+            StreamIdleBudget idleBudget = new StreamIdleBudget(
+                    config.getStreamIdleBeforeOutputTimeout(), config.getStreamIdleTimeout());
+            Flux<DataBuffer> body = webClient.post()
+                    .uri(chatUri())
+                    .header(HttpHeaders.AUTHORIZATION, "Bearer " + config.getApiKey())
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .accept(MediaType.TEXT_EVENT_STREAM)
+                    .bodyValue(requestMapper.build(request, config.getModelName(), true))
+                    .retrieve()
+                    // 非 2xx 统一转成带状态码的异常，避免把响应体原文抛给前端
+                    .onStatus(status -> status.isError(), response -> response.bodyToMono(String.class)
+                            .defaultIfEmpty("")
+                            .map(text -> UpstreamFailures.http(response.statusCode().value(), text)))
+                    .bodyToFlux(DataBuffer.class)
+                    /*
+                     * 两帧之间长时间无字节即视为读超时，必须走 TIMEOUT 收尾而不是一直挂着。
+                     * 阈值按「本次请求是否已出正文」分档：首帧计时与每帧之后的重排都取当前档。
+                     * 超时工厂是在这一帧已交给下游解码之后才被调用的，所以「这一帧刚好开始出正文」
+                     * 能立刻按正文档计下一段空档，不会多等一帧；任意 DataBuffer（含心跳注释）到达都会重排。
+                     */
+                    .timeout(Mono.delay(idleBudget.current()),
+                            buffer -> Mono.delay(idleBudget.current()),
+                            Flux.defer(() -> Flux.error(UpstreamFailures.idleTimeout(idleBudget.current()))));
 
-        // 每次订阅新建解码器：同一 Adapter 实例可能被多路复用，流内状态绝不能共享
-        // 标签只含供应商与模型 id，供空闲超时日志定位是哪一路模型，不含 Key
-        return StreamAssembler.assemble(body, () -> new OpenAiStreamDecoder(json),
-                config.getProviderName() + "/" + config.getModelName());
+            // 每次订阅新建解码器：同一 Adapter 实例可能被多路复用，流内状态绝不能共享
+            // 标签只含供应商与模型 id，供空闲超时日志定位是哪一路模型，不含 Key
+            return StreamAssembler.assemble(body, () -> new OpenAiStreamDecoder(json),
+                    config.getProviderName() + "/" + config.getModelName(), idleBudget);
+        });
     }
 
     /**
