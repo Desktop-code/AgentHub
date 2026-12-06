@@ -184,13 +184,14 @@ export function getPendingWorkbenchChildPlan(id: number) {
 /**
  * 批准待执行计划。传 routeKey 表示批准的是子专家计划。
  *
- * <p>接口要跑完整轮才返回，前端必须给足超时；期间界面先本地切到「执行中」。
+ * <p>接口要跑完整轮才返回，前端必须给足超时（平台硬顶 20 分钟 + 1 分钟缓冲）；
+ * 期间界面先本地切到「执行中」。
  */
 export function approveWorkbenchPlan(id: number, routeKey?: string) {
   return request.post<Result<unknown>>(
     `${PREFIX}/sessions/${id}/plan/approve${routeKey ? `?routeKey=${encodeURIComponent(routeKey)}` : ''}`,
     {},
-    { timeout: 310000 }
+    { timeout: 1_260_000 }
   )
 }
 

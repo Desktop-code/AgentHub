@@ -126,13 +126,16 @@ const RESUME_POLL_MS = 2000
  * 放慢是为了不让页面在收尾窗口里每 2 秒空转一次请求。
  */
 const RESUME_POLL_SLOW_MS = 10_000
-/** 续订硬顶：对齐后端 limits.timeout-ms（默认 300s）再留缓冲。 */
-const RESUME_MAX_MS = 330_000
+/** 续订硬顶：对齐后端 limits.timeout-ms 硬顶（20 分钟）再留缓冲。 */
+const RESUME_MAX_MS = 1_260_000
 /**
  * 自动续订的静默上限。末尾事件超过这个时间还没更新，就认为不是本轮（历史僵尸 RUNNING），
  * 只渲染已落库内容、不自动轮询。
+ *
+ * <p>必须大于平台整轮墙钟硬顶（20 分钟）：单次工具或长思考可能长时间不落新事件，
+ * 仍按旧 300 秒口径会把真在跑的长轮误判成僵尸。
  */
-const RESUME_FRESH_MS = 10 * 60_000
+const RESUME_FRESH_MS = 21 * 60_000
 /** 「刚建会话、USER 事件还没落库」的极短窗口，期内 events 为空也按进行中处理。 */
 const PENDING_FIRST_EVENT_MS = 2 * 60_000
 /** 续订期间事件一直为空时的等待上限，避免这一轮没起来还空转满整轮。 */

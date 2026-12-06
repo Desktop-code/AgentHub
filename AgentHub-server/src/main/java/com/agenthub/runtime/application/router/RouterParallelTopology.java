@@ -260,10 +260,10 @@ public final class RouterParallelTopology {
             RouteSticky sticky = assembler.stickyOf(intents);
             return new RoutedTurn(String.join("；", routeLines), decisionBlock, segments, notices, turn, sticky);
         } catch (RuntimeException ex) {
-            // 判路由 / 子执行失败同样是关键 catch：带 Throwable 打全栈，并在 ROUTE 步骤写脱敏 cause。
+            // 判路由 / 子执行失败同样是关键 catch：完整堆栈已在起源打过，这里只留一行摘要并在 ROUTE 写脱敏 cause。
             // 停等信号（MaPauseSignal）也走这里原样上抛：与拆前一致，不换成失败、不吞掉。
             log.warn("Router 执行失败 parentId={} type={} cause={}",
-                    rootId, ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
+                    rootId, ex.getClass().getSimpleName(), CauseDigest.of(ex));
             route.error("路由失败", ex);
             throw ex;
         } finally {

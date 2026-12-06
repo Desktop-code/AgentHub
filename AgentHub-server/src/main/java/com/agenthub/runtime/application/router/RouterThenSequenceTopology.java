@@ -362,7 +362,7 @@ public final class RouterThenSequenceTopology {
                 }
             }
             log.warn("路由后串行执行失败 parentId={} type={} cause={}",
-                    rootId, ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
+                    rootId, ex.getClass().getSimpleName(), CauseDigest.of(ex));
             route.error("路由后串行失败", ex);
             throw ex;
         } finally {

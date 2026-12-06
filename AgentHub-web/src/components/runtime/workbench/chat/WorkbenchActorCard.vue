@@ -1416,22 +1416,27 @@ onBeforeUnmount(() => {
   scrollbar-width: thin;
 }
 
-/* 收口后的一句结论：展开正文时它仍占在上面，不跟下面的 Markdown 混成一段 */
+/* 收口后的一句结论：展开正文时它仍占在上面，不跟下面的 Markdown 混成一段。
+   一句结论按普通中文换行：这里不能再叠 pre-wrap + overflow-wrap:anywhere，
+   否则模型/上游带进来的一个换行就会让两三个字独占一行。长 token 用 break-word 兜底。 */
 .chat.is-workbench .md.answer.is-settled-line {
   margin: 0;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
+  white-space: normal;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 
 .chat.is-workbench .md.answer.is-settled-line + .md.answer {
   margin-top: 8px;
 }
 
-/* 展开全文：标题、列表、代码都在框内换行，不出现横向滚动条。只加在结论下面的正文，单 Agent 正文不套这层 */
+/* 展开全文：标题、列表、代码都在框内换行，不出现横向滚动条。只加在结论下面的正文，单 Agent 正文不套这层。
+   中文按正常断行处理；anywhere 会改变最小内容宽度，窄栏里把一句话拆成一行几个字。
+   长 URL / 无空格 token 仍靠 break-word 断开，不会把版面撑破。 */
 .chat.is-workbench .md.answer.is-prose-wrap {
   overflow-x: hidden;
-  overflow-wrap: anywhere;
-  word-break: break-word;
+  overflow-wrap: break-word;
+  word-break: normal;
   max-width: 100%;
 }
 
@@ -1445,11 +1450,17 @@ onBeforeUnmount(() => {
 }
 
 .chat.is-workbench .md.answer.is-prose-wrap :deep(pre),
-.chat.is-workbench .md.answer.is-prose-wrap :deep(code),
 .chat.is-workbench .md.answer.is-prose-wrap :deep(.md-table-wrap) {
   overflow-x: hidden;
   white-space: pre-wrap;
-  word-break: break-word;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+/* 行内代码不保留换行语义，长 token 允许断行即可 */
+.chat.is-workbench .md.answer.is-prose-wrap :deep(code) {
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 
 .chat.is-workbench .md.answer.is-prose-wrap :deep(.md-table) {

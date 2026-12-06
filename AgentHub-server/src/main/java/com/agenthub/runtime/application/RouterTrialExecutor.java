@@ -676,7 +676,7 @@ public class RouterTrialExecutor {
                 }
             }
             log.warn("串行方案续跑失败 sessionId={} type={} cause={}",
-                    sessionId, ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
+                    sessionId, ex.getClass().getSimpleName(), CauseDigest.of(ex));
             route.error("串行方案续跑失败", ex);
             throw ex;
         } finally {

@@ -251,14 +251,15 @@ public class AnswerAggregator {
                         throw ex;
                     }
                     if (progress != null) {
-                        // 降级说明会进时间线：只给可读短句，异常原文进日志（带栈）
-                        log.warn("Router 汇总失败 sessionId={} err={}", sessionId, ex.getMessage(), ex);
+                        // 降级说明会进时间线：只给可读短句；完整堆栈已在汇总出站起源打过，这里只补一行摘要
+                        log.warn("Router 汇总失败 sessionId={} type={} cause={}", sessionId,
+                                ex.getClass().getSimpleName(), CauseDigest.of(ex));
                         progress.route("汇总暂时不可用，已改用分段拼接。");
                     }
                 } catch (RuntimeException ex) {
-                    // 汇总失败降级为拼接：用户面只要一句短话，stderr 里要有完整栈
+                    // 汇总失败降级为拼接：用户面只要一句短话，控制台靠起源那份栈 + 这里一行摘要
                     log.warn("Router 汇总异常降级 sessionId={} type={} cause={}",
-                            sessionId, ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
+                            sessionId, ex.getClass().getSimpleName(), CauseDigest.of(ex));
                     if (progress != null) {
                         progress.route("汇总失败，已降级为拼接");
                     }
@@ -411,11 +412,12 @@ public class AnswerAggregator {
             if (LimitHitReasons.TIMEOUT.equals(ex.getFinishReason())) {
                 throw ex;
             }
-            log.warn("投票评选失败 sessionId={} err={}", sessionId, ex.getMessage(), ex);
+            log.warn("投票评选失败 sessionId={} type={} cause={}", sessionId,
+                    ex.getClass().getSimpleName(), CauseDigest.of(ex));
             return VotePick.failed("投票：评选模型暂时不可用，已降级为分段拼接");
         } catch (RuntimeException ex) {
             log.warn("投票评选异常 sessionId={} type={} cause={}",
-                    sessionId, ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
+                    sessionId, ex.getClass().getSimpleName(), CauseDigest.of(ex));
             return VotePick.failed("投票：评选模型调用异常，已降级为分段拼接");
         } finally {
             if (trace != null) {

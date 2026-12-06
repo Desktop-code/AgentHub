@@ -203,8 +203,9 @@ public final class FixedTopology {
             route.ok("方案停等", null, null, "子专家等待用户回复", Map.of());
             throw pause;
         } catch (RuntimeException ex) {
+            // 成员执行起源已打过完整堆栈，这里只留一行摘要并收口路由卡
             log.warn("固定编排执行失败 parentId={} template={} type={} cause={}",
-                    rootId, template, ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
+                    rootId, template, ex.getClass().getSimpleName(), CauseDigest.of(ex));
             route.error(parallel ? "固定并行失败" : "固定串行失败", ex);
             throw ex;
         } finally {

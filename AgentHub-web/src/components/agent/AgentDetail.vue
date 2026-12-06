@@ -466,7 +466,7 @@
               </el-form-item>
             </el-form>
           </div>
-          <p class="limits-hint">留空表示跟平台默认；不得超过平台硬顶。硬拦在后端。</p>
+          <p class="limits-hint">留空表示跟平台默认；不得超过平台硬顶，硬拦在后端。{{ limitCapHint }}</p>
           <el-form label-width="120px" class="limits-form">
             <div v-for="group in limitGroups" :key="group.key" class="limits-group">
               <h3 class="limits-group-title">{{ group.title }}</h3>
@@ -487,6 +487,7 @@
                     class="limit-input"
                     @change="(v: number | undefined) => onLimitChange(item.key, v)"
                   />
+                  <span v-if="item.hint" class="field-hint limit-field-hint">{{ item.hint }}</span>
                 </el-form-item>
               </div>
             </div>
@@ -626,6 +627,13 @@ type LimitFieldDef = {
   label: string
   floor: number
   step: number
+  /**
+   * 值的语义：duration 是毫秒，占位与硬顶要带「分钟 / 秒」；
+   * count 是次数，直接显示数字，不能硬加分钟。
+   */
+  kind: 'duration' | 'count'
+  /** 字段旁的一句话说明；只在容易和别的超时混淆的项上写 */
+  hint?: string
 }
 
 /** 按类型分组：整体 / LLM / 工具，便于在「运行配置」Tab 分段排版。 */
@@ -634,27 +642,48 @@ const limitGroups: { key: string; title: string; fields: LimitFieldDef[] }[] = [
     key: 'session',
     title: '整体',
     fields: [
-      { key: 'timeoutMs', label: '整次超时(ms)', floor: 1000, step: 1000 },
-      { key: 'maxRounds', label: '最大轮次', floor: 1, step: 1 },
-      { key: 'consecutiveFailAbort', label: '连续失败中止', floor: 1, step: 1 }
+      {
+        key: 'timeoutMs',
+        label: '整次超时(ms)',
+        floor: 1000,
+        step: 1000,
+        kind: 'duration',
+        hint: '该 Agent 自己的运行墙钟，含思考和工具，不是流式空闲超时；作为方案主 / Router 时这是整轮截止，后上场成员会与本轮剩余时限取小。'
+      },
+      { key: 'maxRounds', label: '最大轮次', floor: 1, step: 1, kind: 'count' },
+      { key: 'consecutiveFailAbort', label: '连续失败中止', floor: 1, step: 1, kind: 'count' }
     ]
   },
   {
     key: 'llm',
     title: 'LLM',
     fields: [
-      { key: 'llmTimeoutMs', label: 'LLM超时(ms)', floor: 1000, step: 1000 },
-      { key: 'maxLlmCalls', label: 'LLM调用上限', floor: 1, step: 1 }
+      {
+        key: 'llmTimeoutMs',
+        label: 'LLM超时(ms)',
+        floor: 1000,
+        step: 1000,
+        kind: 'duration',
+        hint: '单次模型调用超时，和用户看见的「模型流式响应超时」不是同一条；不要指望改它来延长思考空档。'
+      },
+      { key: 'maxLlmCalls', label: 'LLM调用上限', floor: 1, step: 1, kind: 'count' }
     ]
   },
   {
     key: 'tool',
     title: '工具',
     fields: [
-      { key: 'toolTimeoutMs', label: '工具超时(ms)', floor: 1000, step: 1000 },
-      { key: 'toolMaxRetries', label: '工具重试', floor: 0, step: 1 },
-      { key: 'maxToolCalls', label: '工具调用上限', floor: 1, step: 1 },
-      { key: 'toolResultMaxChars', label: '工具结果截断', floor: 256, step: 256 }
+      {
+        key: 'toolTimeoutMs',
+        label: '工具超时(ms)',
+        floor: 1000,
+        step: 1000,
+        kind: 'duration',
+        hint: '单次工具执行超时，不含模型思考。'
+      },
+      { key: 'toolMaxRetries', label: '工具重试', floor: 0, step: 1, kind: 'count' },
+      { key: 'maxToolCalls', label: '工具调用上限', floor: 1, step: 1, kind: 'count' },
+      { key: 'toolResultMaxChars', label: '工具结果截断', floor: 256, step: 256, kind: 'count' }
     ]
   }
 ]
@@ -1744,11 +1773,55 @@ function remember() {
 
 type LimitKey = (typeof limitFields)[number]['key']
 
-/** 占位显示平台默认 */
+/**
+ * 毫秒值的可读写法：整分钟 / 整秒优先，否则回落到毫秒。
+ * 只用于占位与页顶硬顶提示，数字本身仍来自后端 bounds 接口。
+ *
+ * @param ms 毫秒数
+ * @return 例如「10 分钟」「30 秒」「1500 毫秒」
+ */
+function formatLimitDuration(ms: number): string {
+  if (ms > 0 && ms % 60_000 === 0) {
+    return `${ms / 60_000} 分钟`
+  }
+  if (ms > 0 && ms % 1000 === 0) {
+    return `${ms / 1000} 秒`
+  }
+  return `${ms} 毫秒`
+}
+
+/**
+ * 平台默认 / 硬顶的一段文字。时间类带可读单位，次数类只写数字。
+ *
+ * @param key    字段键，用于判定 duration / count
+ * @param value  默认值或硬顶
+ * @param prefix 前缀，例如「平台默认」「整次超时硬顶」
+ * @return 可直接放进占位或提示的一句话
+ */
+function limitBoundText(key: LimitKey, value: number, prefix: string): string {
+  const field = limitFields.find((item) => item.key === key)
+  if (field?.kind === 'duration') {
+    return `${prefix} ${value}（${formatLimitDuration(value)}）`
+  }
+  return `${prefix} ${value}`
+}
+
+/** 占位显示平台默认；时间类带分钟 / 秒，次数类保持纯数字 */
 function limitPlaceholder(key: LimitKey) {
   const bound = limitView.value?.[key]
-  return bound ? `平台默认 ${bound.defaultValue}` : '跟平台默认'
+  return bound ? limitBoundText(key, bound.defaultValue, '平台默认') : '跟平台默认'
 }
+
+/** 页顶硬顶提示：全部数字来自 bounds 接口，Vue 里不写死分钟数 */
+const limitCapHint = computed(() => {
+  const view = limitView.value
+  if (!view) {
+    return '平台硬顶由后端统一给出。'
+  }
+  return `平台硬顶：整次超时 ${formatLimitDuration(view.timeoutMs.max)}、`
+    + `最大轮次 ${view.maxRounds.max} 轮、单次 LLM ${formatLimitDuration(view.llmTimeoutMs.max)}、`
+    + `单次工具 ${formatLimitDuration(view.toolTimeoutMs.max)}。`
+})
 
 /** 输入框 max 跟平台硬顶 */
 function limitCap(key: LimitKey) {
@@ -2832,6 +2905,14 @@ async function removeSkill(row: SkillBind) {
 
 .limit-input {
   width: 100%;
+}
+
+/* 运行限制字段说明：跟在输入框下面独占一行，不把两列网格再挤窄 */
+.limit-field-hint {
+  flex-basis: 100%;
+  margin: 4px 0 0;
+  max-width: 100%;
+  line-height: 1.5;
 }
 
 @media (max-width: 960px) {

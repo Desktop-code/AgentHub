@@ -169,9 +169,11 @@ function onRowClick(row: ChoiceRenderRow) {
   font: inherit;
   font-size: 14px;
   line-height: 1.5;
-  /* 长文案左对齐、自然折行：一行一项，行首对齐才好扫读；不截省略号 */
+  /* 长文案左对齐、自然折行：一行一项，行首对齐才好扫读；不截省略号。
+     anywhere 会把按钮的最小宽度压到一个字，窄栏里中文成一行几个字；用 break-word 兜底长 token */
   text-align: left;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
+  word-break: normal;
   cursor: pointer;
   transition: border-color 0.15s, background-color 0.15s, color 0.15s;
 }

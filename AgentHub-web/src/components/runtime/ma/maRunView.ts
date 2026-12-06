@@ -1319,16 +1319,17 @@ function memberAnswerSplit(turn: ChatTurn | undefined, titles: Set<string>): {
     if (block.kind !== 'assistant') {
       continue
     }
-    const text = (block.text || '').trim()
-    if (!text) {
+    const text = block.text || ''
+    if (!text.trim()) {
       continue
     }
     const who = (block.participantName || '').trim() || owner
     if (who && titles.has(who)) {
+      // 同一位成员的多个正文块直接拼回原文；块之间只是被思考/工具切开，不是模型换行
       const before = byName.get(who) || ''
-      byName.set(who, before ? `${before}\n\n${text}` : text)
+      byName.set(who, before + text)
     } else {
-      rest.push(text)
+      rest.push(text.trim())
     }
   }
   return { byName, rest: rest.join('\n\n').trim() }
