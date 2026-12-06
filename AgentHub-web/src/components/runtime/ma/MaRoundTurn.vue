@@ -79,26 +79,34 @@
           </ol>
         </template>
         <!--
-          收口挂在正文和成员文件行下面。超长检查原因只下展后半段；
+          收口正文本地按结构渲染：真两路先出「线路 N」轻标题，再出该路成员行；
+          成员名加粗，后面的「：」与结论不加粗。旧扁平收口只有一段无标题的行，
+          名称同样按「名称：」前缀加粗，但绝不事后猜线路。
+        -->
+        <template v-if="message.closingLanes?.length" #answer-body>
+          <div class="ma-closing-body">
+            <section
+              v-for="(group, groupIndex) in message.closingLanes"
+              :key="`${message.key}:closing-lane:${groupIndex}`"
+              class="ma-closing-lane"
+            >
+              <!-- 与中栏线路块同一套轻样式：12px 次要色，不加角标、不加灰底 -->
+              <div v-if="group.label" class="ma-round-lane-head">{{ group.label }}</div>
+              <p
+                v-for="(line, lineIndex) in group.lines"
+                :key="`${message.key}:closing-line:${groupIndex}-${lineIndex}`"
+                class="ma-closing-line"
+              >
+                <strong v-if="line.name" class="ma-closing-name">{{ line.name }}</strong>{{ line.rest }}
+              </p>
+            </section>
+          </div>
+        </template>
+        <!--
+          收口挂在正文和成员文件行下面。结论与检查原因都已在正文里完整露出；
           产物用成员卡同一套文件卡，下载地址仍指向成员卡上那一份。
         -->
         <template #after-body>
-          <div v-if="hasClosingMore(message)" class="ma-round-more">
-            <div
-              v-for="(line, index) in message.closingLines"
-              :key="`${message.key}:more:${index}`"
-              class="ma-round-more-item"
-            >
-              <template v-if="line.more">
-                <button
-                  type="button"
-                  class="ma-round-more-toggle"
-                  @click="toggleMore(message.key, index)"
-                >{{ moreOpen(message.key, index) ? '收起原因' : '展开原因' }}</button>
-                <p v-if="moreOpen(message.key, index)" class="ma-round-more-text">{{ line.more }}</p>
-              </template>
-            </div>
-          </div>
           <div
             v-if="message.artifacts && message.artifacts.length"
             class="ma-round-files"
@@ -131,13 +139,13 @@
  * - 每位成员自己的署名消息，复用 {@link WorkbenchActorCard} 的四块；
  * - 相邻成员之间由方案主署名的短交接；
  * - 选项与「您的选择」回执挂在询问者自己的卡里，不落到整轮最底部；
- * - 方案收口的结论和检查句默认露在正文里；超长检查原因单独下展；
+ * - 方案收口的结论和检查句（含完整原因）默认整句露在正文里，不再二次截断或折进展开控件；
  * - 收口下方用与成员卡相同的文件卡列出本轮产物，并标明谁产出，文件本身仍留在成员卡上。
  *
  * <p>不负责：投影（`maRoundConversation.ts`）、点选续跑（壳层 `onChoice`）、
  * 计划生成 / 续跑交接 / 路由判定。本组件不发请求、不改轮次、不重算名单。
  */
-import { computed, reactive } from 'vue'
+import { computed } from 'vue'
 import type { ChatTurn, TrialFileView } from '@/types/runtime'
 import type {
   MaRoundArtifact,
@@ -264,41 +272,6 @@ function onChoose(option: ParticipantChoiceOption) {
   emit('choose', option)
 }
 
-/** 已经点开的超长检查原因。键是消息 key 加行号，收起后再点开仍是同一处。 */
-const openMore = reactive<Record<string, boolean>>({})
-
-/**
- * 这一条收口有没有需要下展的检查原因。
- *
- * @param message 署名消息
- * @return true 表示至少一句检查的后半段还没收在正文里
- */
-function hasClosingMore(message: MaRoundMessage): boolean {
-  return (message.closingLines || []).some((line) => !!line.more)
-}
-
-/**
- * 这一句超长原因现在是否展开。
- *
- * @param messageKey 收口消息 key
- * @param index      展示行下标
- * @return true 表示后半段已经画出
- */
-function moreOpen(messageKey: string, index: number): boolean {
-  return openMore[`${messageKey}:${index}`] === true
-}
-
-/**
- * 展开或收起这一句的后半段原因。不碰其它句，也不收起已经露出的「通过：／不通过：」。
- *
- * @param messageKey 收口消息 key
- * @param index      展示行下标
- */
-function toggleMore(messageKey: string, index: number) {
-  const key = `${messageKey}:${index}`
-  openMore[key] = !openMore[key]
-}
-
 /**
  * 收口清单交给文件卡的视图。只带名称、大小和成员卡上的下载地址，不含文件内容。
  *
@@ -397,6 +370,49 @@ function fileCardOf(file: MaRoundArtifact): TrialFileView {
 .ma-round-section-body.is-lane-body.is-choice-open {
   max-height: none;
   overflow-y: visible;
+}
+
+/* ===== 收口卡正文：线路分组 ===== */
+
+/*
+ * 收口正文：一段是整条平铺（单线 / 旧计划），两段起是真两路。
+ * 组与组之间留出「换一路」的呼吸；组内行距与正文段一致。
+ */
+.ma-closing-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.ma-closing-lane {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+/*
+ * 线路标题直接复用中栏线路块的轻样式（12px、次要色、无角标、无灰底），
+ * 这里只补与首行之间的小间距，不另造一套视觉。
+ */
+.ma-closing-lane > .ma-round-lane-head {
+  margin-bottom: 2px;
+}
+
+/* 成员行：名字在 strong 里加粗，「：」与结论用常规字重 */
+.ma-closing-line {
+  margin: 0;
+  color: #1f2937;
+  font-size: 14px;
+  line-height: 1.6;
+  white-space: normal;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+.ma-closing-name {
+  font-weight: 650;
 }
 
 /* ===== 轻量进度行：一行，不套大卡片 ===== */
@@ -517,33 +533,6 @@ function fileCardOf(file: MaRoundArtifact): TrialFileView {
 .ma-round-message :deep(.md.answer .md-table td) {
   overflow-wrap: anywhere;
   word-break: break-word;
-}
-
-/* 超长检查原因：按钮只展开后半段，挂在正文下面、文件卡上面 */
-.ma-round-more {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-top: 8px;
-}
-
-.ma-round-more-toggle {
-  border: none;
-  background: transparent;
-  padding: 0;
-  color: #635bff;
-  font-size: 13px;
-  cursor: pointer;
-}
-
-.ma-round-more-text {
-  margin: 4px 0 0;
-  color: #1f2937;
-  font-size: 14px;
-  line-height: 1.6;
-  white-space: pre-wrap;
-  overflow-wrap: break-word;
-  word-break: normal;
 }
 
 /* 引用文件卡：和成员卡的文件行同一间距，不另做文字行 */

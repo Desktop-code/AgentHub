@@ -119,10 +119,18 @@ export interface MaRoundMessage {
    */
   artifacts?: MaRoundArtifact[]
   /**
-   * 收口正文按句拆开后的展示行。结论和检查句都在 {@code text} 里默认露出；
-   * 只有检查原因特别长时，后半段才放在 {@code more}，不把整句「通过：／不通过：」折进展开全文。
+   * 收口正文按句拆开后的展示行。成员结论与检查句（含完整原因）都放在 {@code text} 里，
+   * 投影层不再二次截断，也不把整句折进「展开全文」。
    */
   closingLines?: ClosingDisplayLine[]
+  /**
+   * 收口正文的线路分组（新收口才有；旧扁平 {@code text} 只有一段不带标题的平铺）。
+   *
+   * <p>真两路时按「线路 1 → 线路 2」分组，组内是该路依赖顺序；单线 / 旧计划 /
+   * 达不到中栏门槛的扇出只有一段不带标题的 {@code label}。每组引用 {@link closingLines}
+   * 里的同一批行对象，不是第二份正文。
+   */
+  closingLanes?: ClosingLaneView[]
   /**
    * 这条机械交接应落进哪条线路块（仅新两路计划、且交接前后两位在同一路时有值）。
    *
@@ -873,25 +881,50 @@ function handoffHasContent(message: MaRoundMessage): boolean {
 const ROUND_CLOSING_PARTICIPANT = 'ma-close-'
 
 /**
- * 检查原因默认露出的字数。再长的部分单独下展，前面的「通过：／不通过：」始终留在这一句里。
- * 成员结论不按这个数截断。
+ * 收口里的一句展示。整行原样给出，不在词中间截断。
+ *
+ * <p>历史版本曾把检查原因按固定字数切开、后半段收进 {@code more}，会在
+ * {@code aria-label} 这类英文 token 中间断开并让后文默认不可见；现在整句都在 {@code text}。
  */
-const CHECK_REASON_VISIBLE = 160
-
-/** 收口里的一句展示。more 只在检查原因超长时有值。 */
 export interface ClosingDisplayLine {
-  /** 默认就画出来的文字 */
+  /** 完整的一行文字（含「名称：」），不做二次截断 */
   text: string
-  /** 超长检查原因的后半段；没有则这一句已经完整 */
-  more?: string
+  /**
+   * 成员展示名（只把名字加粗）。
+   *
+   * <p>新收口结构直接给出名字；旧扁平 {@code text} 按「名称：」前缀切开。
+   * 认不出名字时为空，整行按原样展示。
+   */
+  name?: string
+  /** 名字之后的部分（以「：」开头）；没有名字时等于 `text` */
+  rest?: string
 }
+
+/**
+ * 收口卡内的一条展示线路。
+ *
+ * <p>真两路时带「线路 N」标题；单线 / 旧计划 / 假多路只有一段，标题为空串。
+ * 空线路在投影阶段已经丢弃，不会露出空标题。
+ */
+export interface ClosingLaneView {
+  /** 线路标题（如「线路 1」）；空串表示这一段不画标题 */
+  label: string
+  /** 本线路的行（与 {@link MaRoundMessage.closingLines} 是同一批对象） */
+  lines: ClosingDisplayLine[]
+}
+
+/**
+ * 收口里「名称」的最大长度：超过这个长度就不当名字切，避免把整句正文误判成名字。
+ * 计划成员的展示名上限与后端一致（40），这里取同一个数。
+ */
+const CLOSING_NAME_LIMIT = 40
 
 /**
  * 把平台拼好的收口正文拆成默认可见的句子。
  *
- * <p>不改落库 JSON，只决定这一张卡怎么摆：每一句结论、每一句检查都进 {@code text}。
- * 检查句认「名字：通过：」或「名字：不通过：」。原因不超过 {@link CHECK_REASON_VISIBLE}
- * 时整句都在 text 里；更长时只把原因的后半段放进 more，通过／不通过仍留在 text 开头。
+ * <p>不改落库 JSON，只决定这一张卡怎么摆：每一句结论、每一句检查都原样进 {@code text}，
+ * 不按字数二次截断，也不把后半段藏到别的控件里。检查句的「通过：／不通过：」与原因
+ * 始终在同一行。同时把「名称：」里的名称单独标出来（只用于加粗），整行文字仍原样保留。
  *
  * @param text 组装器给出的纯文本
  * @return 按原顺序的展示行；空行丢掉
@@ -903,39 +936,30 @@ export function closingDisplayLines(text: string): ClosingDisplayLine[] {
     if (!line) {
       continue
     }
-    const verdictAt = verdictIndex(line)
-    if (verdictAt < 0) {
-      lines.push({ text: line })
-      continue
-    }
-    const reason = line.slice(verdictAt)
-    const head = line.slice(0, verdictAt)
-    if (reason.length <= CHECK_REASON_VISIBLE) {
-      lines.push({ text: line })
-      continue
-    }
-    lines.push({
-      text: head + reason.slice(0, CHECK_REASON_VISIBLE),
-      more: reason.slice(CHECK_REASON_VISIBLE)
-    })
+    lines.push(closingDisplayLineOf(line))
   }
   return lines
 }
 
 /**
- * 检查句里「通过：／不通过：」的起始下标。没有则 -1。
- *
- * <p>先认「不通过：」，避免被「通过：」截成半句。成员结论里没有这两个前缀，整句保留。
+ * 单行收口展示：整行原样保留（不按字数切开），只切出可加粗的成员名。
  *
  * @param line 已经去掉首尾空白的一行
- * @return 判定前缀下标
+ * @param name 已知的成员展示名（新收口结构里有）；旧扁平 text 不传，按前缀切
+ * @return 展示行
  */
-function verdictIndex(line: string): number {
-  const fail = line.indexOf('不通过：')
-  if (fail >= 0) {
-    return fail
+function closingDisplayLineOf(line: string, name?: string): ClosingDisplayLine {
+  const label = (name || '').trim()
+  // 结构里给了名字：名字一定在行首，把它之后的部分原样留作正文（含「：」）
+  if (label && line.startsWith(label)) {
+    return { text: line, name: label, rest: line.slice(label.length) }
   }
-  return line.indexOf('通过：')
+  const at = line.indexOf('：')
+  // 旧扁平 text：只在「冒号前是一段名字」时切开；短收口「本轮已完成。」没有冒号，整行原样
+  if (at <= 0 || at > CLOSING_NAME_LIMIT) {
+    return { text: line, rest: line }
+  }
+  return { text: line, name: line.slice(0, at), rest: line.slice(at) }
 }
 
 /** 从助手块上读出的一份收口；下载地址要等整轮块齐了再对。 */
@@ -944,6 +968,15 @@ interface RoundClosing {
   text: string
   participantName: string
   artifacts: MaRoundArtifact[]
+  /** 线路结构（各线路与其中成员的名称、结论）；旧扁平 text 没有，为空数组 */
+  lanes: ClosingLaneSource[]
+}
+
+/** 收口 JSON 里的一条线路原样结构 */
+interface ClosingLaneSource {
+  /** 线路标题；平铺 / 单线时为空串 */
+  label: string
+  members: { name: string; conclusion: string }[]
 }
 
 /**
@@ -975,6 +1008,7 @@ function readRoundClosing(block: AssistantBlock): RoundClosing | undefined {
       planId?: unknown
       text?: unknown
       artifacts?: unknown
+      lanes?: unknown
     }
     if (parsed.roundClosing !== true) {
       return undefined
@@ -988,11 +1022,53 @@ function readRoundClosing(block: AssistantBlock): RoundClosing | undefined {
       planId,
       text,
       participantName: (block.participantName || '').trim(),
-      artifacts: artifactsOf(parsed.artifacts)
+      artifacts: artifactsOf(parsed.artifacts),
+      lanes: closingLanesOf(parsed.lanes)
     }
   } catch {
     return undefined
   }
+}
+
+/**
+ * 把 JSON 里的线路结构收成投影用的分组。缺名称或缺结论的成员行丢掉；空线路不保留，
+ * 免得露出「线路 N」空标题。旧扁平收口没有这个字段，返回空数组。
+ *
+ * @param raw JSON 的 lanes 字段
+ * @return 线路结构；没有时为空数组
+ */
+function closingLanesOf(raw: unknown): ClosingLaneSource[] {
+  if (!Array.isArray(raw)) {
+    return []
+  }
+  const lanes: ClosingLaneSource[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') {
+      continue
+    }
+    const row = item as { label?: unknown; members?: unknown }
+    if (!Array.isArray(row.members)) {
+      continue
+    }
+    const members: { name: string; conclusion: string }[] = []
+    for (const member of row.members) {
+      if (!member || typeof member !== 'object') {
+        continue
+      }
+      const one = member as { name?: unknown; conclusion?: unknown }
+      const name = typeof one.name === 'string' ? one.name.trim() : ''
+      const conclusion = typeof one.conclusion === 'string' ? one.conclusion.trim() : ''
+      if (!name || !conclusion) {
+        continue
+      }
+      members.push({ name, conclusion })
+    }
+    if (!members.length) {
+      continue
+    }
+    lanes.push({ label: typeof row.label === 'string' ? row.label.trim() : '', members })
+  }
+  return lanes
 }
 
 /**
@@ -1049,9 +1125,49 @@ function downloadUrlOf(turn: ChatTurn, fileName: string, participantId: string):
 }
 
 /**
+ * 收口卡正文：优先按 JSON 里的线路结构分组，旧扁平 text 兜底成一段不带标题的平铺。
+ *
+ * <p>结构里的每条成员行按「名称 + 结论」拼成整行并原样展示（不再二次截断），
+ * 名字单独留在 {@code name} 上供加粗；「：」与结论不进 {@code name}。
+ * 返回的 {@code lines} 是平铺后的同一批行对象，{@code lanes} 只做展示分桶，不是第二份正文。
+ *
+ * @param closing 已解析的收口
+ * @return 展示分段与平铺行（平铺行同时驱动卡片答案顺序）
+ */
+function closingBodyOf(closing: RoundClosing): {
+  lanes: ClosingLaneView[]
+  lines: ClosingDisplayLine[]
+} {
+  // 新收口：结构为准，真两路才有线路标题
+  if (closing.lanes.length) {
+    const lanes: ClosingLaneView[] = []
+    const lines: ClosingDisplayLine[] = []
+    for (const lane of closing.lanes) {
+      const laneLines: ClosingDisplayLine[] = []
+      for (const member of lane.members) {
+        const shown = closingDisplayLineOf(`${member.name}：${member.conclusion}`, member.name)
+        laneLines.push(shown)
+        lines.push(shown)
+      }
+      // 空线路不露标题：后端已过滤，这里再挡一次脏数据
+      if (laneLines.length) {
+        lanes.push({ label: lane.label, lines: laneLines })
+      }
+    }
+    if (lines.length) {
+      return { lanes, lines }
+    }
+  }
+  // 旧扁平 text：按原顺序展示，不事后猜线路；名称仍按「名称：」前缀切出来加粗
+  const lines = closingDisplayLines(closing.text)
+  return { lanes: lines.length ? [{ label: '', lines }] : [], lines }
+}
+
+/**
  * 方案收口卡。署名用方案真实名称，「方案」只是标签。
  *
- * <p>正文按句放进卡片答案，类型用综答，避免整段被四行「展开全文」收起。
+ * <p>正文按句放进卡片答案，类型用综答，避免整段被四行「展开全文」收起；
+ * 展示时按 {@link ClosingLaneView} 分组、只把成员名加粗，线路标题用中栏同一套轻样式。
  * 产物不进 {@code card.files}，只放在 {@code artifacts}，成员卡上的文件还在，
  * 下面用同一套文件卡引用它们。
  *
@@ -1074,16 +1190,17 @@ function closingMessageOf(
     ...item,
     downloadUrl: downloadUrlOf(turn, item.fileName, item.participantId)
   }))
-  // 句与句之间空一行，Markdown 才不会把相邻结论粘成一段；超长原因不放进这段，避免整句被四行收起
-  const lines = closingDisplayLines(closing.text)
-  const visible = lines.map((line) => line.text).join('\n\n')
+  // 句与句之间空一行，Markdown 才不会把相邻结论粘成一段；每句都是完整结论，不再拆出后半段
+  const built = closingBodyOf(closing)
+  const visible = built.lines.map((line) => line.text).join('\n\n')
   return {
     key: `ma-closing:${closing.planId || planId}`,
     kind: 'handoff',
     title,
     streaming: false,
     artifacts,
-    closingLines: lines,
+    closingLines: built.lines,
+    closingLanes: built.lanes,
     card: {
       key: `ma-closing-card:${closing.planId || planId}`,
       // conclusion：正文不进四行「展开全文」。角标仍由 roleLabel「方案」决定
