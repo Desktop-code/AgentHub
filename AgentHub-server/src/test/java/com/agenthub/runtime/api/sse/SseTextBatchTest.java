@@ -227,13 +227,51 @@ class SseTextBatchTest {
     void emptyTextIsIgnored() {
         writer.messageDelta("");
         writer.thinkingDelta(null);
-        SseTextBatcher batcher = new SseTextBatcher(DEFAULT, clock::nanos, (kind, text) -> {
+        SseTextBatcher batcher = new SseTextBatcher(DEFAULT, clock::nanos, (kind, text, owner) -> {
             throw new AssertionError("不应写出任何帧");
         });
         batcher.flush();
 
         assertTrue(sink.frames.isEmpty(), "空内容不得产生帧");
         assertFalse(batcher.hasPending());
+    }
+
+    // ---------- 并行线路归属隔离 ----------
+
+    /**
+     * 两路同时流式时，合批不得把不同参与者的正文拼进同一段。
+     */
+    @Test
+    @DisplayName("参与者切换先落地上一段，A/B 正文不混帧")
+    void ownerSwitchFlushesPreviousSegment() {
+        List<String> attributed = new ArrayList<>();
+        writer.setTextAttribution(attributed::add);
+
+        writer.messageDelta("A 的第一句", "p-a");
+        writer.messageDelta("B 的第一句", "p-b");
+
+        // 归属切换触发上一段落地：此时只应写出 A 的正文，B 仍在缓冲
+        assertEquals(1, sink.countByEvent("assistant"), "A 段应先落地");
+        assertEquals("A 的第一句", sink.lastTextualOf("assistant"));
+        assertEquals(List.of("p-a"), attributed, "写出正文前必须先补 A 的归属帧");
+
+        writer.messageDelta("A 的第二句", "p-a");
+        writer.finish(UnifiedFinishReason.STOP, null, null);
+
+        // B、A 各自一段：两段的文本必须保持原样，不能出现跨参与者的拼接
+        List<String> texts = new ArrayList<>();
+        for (Frame frame : sink.frames) {
+            if (!"assistant".equals(frame.event())) {
+                continue;
+            }
+            try {
+                texts.add(JSON.readTree(frame.json()).asText());
+            } catch (Exception ex) {
+                throw new AssertionError("帧不是合法 JSON: " + frame.json(), ex);
+            }
+        }
+        assertEquals(List.of("A 的第一句", "B 的第一句", "A 的第二句"), texts);
+        assertEquals(List.of("p-a", "p-b", "p-a"), attributed);
     }
 
     // ---------- 定时 flush（流畅度刀 P0-B1）----------

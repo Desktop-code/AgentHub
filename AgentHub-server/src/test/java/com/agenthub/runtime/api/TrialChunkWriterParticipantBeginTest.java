@@ -31,7 +31,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * <p>为什么要有这组用例：{@code participantIdOf} 按「深度 + 父方案键 + 叶子键」拼 id，
  * 同一轮若撞车，第二张卡的 begin 会被 {@code putIfAbsent} 静默吞掉，页面只能等收尾回放补——
  * 现象就是「子专家后面才一起出现」。出站层不改 id、不补卡，但必须把这件事写进日志，
- * 否则线上永远只能靠猜。这里同时钉住「重复 begin 不多发帧」的老口径。
+ * 否则线上永远只能靠猜。这里同时钉住「重复 begin 不多发 begin 帧」的口径：
+ * 撞车时只补一帧 begin=false 的归属切换，让返工 / 复检的增量回到这位成员名下。
  *
  * <p>约束：假响应 + 内存写出，不起服务、不连库、不打真实模型。
  */
@@ -88,7 +89,7 @@ class TrialChunkWriterParticipantBeginTest {
      */
     @Test
     @DisplayName("同一 id 重复 begin 只出一帧，且撞车留 WARN")
-    void duplicateBeginEmitsOnceAndWarns() {
+    void duplicateBeginEmitsOnceAndWarns() throws Exception {
         PrintWriter writer = new PrintWriter(out);
         TrialChunkWriter chunkWriter = new TrialChunkWriter(fakeResponse(writer), JSON);
 
@@ -99,7 +100,14 @@ class TrialChunkWriterParticipantBeginTest {
         chunkWriter.beginParticipant(ParticipantView.agent("p-1-enterprise-writer", "报告撰写专家", "writer", 1));
         writer.flush();
 
-        assertEquals(2, countOf(out.toString(), "event: participant"), "两个参与者各一帧，重复 begin 不得多发");
+        List<JsonNode> frames = participantFrames(out.toString());
+        // 两位参与者各一帧 begin；撞车的第二次 begin 只补一帧归属切换，不新建卡
+        assertEquals(3, frames.size(), "两次 begin + 一次归属切换");
+        assertEquals(2, frames.stream().filter(node -> node.path("begin").asBoolean(false)).count(),
+                "同 id 重复 begin 不得再发 begin 帧");
+        assertTrue(frames.stream().anyMatch(node -> !node.path("begin").asBoolean(true)
+                && "p-1-enterprise-policy".equals(node.path("id").asText())),
+                "撞车必须补一帧归属切换，返工正文才能回到本人卡上");
         assertEquals(1, appender.list.size(), "撞车必须留一条日志");
         ILoggingEvent event = appender.list.get(0);
         assertEquals(Level.WARN, event.getLevel(), "撞车按 WARN 记，不按 ERROR");

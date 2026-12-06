@@ -5,12 +5,16 @@ import com.agenthub.runtime.domain.service.sandbox.SandboxMode;
 import com.agenthub.runtime.domain.service.sandbox.SandboxRuntime;
 import com.agenthub.runtime.domain.service.sandbox.WorkspaceExecResult;
 import com.agenthub.runtime.domain.service.sandbox.WorkspaceFileEntry;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceRunGuard;
 import com.agenthub.runtime.domain.service.sandbox.WorkspaceSandboxFacade;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceScope;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceScopeCodec;
 import com.agenthub.runtime.domain.service.sandbox.WorkspaceWriteMode;
 import com.agenthub.runtime.domain.service.sandbox.WorkspaceWriteResult;
 import com.agenthub.runtime.infra.agentscope.builtin.WorkspaceSandbox;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.nio.file.Path;
@@ -41,8 +45,11 @@ public class DefaultWorkspaceSandboxFacade implements WorkspaceSandboxFacade {
     private final WorkspaceSandboxBackend container;
     private final SandboxRuntime runtime;
     private final SandboxProperties properties;
+    private final WorkspaceLimitsProperties limits;
 
     /**
+     * 兼容旧调用（测试与少量手工装配）：配额使用默认值。
+     *
      * @param sandbox    现有路径校验与宿主工作区根
      * @param directory  目录后端
      * @param container  容器后端；纯目录测试可为空
@@ -52,11 +59,27 @@ public class DefaultWorkspaceSandboxFacade implements WorkspaceSandboxFacade {
     public DefaultWorkspaceSandboxFacade(WorkspaceSandbox sandbox, DirectorySandboxBackend directory,
                                          ContainerSandboxBackend container, SandboxRuntime runtime,
                                          SandboxProperties properties) {
+        this(sandbox, directory, container, runtime, properties, new WorkspaceLimitsProperties());
+    }
+
+    /**
+     * @param sandbox    现有路径校验与宿主工作区根
+     * @param directory  目录后端
+     * @param container  容器后端；纯目录测试可为空
+     * @param runtime    运行态（当前模式、降级、会话标记）
+     * @param properties 模式配置
+     * @param limits     单文件 / 单沙箱配额
+     */
+    @Autowired
+    public DefaultWorkspaceSandboxFacade(WorkspaceSandbox sandbox, DirectorySandboxBackend directory,
+                                         ContainerSandboxBackend container, SandboxRuntime runtime,
+                                         SandboxProperties properties, WorkspaceLimitsProperties limits) {
         this.sandbox = sandbox;
         this.directory = directory;
         this.container = container;
         this.runtime = runtime;
         this.properties = properties;
+        this.limits = limits == null ? new WorkspaceLimitsProperties() : limits;
     }
 
     /**
@@ -102,11 +125,22 @@ public class DefaultWorkspaceSandboxFacade implements WorkspaceSandboxFacade {
         return sandbox.sessionKey(rawSessionId);
     }
 
+    /**
+     * @return 生效的单文件字节上限；播种 / 上传读大文件时与写入配额同源
+     */
+    @Override
+    public long maxFileBytes() {
+        return limits.effectiveMaxFileBytes();
+    }
+
     @Override
     public WorkspaceWriteResult write(String rawSessionId, String fileName, byte[] content,
                                       WorkspaceWriteMode mode, long maxBytes) {
+        requireWritable(rawSessionId);
         Target target = target(rawSessionId, fileName);
         byte[] body = content == null ? new byte[0] : content;
+        // 单文件、单沙箱两道配额都在门面一次做完，工具与播种 / 上传入口不再各自硬编码
+        enforceQuota(target, body.length, mode, maxBytes);
         return call(target, "write",
                 backend -> backend.write(target.sessionKey, target.root, target.relative, body, mode, maxBytes),
                 backend -> backend.write(target.sessionKey, target.root, target.relative, body, mode, maxBytes));
@@ -131,9 +165,28 @@ public class DefaultWorkspaceSandboxFacade implements WorkspaceSandboxFacade {
     @Override
     public List<WorkspaceFileEntry> list(String rawSessionId, int maxDepth, int maxEntries) {
         Target target = sessionTarget(rawSessionId);
-        return call(target, "list",
+        List<WorkspaceFileEntry> entries = call(target, "list",
                 backend -> backend.list(target.sessionKey, target.root, maxDepth, maxEntries),
                 backend -> backend.list(target.sessionKey, target.root, maxDepth, maxEntries));
+        // 运行临时区只在平台内部使用；列目录绝不把 .run / 版本区漏给模型或前端
+        return entries.stream()
+                .filter(entry -> !isReservedPath(entry.relativePath()))
+                .toList();
+    }
+
+    /**
+     * 判断相对路径是否落在平台保留区。只按首段判断，避免误伤普通文件名；
+     * 具体口径与路径校验共用 {@link WorkspaceSandbox#isReservedSegment(String)}，
+     * 因此 {@code lane-N} / {@code .run} / {@code .history} 都不会出现在虚拟列表里。
+     */
+    private static boolean isReservedPath(String relativePath) {
+        if (relativePath == null || relativePath.isBlank()) {
+            return false;
+        }
+        String normalized = relativePath.replace('\\', '/');
+        int slash = normalized.indexOf('/');
+        String first = slash < 0 ? normalized : normalized.substring(0, slash);
+        return WorkspaceSandbox.isReservedSegment(first);
     }
 
     @Override
@@ -144,14 +197,15 @@ public class DefaultWorkspaceSandboxFacade implements WorkspaceSandboxFacade {
             throw new WorkspaceAccessException("执行命令不能为空。");
         }
         // 参数校验完成后才解析后端；未落定会话在这里触发一次懒启动探活
-        SandboxMode mode = runtime.resolveForTool(target.sessionKey);
+        // 按会话级键解析：同一会话的并行线路共用一次 Docker 懒探测，不在每条线上重复卡 4~6 秒
+        SandboxMode mode = runtime.resolveForTool(target.modeKey);
         if (mode == SandboxMode.DIRECTORY) {
             throw new WorkspaceAccessException("当前为目录隔离，不能在沙箱内执行命令。需要执行请启用容器隔离。");
         }
         requireContainerReady();
         try {
             WorkspaceExecResult result = container.exec(target.sessionKey, target.root, command, timeout);
-            runtime.markSession(target.sessionKey, SandboxMode.CONTAINER);
+            markMode(target, SandboxMode.CONTAINER);
             return result;
         } catch (SandboxUnavailableException ex) {
             if (!properties.autoMode()) {
@@ -162,7 +216,7 @@ public class DefaultWorkspaceSandboxFacade implements WorkspaceSandboxFacade {
             // 自动模式运行中失效：可见降级，但执行本身没有目录版兜底，必须明确失败。
             // 本会话固定为目录，后续调用不再探活、不翻回容器。
             runtime.degradeToDirectory(ex.getMessage());
-            runtime.markSession(target.sessionKey, SandboxMode.DIRECTORY);
+            markMode(target, SandboxMode.DIRECTORY);
             throw new WorkspaceAccessException("沙箱已降为目录隔离，本次命令无法执行。请重启 Docker 后重试。");
         }
     }
@@ -170,6 +224,115 @@ public class DefaultWorkspaceSandboxFacade implements WorkspaceSandboxFacade {
     @Override
     public Path resolveHostPath(String rawSessionId, String fileName) {
         return target(rawSessionId, fileName).hostPath;
+    }
+
+    @Override
+    public Path sandboxRoot(String rawSessionId) {
+        return sessionTarget(rawSessionId).root;
+    }
+
+    @Override
+    public Path longTermSessionRoot(String rawSessionId) {
+        if (!sandbox.available()) {
+            throw new WorkspaceAccessException("工作区尚未配置可用目录，无法读写文件。");
+        }
+        return sandbox.longTermSessionRoot(rawSessionId);
+    }
+
+    @Override
+    public Path resolveInsideSandbox(String rawSessionId, String fileName) {
+        return target(rawSessionId, fileName).hostPath;
+    }
+
+    /**
+     * 运行进入失败 / 超时 / 中断后拒绝再写该沙箱；读与下载不受影响。
+     *
+     * @param rawSessionId 原始 sessionId（可带作用域）
+     */
+    private static void requireWritable(String rawSessionId) {
+        WorkspaceScopeCodec.Decoded decoded = WorkspaceScopeCodec.decode(rawSessionId);
+        if (decoded.chain().isEmpty()) {
+            return;
+        }
+        WorkspaceScope scope = new WorkspaceScope(decoded.base(), "", decoded.chain());
+        // 单条线路失败按本线路链键关闭；整次运行超时 / 取消按最外层运行键关闭
+        String chainKey = WorkspaceScopeCodec.encode("", decoded.chain());
+        if (WorkspaceRunGuard.rejects(chainKey) || WorkspaceRunGuard.rejects(scope.runKey())) {
+            throw new WorkspaceAccessException("本次运行已结束，不能再写入工作区；请重新发起一次运行。");
+        }
+    }
+
+    /**
+     * 单文件 + 单沙箱配额。检查发生在真正落盘之前，错误文案只说明上限，不带任何主机路径。
+     *
+     * @param target  已校验目标
+     * @param incoming 本次写入字节数
+     * @param mode    覆盖 / 追加 / 仅新建
+     * @param callerMax 调用方（工具）给的单文件上限；≤0 表示不额外限制
+     */
+    private void enforceQuota(Target target, long incoming, WorkspaceWriteMode mode, long callerMax) {
+        long effectiveFileLimit = limits.effectiveMaxFileBytes();
+        if (callerMax > 0) {
+            effectiveFileLimit = Math.min(effectiveFileLimit, callerMax);
+        }
+        long existing = sizeOf(target.hostPath);
+        // 追加按已有 + 新增算最终大小；覆盖按新内容算；仅新建在文件已存在时交给后端报错
+        long resulting = mode == WorkspaceWriteMode.APPEND ? existing + incoming : incoming;
+        if (resulting > effectiveFileLimit) {
+            throw new WorkspaceAccessException("文件超过单文件上限（" + humanBytes(effectiveFileLimit)
+                    + "），请拆分或压缩后再写入。");
+        }
+        long used = usedBytes(target.root);
+        long delta = Math.max(0L, resulting - existing);
+        long sandboxLimit = limits.effectiveMaxSandboxBytes();
+        if (used + delta > sandboxLimit) {
+            throw new WorkspaceAccessException("当前工作区已超过单沙箱上限（" + humanBytes(sandboxLimit)
+                    + "），请清理不再需要的临时文件后再写入。");
+        }
+    }
+
+    /**
+     * 取已有文件大小；目录或不存在按 0 处理。
+     */
+    private static long sizeOf(Path path) {
+        try {
+            return java.nio.file.Files.isRegularFile(path) ? java.nio.file.Files.size(path) : 0L;
+        } catch (java.io.IOException ex) {
+            return 0L;
+        }
+    }
+
+    /**
+     * 统计沙箱内普通文件总字节。运行 / 线路沙箱通常很小，按写入前现算即可；
+     * 只统计当前沙箱，不把会话长期目录或兄弟线路算进来。
+     */
+    private static long usedBytes(Path root) {
+        if (root == null || !java.nio.file.Files.isDirectory(root)) {
+            return 0L;
+        }
+        try (java.util.stream.Stream<Path> stream = java.nio.file.Files.walk(root)) {
+            return stream.filter(java.nio.file.Files::isRegularFile)
+                    .mapToLong(DefaultWorkspaceSandboxFacade::sizeOf)
+                    .sum();
+        } catch (java.io.IOException ex) {
+            // 统计失败不放行也不误伤：按已用为 0 继续，由后端磁盘错误兜底
+            log.warn("[Agent][sandbox] 统计沙箱占用失败 cause={}", brief(ex.getMessage()));
+            return 0L;
+        }
+    }
+
+    /**
+     * 把字节数转成模型可读的中文上限说明，不带主机路径。
+     */
+    private static String humanBytes(long bytes) {
+        if (bytes >= 1024 * 1024) {
+            long mb = bytes / (1024 * 1024);
+            return mb + " MB";
+        }
+        if (bytes >= 1024) {
+            return (bytes / 1024) + " KB";
+        }
+        return bytes + " 字节";
     }
 
     /**
@@ -185,14 +348,16 @@ public class DefaultWorkspaceSandboxFacade implements WorkspaceSandboxFacade {
     private <T> T call(Target target, String operation,
                        BackendCall<T> dirCall, BackendCall<T> containerCall) {
         // 路径校验已在 target() 完成；这里才解析后端，未落定会话会触发一次懒启动探活
-        SandboxMode mode = runtime.resolveForTool(target.sessionKey);
+        // 按会话级键解析：并行线路的沙箱键各自带作用域摘要，若直接拿来探测，
+        // 每条线 / 每位成员都会重新探一次 Docker；Docker 未起时运行线程会串行卡住数秒
+        SandboxMode mode = runtime.resolveForTool(target.modeKey);
         if (mode == SandboxMode.DIRECTORY) {
             return directoryCall(target, dirCall);
         }
         requireContainerReady();
         try {
             T value = containerCall.apply(container);
-            runtime.markSession(target.sessionKey, SandboxMode.CONTAINER);
+            markMode(target, SandboxMode.CONTAINER);
             return value;
         } catch (SandboxUnavailableException ex) {
             if (!properties.autoMode()) {
@@ -207,7 +372,7 @@ public class DefaultWorkspaceSandboxFacade implements WorkspaceSandboxFacade {
             log.warn("[Agent][sandbox] operation={} session={} fallback=directory cause={}",
                     operation, target.sessionKey, brief(ex.getMessage()));
             if (dirCall == null) {
-                runtime.markSession(target.sessionKey, SandboxMode.DIRECTORY);
+                markMode(target, SandboxMode.DIRECTORY);
                 throw new WorkspaceAccessException("沙箱不可用：" + ex.getMessage());
             }
             return directoryCall(target, dirCall);
@@ -219,8 +384,23 @@ public class DefaultWorkspaceSandboxFacade implements WorkspaceSandboxFacade {
             throw new WorkspaceAccessException("当前操作不支持目录隔离。");
         }
         T value = dirCall.apply(directory);
-        runtime.markSession(target.sessionKey, SandboxMode.DIRECTORY);
+        markMode(target, SandboxMode.DIRECTORY);
         return value;
+    }
+
+    /**
+     * 同时落下会话级与作用域级模式。
+     *
+     * <p>会话级键用于后续所有线路的探测缓存（一次探测，全线路共享）；
+     * 作用域级键保留给 {@code WorkspaceCommandTool#sessionModeOf} 等既有读取方，
+     * 避免它们读到 null 后又触发一次探测。
+     *
+     * @param target 已解析目标
+     * @param mode   本次实际使用的后端
+     */
+    private void markMode(Target target, SandboxMode mode) {
+        runtime.markSession(target.modeKey, mode);
+        runtime.markSession(target.sessionKey, mode);
     }
 
     /**
@@ -254,7 +434,8 @@ public class DefaultWorkspaceSandboxFacade implements WorkspaceSandboxFacade {
         Path root = sandbox.sessionRoot(rawSessionId);
         Path host = sandbox.resolveInside(root, fileName);
         sandbox.rejectExecutable(host.getFileName().toString());
-        return new Target(key, root, host, WorkspaceSandbox.relativeOf(root, host));
+        return new Target(key, sandbox.baseSessionKey(rawSessionId), root, host,
+                WorkspaceSandbox.relativeOf(root, host));
     }
 
     /**
@@ -269,7 +450,7 @@ public class DefaultWorkspaceSandboxFacade implements WorkspaceSandboxFacade {
         }
         String key = sandbox.sessionKey(rawSessionId);
         Path root = sandbox.sessionRoot(rawSessionId);
-        return new Target(key, root, root, "");
+        return new Target(key, sandbox.baseSessionKey(rawSessionId), root, root, "");
     }
 
     private static String brief(String text) {
@@ -283,12 +464,13 @@ public class DefaultWorkspaceSandboxFacade implements WorkspaceSandboxFacade {
     /**
      * 已校验、已归一的工作区目标。
      *
-     * @param sessionKey 归一化会话键
+     * @param sessionKey 归一化会话键（含作用域摘要，用于容器槽位与日志）
+     * @param modeKey    会话级沙箱键（不含作用域摘要）；同一会话的并行线路共用一次探测结果
      * @param root       宿主会话工作区根
      * @param hostPath   已通过越界校验的宿主路径
      * @param relative   相对会话根的 / 分隔路径
      */
-    private record Target(String sessionKey, Path root, Path hostPath, String relative) {
+    private record Target(String sessionKey, String modeKey, Path root, Path hostPath, String relative) {
     }
 
     /**

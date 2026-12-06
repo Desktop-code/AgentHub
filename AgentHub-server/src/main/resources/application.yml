@@ -131,6 +131,11 @@ agenthub:
       tmpfs-size: 64m
       # 可选的可写层磁盘上限（Docker --storage-opt size=...）；不支持时自动去掉重试
       disk-limit: ${AGENTHUB_WORKSPACE_SANDBOX_DISK_LIMIT:}
+    # 单文件 / 单沙箱配额：写入、上传、播种与上游产物拷贝共用同一套上限，超限返回中文错误。
+    # 默认单文件 4MB（与现网文件工具一致）、单沙箱 64MB；只算当前运行 / 线路，不含会话长期目录。
+    limits:
+      max-file-bytes: ${AGENTHUB_WORKSPACE_MAX_FILE_BYTES:4194304}
+      max-sandbox-bytes: ${AGENTHUB_WORKSPACE_MAX_SANDBOX_BYTES:67108864}
   crypto:
     # 当前主密钥：32 字节，只从环境变量或仓库外 config/ 注入；为空启动即失败，禁止写真实密钥。
     # 新写入一律用它加密，密文带 v2 前缀与密钥指纹。

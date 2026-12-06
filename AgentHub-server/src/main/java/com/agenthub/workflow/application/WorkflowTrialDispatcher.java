@@ -1,6 +1,13 @@
 package com.agenthub.workflow.application;
 
 import cn.dev33.satoken.stp.StpUtil;
+import com.agenthub.runtime.application.WorkspaceActiveRunRegistry;
+import com.agenthub.runtime.application.WorkspaceHandoverService;
+import com.agenthub.runtime.application.WorkspaceRunJournal;
+import com.agenthub.runtime.application.WorkspaceSeedService;
+import com.agenthub.runtime.domain.model.WorkspaceRunKind;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceScope;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceScopeContext;
 import com.agenthub.workflow.domain.enums.WorkflowRunStatus;
 import com.agenthub.workflow.domain.model.WorkflowRun;
 import com.agenthub.workflow.domain.repository.WorkflowRunRepository;
@@ -50,6 +57,8 @@ public class WorkflowTrialDispatcher {
      * 不能因为 runtime 侧还要反向依赖 workflow 的只读入口而形成构造环。
      */
     private final ObjectProvider<WorkflowTrialLive> trialLive;
+    private final ObjectProvider<WorkspaceSeedService> workspaceSeed;
+    private final ObjectProvider<WorkspaceHandoverService> workspaceHandover;
 
     /**
      * 单测构造：不接直播，行为与接入前一致。
@@ -60,7 +69,21 @@ public class WorkflowTrialDispatcher {
      */
     public WorkflowTrialDispatcher(WorkflowEngine engine, WorkflowRunRepository runs,
                                    @Qualifier("workflowTrialExecutor") Executor executor) {
-        this(engine, runs, executor, null);
+        this(engine, runs, executor, null, null, null);
+    }
+
+    /**
+     * 兼容旧装配：工作区播种 / 上交不接线。
+     *
+     * @param engine    调度引擎
+     * @param runs      运行仓储
+     * @param executor  调度池
+     * @param trialLive 直播挂载口；可空
+     */
+    public WorkflowTrialDispatcher(WorkflowEngine engine, WorkflowRunRepository runs,
+                                   @Qualifier("workflowTrialExecutor") Executor executor,
+                                   ObjectProvider<WorkflowTrialLive> trialLive) {
+        this(engine, runs, executor, trialLive, null, null);
     }
 
     /**
@@ -68,15 +91,21 @@ public class WorkflowTrialDispatcher {
      * @param runs      运行仓储（拒绝入队时收口、执行前重读）
      * @param executor  调试调度池；单测可换成当前线程
      * @param trialLive 调试试跑直播挂载口；可空
+     * @param workspaceSeed 运行前播种；可空（窄测 / 未装配）
+     * @param workspaceHandover 终态上交；可空（窄测 / 未装配）
      */
     @Autowired
     public WorkflowTrialDispatcher(WorkflowEngine engine, WorkflowRunRepository runs,
                                    @Qualifier("workflowTrialExecutor") Executor executor,
-                                   ObjectProvider<WorkflowTrialLive> trialLive) {
+                                   ObjectProvider<WorkflowTrialLive> trialLive,
+                                   ObjectProvider<WorkspaceSeedService> workspaceSeed,
+                                   ObjectProvider<WorkspaceHandoverService> workspaceHandover) {
         this.engine = engine;
         this.runs = runs;
         this.executor = executor;
         this.trialLive = trialLive;
+        this.workspaceSeed = workspaceSeed;
+        this.workspaceHandover = workspaceHandover;
     }
 
     /**
@@ -199,11 +228,22 @@ public class WorkflowTrialDispatcher {
             }
             WorkflowTrialLive live = liveOrNull();
             WorkflowRunListener listener = openLive(live, fresh, reply);
+            // 工作流整段运行共用一份临时沙箱；节点在本沙箱下再领自己的内层目录
+            WorkspaceScope runScope = workspaceScopeOf(fresh);
+            long scopedSessionId = fresh.getWorkbenchSessionId() != null && fresh.getWorkbenchSessionId() > 0
+                    ? fresh.getWorkbenchSessionId() : runId;
+            WorkspaceScopeContext.bind(runScope);
+            WorkspaceActiveRunRegistry.bind(scopedSessionId, runScope);
+            WorkspaceRunJournal.begin(runScope);
+            seedWorkspace(runScope, fresh);
             try {
                 engine.execute(fresh, operatorId, listener);
             } finally {
                 // 与 open 同线程成对收口：直播最后一帧按库里终态落定，节点过程范围同时释放
                 finishLive(live, listener, runId);
+                settleWorkspace(runScope, runId);
+                WorkspaceScopeContext.clear();
+                WorkspaceActiveRunRegistry.clear(scopedSessionId);
             }
         } catch (RuntimeException ex) {
             log.warn("后台试跑调度失败 runId={} type={}", runId, ex.getClass().getSimpleName());
@@ -216,6 +256,66 @@ public class WorkflowTrialDispatcher {
             } else {
                 RequestContextHolder.resetRequestAttributes();
             }
+        }
+    }
+
+    /**
+     * 工作流整段运行的作用域。工作台发起的运行挂到工作台会话，独立调试挂到 runId；
+     * 只决定目录归属，不改变运行 / 计时语义。
+     *
+     * @param run 已落库的运行
+     * @return 最外层工作流作用域
+     */
+    private WorkspaceScope workspaceScopeOf(WorkflowRun run) {
+        long sandboxSession = run.getWorkbenchSessionId() != null && run.getWorkbenchSessionId() > 0
+                ? run.getWorkbenchSessionId() : run.getId();
+        String base = "trial-" + sandboxSession;
+        return WorkspaceScope.root(base, base, WorkspaceRunKind.WORKFLOW,
+                String.valueOf(run.getWorkflowId()), String.valueOf(run.getId()));
+    }
+
+    /**
+     * 运行开始按输入与清单做一次播种；未装配或失败都只记日志，不阻断工作流。
+     *
+     * @param scope 本次工作流作用域
+     * @param run   运行实例
+     */
+    private void seedWorkspace(WorkspaceScope scope, WorkflowRun run) {
+        WorkspaceSeedService seed = workspaceSeed == null ? null : workspaceSeed.getIfAvailable();
+        if (seed == null) {
+            return;
+        }
+        try {
+            seed.seed(scope, run.getInputJson(), null);
+        } catch (RuntimeException ex) {
+            log.warn("工作流运行前播种失败 runId={} type={}", run.getId(), ex.getClass().getSimpleName());
+        }
+    }
+
+    /**
+     * 终态收口：只有整段成功才上交已结算线路；失败 / 取消 / 等待一律保留临时目录。
+     *
+     * @param scope 本次工作流作用域
+     * @param runId 运行主键
+     */
+    private void settleWorkspace(WorkspaceScope scope, Long runId) {
+        try {
+            WorkspaceHandoverService handover = workspaceHandover == null ? null : workspaceHandover.getIfAvailable();
+            WorkflowRun latest = runs.findById(runId).orElse(null);
+            if (handover != null && latest != null
+                    && WorkflowRunStatus.SUCCESS == WorkflowRunStatus.parse(latest.getStatus())
+                    && !WorkspaceRunJournal.aborted(scope)) {
+                // 整段成功：内层节点先交给本工作流临时沙箱，再统一交给会话根
+                WorkspaceRunJournal.success(scope);
+                handover.handover(scope, WorkspaceRunJournal.successes(scope));
+                if (!WorkspaceRunJournal.hasFailure(scope)) {
+                    handover.finish(scope);
+                }
+            }
+        } catch (RuntimeException ex) {
+            log.warn("工作流运行结束上交失败 runId={} type={}", runId, ex.getClass().getSimpleName());
+        } finally {
+            WorkspaceRunJournal.end(scope);
         }
     }
 

@@ -26,6 +26,9 @@ import com.agenthub.runtime.domain.service.TrialFailure;
 import com.agenthub.runtime.domain.service.TrialProgress;
 import com.agenthub.runtime.domain.service.WorkbenchChoiceCollector;
 import com.agenthub.runtime.domain.service.sandbox.SandboxCallSignals;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceScope;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceScopeCodec;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceScopeContext;
 import com.agenthub.runtime.infra.agentscope.builtin.MaScratchTool;
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.RuntimeContext;
@@ -291,9 +294,16 @@ public class ReActTrialExecutor {
                 .toolExecutionConfig(toolExec)
                 .build()) {
             // 近轮已经由 Redis 窗口拼进用户消息。这里每轮换一把状态键，避免引擎再把旧对话拼一次
+            // 文件工具只能拿到 sessionId：把服务端作用域编进尾部，模型看不到运行 id / 线路号 / 主机路径
+            String stateSessionId = "trial-" + sessionId + "-agent-" + plan.getAgentId()
+                    + "-" + System.nanoTime();
+            WorkspaceScope scope = WorkspaceScopeContext.current();
+            if (scope != null && !scope.chain().isEmpty()) {
+                stateSessionId = WorkspaceScopeCodec.encode(stateSessionId, scope.chain());
+            }
             RuntimeContext context = RuntimeContext.builder()
                     .userId(Long.toString(userId))
-                    .sessionId("trial-" + sessionId + "-agent-" + plan.getAgentId() + "-" + System.nanoTime())
+                    .sessionId(stateSessionId)
                     .build();
             TrialEventCollector collector = new TrialEventCollector(progress, budget, true, sandboxSignals);
             // 终答源码回显守卫只在本轮真的写过文件时生效

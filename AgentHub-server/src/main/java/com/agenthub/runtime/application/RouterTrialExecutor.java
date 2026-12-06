@@ -195,6 +195,8 @@ public class RouterTrialExecutor {
     private final CompeteTopology competeTopology;
     /** 方案主本轮计划生成；未装配 / 旧方案 / 智能网关为空，行为与改前一致 */
     private final SchemePlanCoordinator schemePlanCoordinator;
+    /** 线路工作区播种；窄测 / 旧装配为空时不播种，只保留临时目录隔离 */
+    private final WorkspaceSeedService workspaceSeed;
 
     /**
      * 兼容构造：未装配工作流委托（窄测沿用）。
@@ -216,7 +218,7 @@ public class RouterTrialExecutor {
                                PlanTrialExecutor planRunner, ChildPlanApprovalRegistry childApprovals,
                                ThreadPoolTaskExecutor routerTaskExecutor) {
         this(routes, agents, loader, react, prompts, limitResolver, memory, planRunner, childApprovals,
-                routerTaskExecutor, null, null);
+                routerTaskExecutor, null, null, null);
     }
 
     /**
@@ -241,7 +243,7 @@ public class RouterTrialExecutor {
                                ThreadPoolTaskExecutor routerTaskExecutor,
                                SchemePlanCoordinator schemePlanCoordinator) {
         this(routes, agents, loader, react, prompts, limitResolver, memory, planRunner, childApprovals,
-                routerTaskExecutor, null, schemePlanCoordinator);
+                routerTaskExecutor, null, schemePlanCoordinator, null);
     }
 
     /**
@@ -266,7 +268,7 @@ public class RouterTrialExecutor {
                                ThreadPoolTaskExecutor routerTaskExecutor,
                                WorkflowTargetRunner workflowTargets) {
         this(routes, agents, loader, react, prompts, limitResolver, memory, planRunner, childApprovals,
-                routerTaskExecutor, workflowTargets, null);
+                routerTaskExecutor, workflowTargets, null, null);
     }
 
     /**
@@ -292,7 +294,8 @@ public class RouterTrialExecutor {
                                PlanTrialExecutor planRunner, ChildPlanApprovalRegistry childApprovals,
                                @Qualifier("routerTaskExecutor") ThreadPoolTaskExecutor routerTaskExecutor,
                                WorkflowTargetRunner workflowTargets,
-                               SchemePlanCoordinator schemePlanCoordinator) {
+                               SchemePlanCoordinator schemePlanCoordinator,
+                               WorkspaceSeedService workspaceSeed) {
         this.routes = routes;
         this.agents = agents;
         this.candidateLoader = new RouterCandidateLoader(routes, agents);
@@ -307,6 +310,7 @@ public class RouterTrialExecutor {
         this.routerTaskExecutor = routerTaskExecutor;
         this.workflowTargets = workflowTargets;
         this.schemePlanCoordinator = schemePlanCoordinator;
+        this.workspaceSeed = workspaceSeed;
         // 汇总（CONCAT/SUMMARIZE/VOTE）与判路由模型解析由协作者承担；构造参数只做装配，不在这里分派
         this.answers = new AnswerAggregator(loader, prompts, react);
         // 判路由决策独立成 RouterJudge：模板拓扑只依赖一个「选谁 / 按什么顺序」的结果，
@@ -315,7 +319,7 @@ public class RouterTrialExecutor {
         // 子执行同样在构造器内装配：模板执行器只保留「选谁、按什么顺序跑」的编排决策；
         // 刀5 命中 MA 候选时用 this::runMaTarget 回到本执行器，刀5B 工作流候选走注入的实现
         this.children = new ChildRunner(loader, react, memory, planRunner, childApprovals, routerTaskExecutor,
-                this::runMaTarget, workflowTargets, answers);
+                this::runMaTarget, workflowTargets, answers, workspaceSeed);
         // 组装与固定模板拓扑同样在构造器内装配：直播出口与停等边界判定仍由本执行器持有，按回调注入
         this.assembler = new RouterOutcomeAssembler();
         this.fixedTopology = new FixedTopology(candidateLoader, children, answers, assembler,

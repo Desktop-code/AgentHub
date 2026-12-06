@@ -35,10 +35,11 @@ final class SseTextBatcher {
      */
     interface Sink {
         /**
-         * @param kind 该段文本的类型
-         * @param text 合并后的完整文本，非空
+         * @param kind          该段文本的类型
+         * @param text          合并后的完整文本，非空
+         * @param participantId 该段文本所属参与者；无归属时为空串。合批不得把两位参与者的正文拼进同一段
          */
-        void write(Kind kind, String text);
+        void write(Kind kind, String text, String participantId);
     }
 
     private final SseBatchOptions options;
@@ -53,6 +54,14 @@ final class SseTextBatcher {
     private int pendingBytes;
     /** 当前这段开始攒的时刻（纳秒），用于时间窗判定 */
     private long windowStartNanos;
+    /**
+     * 当前缓冲归属的参与者。
+     *
+     * <p>Router 多子并行时两路会同时推增量；如果只按类型合批，A 的半句话会和 B 的增量
+     * 拼进同一帧，前端再按「最后一次身份帧」归属，就会切出半截词、串到别人卡上。
+     * 因此归属一变化就必须先发上一段，绝不跨参与者合并。
+     */
+    private String participantId = "";
 
     /**
      * @param options   时间窗与字节上限
@@ -66,18 +75,33 @@ final class SseTextBatcher {
     }
 
     /**
-     * 收下一段正文。可能触发「先发上一段」，也可能把本段攒着。
+     * 收下一段无归属的正文（兼容旧调用）。等价于 {@code accept(kind, text, "")}。
      *
      * @param kind 文本类型，不可为 null
      * @param text 本段文本，空串直接忽略
      */
     void accept(Kind kind, String text) {
+        accept(kind, text, "");
+    }
+
+    /**
+     * 收下一段正文。可能触发「先发上一段」，也可能把本段攒着。
+     *
+     * <p>归属变化（不同参与者）与类型变化一样必须先发上一段：并行线路的增量绝不能
+     * 合进同一个字符串，否则调用方回放时无法再拆开，正文就会出现半句话拼接与半截词。
+     *
+     * @param kind          文本类型，不可为 null
+     * @param text          本段文本，空串直接忽略
+     * @param participantId 本段所属参与者；无归属时传空串
+     */
+    void accept(Kind kind, String text, String participantId) {
         if (text == null || text.isEmpty()) {
             return;
         }
+        String owner = participantId == null ? "" : participantId;
         long now = nanoClock.getAsLong();
-        // 类型切换：思考与正文不能混进同一帧，先把上一段落地
-        if (pendingBytes > 0 && this.kind != kind) {
+        // 类型或归属切换：思考与正文、A 与 B 的增量不能混进同一帧，先把上一段落地
+        if (pendingBytes > 0 && (this.kind != kind || !owner.equals(this.participantId))) {
             flush();
         } else if (pendingBytes > 0 && pendingBytes >= options.maxBytes()) {
             // 上一次追加已触顶却没发出去（正常不会发生），这里兜一层，保证字节上限是硬约束
@@ -89,6 +113,7 @@ final class SseTextBatcher {
         // 缓冲区空出来才是新一段的起点，时间窗从这一刻开始算
         if (pendingBytes == 0) {
             this.kind = kind;
+            this.participantId = owner;
             windowStartNanos = now;
         }
         buffer.append(text);
@@ -107,12 +132,14 @@ final class SseTextBatcher {
             return;
         }
         Kind pendingKind = kind;
+        String pendingOwner = participantId;
         String text = buffer.toString();
         // 先清空再写：万一写出路径异常，也不会把同一段文本重复发第二次
         buffer.setLength(0);
         pendingBytes = 0;
         kind = null;
-        sink.write(pendingKind, text);
+        participantId = "";
+        sink.write(pendingKind, text, pendingOwner == null ? "" : pendingOwner);
     }
 
     /**

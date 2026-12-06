@@ -19,10 +19,22 @@ import java.util.List;
  */
 public interface WorkspaceSandboxFacade {
 
+    /** 默认单文件字节上限：4MB，与文件工具既有上限一致；配置覆盖后以门面返回值为准 */
+    long DEFAULT_MAX_FILE_BYTES = 4L * 1024 * 1024;
+
     /**
      * @return true 表示宿主工作区根可用；false 时所有读写都应被拒绝
      */
     boolean available();
+
+    /**
+     * 单文件上限。播种 / 上传 / 工具读取都从这里取，避免各处各写一套硬编码。
+     *
+     * @return 生效的单文件字节上限
+     */
+    default long maxFileBytes() {
+        return DEFAULT_MAX_FILE_BYTES;
+    }
 
     /**
      * @return 当前进程实际选定的后端
@@ -130,4 +142,32 @@ public interface WorkspaceSandboxFacade {
      * @throws WorkspaceAccessException 会话缺失或路径越界
      */
     Path resolveHostPath(String rawSessionId, String fileName);
+
+    /**
+     * 当前运行 / 线路沙箱根。播种、上交、清单登记使用；没有作用域时即会话根。
+     *
+     * <p>只给平台内部服务使用，不向模型或前端透出。
+     *
+     * @param rawSessionId 原始 sessionId（可带运行作用域编码）
+     * @return 当前沙箱根
+     */
+    Path sandboxRoot(String rawSessionId);
+
+    /**
+     * 会话长期根。上交目标与「运行前已有文件」扫描使用，绝不指向临时运行目录。
+     *
+     * @param rawSessionId 原始 sessionId（可带运行作用域编码）
+     * @return 会话根
+     */
+    Path longTermSessionRoot(String rawSessionId);
+
+    /**
+     * 把相对文件名解析成当前沙箱内宿主路径。仍走同一套路径校验与后缀黑名单。
+     *
+     * @param rawSessionId 原始 sessionId
+     * @param fileName     相对文件名
+     * @return 已校验的宿主路径
+     * @throws WorkspaceAccessException 会话缺失或路径越界
+     */
+    Path resolveInsideSandbox(String rawSessionId, String fileName);
 }

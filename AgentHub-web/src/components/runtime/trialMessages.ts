@@ -64,7 +64,7 @@ export function turnsFromEvents(events: TrialEvent[]): ChatTurn[] {
     }
     if (item.eventType === 'participant') {
       const who = readParticipantEvent(item)
-      // 只认 begin：begin=false 是直播增量定向，回放不靠它换人
+      // 只认 begin 建块：begin=false 是「后续正文归谁」，不新建成员卡
       if (who?.begin) {
         active = who
         /*
@@ -115,6 +115,17 @@ export function turnsFromEvents(events: TrialEvent[]): ChatTurn[] {
         const end = readParticipantEnd(item)
         if (end && assistant) {
           appendParticipantEnd(assistant, end)
+        } else {
+          /*
+           * 纯归属切换（begin=false 且无 state）：并行两路交替流式时，快照 / 落库
+           * 会在正文前补一帧「后面这段归谁」。回放必须跟着换人，否则后到的增量
+           * 会整段挂到最近一次 begin 的那位名下，另一路只剩碎片。
+           * 只换 active，不建块、不登记交接目标。
+           */
+          const switched = readParticipantSwitch(item)
+          if (switched) {
+            active = switched
+          }
         }
       }
       const block = participantBeginBlock(item)
@@ -3773,9 +3784,9 @@ function blockFromEvent(item: TrialEvent): AssistantBlock | undefined {
     return text ? { kind: 'error', text } : undefined
   }
   /*
-   * 参与者身份帧（后端只记 begin）：刷新时读的是进行中一轮的内存快照，
-   * 此刻该步可能还没产出任何思考 / 工具。补一条占位路由块，页面才能与实时一致地先出块。
-   * begin=false 的归属切换不建块（那是给实时增量定向用的，回放不需要）。
+   * 参与者身份帧：刷新时读的是进行中一轮的内存快照，此刻该步可能还没产出任何思考 / 工具。
+   * 补一条占位路由块，页面才能与实时一致地先出块。
+   * begin=false 的归属切换不建块，但会在主循环里切换 active（见 {@link readParticipantSwitch}）。
    */
   if (item.eventType === 'participant') {
     return participantBeginBlock(item)
@@ -3840,6 +3851,43 @@ function readParticipantEvent(item: TrialEvent): (ReplaySpeaker & { begin: boole
     kind: (chunk.kind || '').trim(),
     routeKey: (chunk.routeKey || '').trim(),
     begin: true,
+    depth: typeof chunk.depth === 'number' ? chunk.depth : undefined
+  }
+}
+
+/**
+ * 读一条纯归属切换帧（{@code begin=false} 且没有 {@code state}）。所属域：runtime（前端回放）。
+ *
+ * <p>为什么必须认：并行两路同时流式时，内存快照 / 失败补写会在每段正文前补一帧归属，
+ * 让 A 的增量与 B 的增量各自落到自己的成员卡。回放若只认 begin，后到的正文会按
+ * 「最近一次开始的成员」归属，A 的卡上就会出现 B 的句子并切出半截词。
+ *
+ * <p>与终态帧的区分：带 {@code state} 的是收口，不能拿来切换说话人；这里只认没有 state 的帧。
+ *
+ * @param item 回放事件
+ * @return 切换后的说话人；不是合法归属帧时为 undefined
+ */
+function readParticipantSwitch(item: TrialEvent): ReplaySpeaker | undefined {
+  const raw = (item.contentText || '').trim()
+  if (!raw || raw[0] !== '{') {
+    return undefined
+  }
+  let chunk: { id?: string; name?: string; kind?: string; depth?: number; begin?: boolean; state?: string }
+  try {
+    chunk = JSON.parse(raw)
+  } catch {
+    return undefined
+  }
+  const id = (chunk?.id || '').trim()
+  const name = (chunk?.name || '').trim()
+  // begin=true 是建块帧，带 state 的是终态帧；两者都不是纯归属切换
+  if (!chunk || chunk.begin === true || (chunk.state || '').trim() || !id || !name) {
+    return undefined
+  }
+  return {
+    id,
+    name,
+    kind: (chunk.kind || '').trim(),
     depth: typeof chunk.depth === 'number' ? chunk.depth : undefined
   }
 }

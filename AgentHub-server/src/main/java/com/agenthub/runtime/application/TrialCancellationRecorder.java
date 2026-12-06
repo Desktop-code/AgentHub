@@ -84,6 +84,12 @@ public class TrialCancellationRecorder {
             List<RunEvent> persisted = events.listBySessionId(sessionId);
             Set<String> seen = new HashSet<>();
             Set<String> persistedTypes = new HashSet<>();
+            /*
+             * 归属帧按「同键出现次数」去重，而不是按类型一刀切：
+             * A → B → A 的切换正文会重复，若某类事件已落库就整类跳过，
+             * 中断回放会丢掉后一次切换，把 B 的正文挂回 A。
+             */
+            Map<String, Integer> persistedParticipantCounts = new HashMap<>();
             // 库里已有的工作流卡片：按编码 / 名字找同一张，停止补写时优先保留库里更新的那份
             Map<String, RunEvent> persistedWorkflows = new HashMap<>();
             boolean closure = false;
@@ -97,6 +103,10 @@ public class TrialCancellationRecorder {
                 }
                 if (type != null) {
                     persistedTypes.add(type.trim().toLowerCase());
+                }
+                if (type != null && "participant".equalsIgnoreCase(type.trim())) {
+                    persistedParticipantCounts.merge(
+                            eventKey(type, row.getContentText(), row.getSummary()), 1, Integer::sum);
                 }
                 if ("workflow".equalsIgnoreCase(type)) {
                     String cardKey = WorkflowRunJson.cardKey(row.getContentText());
@@ -153,11 +163,18 @@ public class TrialCancellationRecorder {
                             continue;
                         }
                     }
-                } else if (persistedTypes.contains(code)) {
+                } else if (!"participant".equals(code) && persistedTypes.contains(code)) {
                     continue;
                 }
                 String key = eventKey(type, item.getContentText(), item.getSummary());
-                if (seen.contains(key)) {
+                if ("participant".equals(code)) {
+                    // 同键归属帧允许重复；只抵扣库里已经落过的次数
+                    Integer left = persistedParticipantCounts.get(key);
+                    if (left != null && left > 0) {
+                        persistedParticipantCounts.put(key, left - 1);
+                        continue;
+                    }
+                } else if (seen.contains(key)) {
                     continue;
                 }
                 EventType kind = eventTypeOf(type);

@@ -3,6 +3,8 @@ package com.agenthub.runtime.application;
 import com.agenthub.common.error.BizException;
 import com.agenthub.common.error.ErrorCode;
 import com.agenthub.runtime.domain.service.WorkspaceAccessException;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceScope;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceSandboxFacade;
 import com.agenthub.runtime.infra.agentscope.builtin.WorkspaceFileTool;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -31,14 +33,18 @@ public class WorkspaceDownloadAppService {
 
     private final WorkspaceFileTool files;
     private final TrialAccess access;
+    private final WorkspaceSandboxFacade facade;
 
     /**
      * @param files  沙箱解析与文件系统访问
      * @param access 会话归属校验（只认当前登录用户）
+     * @param facade 当前运行沙箱根解析；运行中文件尚未上交时从这里取
      */
-    public WorkspaceDownloadAppService(WorkspaceFileTool files, TrialAccess access) {
+    public WorkspaceDownloadAppService(WorkspaceFileTool files, TrialAccess access,
+                                       WorkspaceSandboxFacade facade) {
         this.files = files;
         this.access = access;
+        this.facade = facade;
     }
 
     /**
@@ -58,6 +64,16 @@ public class WorkspaceDownloadAppService {
         Path path;
         try {
             path = files.resolveForDownload(String.valueOf(sessionId), fileName);
+            if (!Files.exists(path)) {
+                // 运行中文件可能还没上交：先找成员线路，再找运行根；都没命中才算不存在
+                for (WorkspaceScope active : WorkspaceActiveRunRegistry.scopes(sessionId)) {
+                    Path candidate = facade.resolveHostPath(active.scopedSessionId(), fileName);
+                    if (Files.isRegularFile(candidate)) {
+                        path = candidate;
+                        break;
+                    }
+                }
+            }
         } catch (WorkspaceAccessException ex) {
             // 拒绝原因已是人话，且不含绝对路径；按参数错误返回，不暴露内部目录结构
             throw new BizException(ErrorCode.BAD_REQUEST, ex.getMessage());

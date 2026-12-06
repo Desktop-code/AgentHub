@@ -121,6 +121,93 @@ class TrialLiveBufferTest {
         assertThat(buffer.snapshot(17L).get(1).getContentText()).isEqualTo("先说一句");
     }
 
+    /**
+     * 并行两路同时流式：各自正文必须保持独立，不能按「末尾同类型」拼进同一条。
+     */
+    @Test
+    void parallelParticipantsKeepTextApart() {
+        TrialLiveBuffer buffer = new TrialLiveBuffer();
+        buffer.begin(18L, 1, "两路并行");
+        TrialLiveBuffer.Recorder recorder = buffer.recorder(18L);
+        ParticipantView game = ParticipantView.agent("p-1-game", "游戏实现", "game_implement", 1);
+        ParticipantView copy = ParticipantView.agent("p-1-copy", "文稿起草", "copy_write", 1);
+
+        recorder.beginParticipant(game);
+        recorder.attributeParticipant(game.id());
+        recorder.assistant("棋盘用 minimax。");
+        recorder.beginParticipant(copy);
+        recorder.attributeParticipant(copy.id());
+        recorder.assistant("市集主稿写到展架海报。");
+        // 游戏线返工：同一成员的第二轮正文必须回到自己的桶，不得接在文稿后面
+        recorder.attributeParticipant(game.id());
+        recorder.assistant("返工后补 locked 判断。");
+
+        List<EventResp> snapshot = buffer.snapshot(18L);
+        List<String> texts = snapshot.stream()
+                .filter(item -> "assistant".equals(item.getEventType()))
+                .map(EventResp::getContentText)
+                .toList();
+
+        // 两路各自的独特文句都要在，且任何一条事件都不得同时含有对方的关键词
+        assertThat(texts).anyMatch(text -> text.contains("minimax"));
+        assertThat(texts).anyMatch(text -> text.contains("locked"));
+        assertThat(texts).anyMatch(text -> text.contains("市集"));
+        assertThat(texts).anyMatch(text -> text.contains("展架海报"));
+        assertThat(texts)
+                .filteredOn(text -> text.contains("minimax") || text.contains("locked"))
+                .allMatch(text -> !text.contains("市集") && !text.contains("展架海报"));
+        assertThat(texts)
+                .filteredOn(text -> text.contains("市集") || text.contains("展架海报"))
+                .allMatch(text -> !text.contains("minimax") && !text.contains("locked"));
+        // 归属切换帧必须能区分两位参与者，回放才不会按最近一次 begin 串线
+        assertThat(snapshot).extracting(EventResp::getEventType).contains("participant");
+        assertThat(snapshot.stream()
+                .filter(item -> "participant".equals(item.getEventType()))
+                .map(EventResp::getContentText)
+                .anyMatch(text -> text.contains("\"id\":\"p-1-game\"") && text.contains("\"begin\":false")))
+                .isTrue();
+    }
+
+    /**
+     * 并行 token 级交替不得把快照事件行数打成 token 数。
+     *
+     * <p>失败补写按快照逐行落库：两路各推 500 个增量，若每段新开一行，
+     * 一次流式就会写出上千行（刷新要渲染上千气泡）。分桶后应只按参与者合并，
+     * 行数有界且每条正文仍只含自己那一路的字。
+     */
+    @Test
+    void alternatingDeltasProduceBoundedRows() {
+        TrialLiveBuffer buffer = new TrialLiveBuffer();
+        buffer.begin(19L, 1, "两路并行");
+        TrialLiveBuffer.Recorder recorder = buffer.recorder(19L);
+        ParticipantView game = ParticipantView.agent("p-1-game", "游戏实现", "game_implement", 1);
+        ParticipantView copy = ParticipantView.agent("p-1-copy", "文稿起草", "copy_write", 1);
+        recorder.beginParticipant(game);
+        recorder.beginParticipant(copy);
+
+        for (int i = 0; i < 500; i++) {
+            recorder.attributeParticipant(game.id());
+            recorder.assistant("minimax-" + i + ";");
+            recorder.attributeParticipant(copy.id());
+            recorder.assistant("市集-" + i + ";");
+        }
+
+        List<EventResp> snapshot = buffer.snapshot(19L);
+        List<EventResp> assistant = snapshot.stream()
+                .filter(item -> "assistant".equals(item.getEventType()))
+                .toList();
+        // 两路各一条正文事件；身份帧只按实际切换补，不随 token 增长
+        assertThat(assistant).hasSize(2);
+        // 用户 + 两次 begin + 两次归属切换 + 两路正文各一条 = 7 行，与 token 数无关
+        assertThat(snapshot).hasSize(7);
+        assertThat(assistant)
+                .filteredOn(item -> item.getContentText().contains("minimax"))
+                .allMatch(item -> !item.getContentText().contains("市集"));
+        assertThat(assistant)
+                .filteredOn(item -> item.getContentText().contains("市集"))
+                .allMatch(item -> !item.getContentText().contains("minimax"));
+    }
+
     @Test
     void clearRemovesSnapshot() {
         TrialLiveBuffer buffer = new TrialLiveBuffer();

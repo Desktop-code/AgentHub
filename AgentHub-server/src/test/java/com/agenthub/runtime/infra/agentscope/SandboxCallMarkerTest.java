@@ -206,5 +206,20 @@ class SandboxCallMarkerTest {
         public Path resolveHostPath(String rawSessionId, String fileName) throws WorkspaceAccessException {
             throw new UnsupportedOperationException();
         }
+
+        @Override
+        public Path resolveInsideSandbox(String rawSessionId, String fileName) throws WorkspaceAccessException {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public Path sandboxRoot(String rawSessionId) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public Path longTermSessionRoot(String rawSessionId) {
+            throw new UnsupportedOperationException();
+        }
     }
 }

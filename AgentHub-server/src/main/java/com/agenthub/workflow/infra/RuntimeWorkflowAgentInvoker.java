@@ -14,6 +14,9 @@ import com.agenthub.runtime.domain.service.WorkflowAgentFileScope;
 import com.agenthub.runtime.domain.service.WorkbenchChoiceJson;
 import com.agenthub.obs.domain.ObsTraceHolder;
 import com.agenthub.runtime.infra.agentscope.ReActTrialExecutor;
+import com.agenthub.runtime.domain.model.WorkspaceRunKind;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceScope;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceScopeContext;
 import com.agenthub.workflow.domain.WorkflowNodeFailure;
 import com.agenthub.workflow.domain.service.WorkflowAgentInvoker;
 import com.agenthub.workflow.domain.service.WorkflowOutcomeTexts;
@@ -120,6 +123,13 @@ public class RuntimeWorkflowAgentInvoker implements WorkflowAgentInvoker {
                 ObsTraceHolder.current(), agent.getName(), agent.getId(), message);
         // 放采集槽：只有本轮装配打开 choiceEnabled 时工具才会真的安装
         ChoiceCapture capture = ChoiceCaptureHolder.begin();
+        // 工作流节点共用本工作流运行沙箱（同一条线）：不按节点再拆目录，否则前序节点产物后序节点读不到
+        WorkspaceScope parentScope = WorkspaceScopeContext.current();
+        WorkspaceScope scope = parentScope != null
+                ? parentScope
+                : WorkspaceScope.root("wf-" + runId, "wf-" + runId, WorkspaceRunKind.WORKFLOW,
+                String.valueOf(agentId), String.valueOf(runId));
+        WorkspaceScopeContext.bind(scope);
         try {
             TrialPlan plan = loader.loadReact(agent, message, null, choiceEnabled);
             /*
@@ -163,6 +173,8 @@ public class RuntimeWorkflowAgentInvoker implements WorkflowAgentInvoker {
         } finally {
             // 请求级槽：不清会把上一节点的选项带给下一节点
             ChoiceCaptureHolder.clear();
+            // 节点结束恢复外层作用域；没有外层时清空，池化线程不能把本条工作流带进下一节点
+            WorkspaceScopeContext.bind(parentScope);
         }
     }
 }
