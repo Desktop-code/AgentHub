@@ -119,8 +119,8 @@ export interface MaRoundMessage {
    */
   artifacts?: MaRoundArtifact[]
   /**
-   * 收口正文按句拆开后的展示行。结论和检查句都在 {@code text} 里默认露出；
-   * 只有检查原因特别长时，后半段才放在 {@code more}，不把整句「通过：／不通过：」折进展开全文。
+   * 收口正文按句拆开后的展示行。成员结论与检查句（含完整原因）都放在 {@code text} 里，
+   * 投影层不再二次截断，也不把整句折进「展开全文」。
    */
   closingLines?: ClosingDisplayLine[]
   /**
@@ -879,17 +879,14 @@ function handoffHasContent(message: MaRoundMessage): boolean {
 const ROUND_CLOSING_PARTICIPANT = 'ma-close-'
 
 /**
- * 检查原因默认露出的字数。再长的部分单独下展，前面的「通过：／不通过：」始终留在这一句里。
- * 成员结论不按这个数截断。
+ * 收口里的一句展示。整行原样给出，不在词中间截断。
+ *
+ * <p>历史版本曾把检查原因按固定字数切开、后半段收进 {@code more}，会在
+ * {@code aria-label} 这类英文 token 中间断开并让后文默认不可见；现在整句都在 {@code text}。
  */
-const CHECK_REASON_VISIBLE = 160
-
-/** 收口里的一句展示。more 只在检查原因超长时有值。 */
 export interface ClosingDisplayLine {
-  /** 默认就画出来的文字（整行，含「名称：」） */
+  /** 完整的一行文字（含「名称：」），不做二次截断 */
   text: string
-  /** 超长检查原因的后半段；没有则这一句已经完整 */
-  more?: string
   /**
    * 成员展示名（只把名字加粗）。
    *
@@ -923,10 +920,9 @@ const CLOSING_NAME_LIMIT = 40
 /**
  * 把平台拼好的收口正文拆成默认可见的句子。
  *
- * <p>不改落库 JSON，只决定这一张卡怎么摆：每一句结论、每一句检查都进 {@code text}。
- * 检查句认「名字：通过：」或「名字：不通过：」。原因不超过 {@link CHECK_REASON_VISIBLE}
- * 时整句都在 text 里；更长时只把原因的后半段放进 more，通过／不通过仍留在 text 开头。
- * 同时把「名称：」里的名称单独标出来（只用于加粗），整行文字仍原样保留。
+ * <p>不改落库 JSON，只决定这一张卡怎么摆：每一句结论、每一句检查都原样进 {@code text}，
+ * 不按字数二次截断，也不把后半段藏到别的控件里。检查句的「通过：／不通过：」与原因
+ * 始终在同一行。同时把「名称：」里的名称单独标出来（只用于加粗），整行文字仍原样保留。
  *
  * @param text 组装器给出的纯文本
  * @return 按原顺序的展示行；空行丢掉
@@ -944,47 +940,24 @@ export function closingDisplayLines(text: string): ClosingDisplayLine[] {
 }
 
 /**
- * 单行收口展示：判定前缀之后过长的原因单独下展，并切出可加粗的成员名。
+ * 单行收口展示：整行原样保留（不按字数切开），只切出可加粗的成员名。
  *
  * @param line 已经去掉首尾空白的一行
  * @param name 已知的成员展示名（新收口结构里有）；旧扁平 text 不传，按前缀切
  * @return 展示行
  */
 function closingDisplayLineOf(line: string, name?: string): ClosingDisplayLine {
-  const verdictAt = verdictIndex(line)
-  const shown: ClosingDisplayLine = verdictAt < 0 || line.slice(verdictAt).length <= CHECK_REASON_VISIBLE
-    ? { text: line }
-    : {
-        text: line.slice(0, verdictAt + CHECK_REASON_VISIBLE),
-        more: line.slice(verdictAt + CHECK_REASON_VISIBLE)
-      }
   const label = (name || '').trim()
   // 结构里给了名字：名字一定在行首，把它之后的部分原样留作正文（含「：」）
-  if (label && shown.text.startsWith(label)) {
-    return { ...shown, name: label, rest: shown.text.slice(label.length) }
+  if (label && line.startsWith(label)) {
+    return { text: line, name: label, rest: line.slice(label.length) }
   }
-  const at = shown.text.indexOf('：')
+  const at = line.indexOf('：')
   // 旧扁平 text：只在「冒号前是一段名字」时切开；短收口「本轮已完成。」没有冒号，整行原样
   if (at <= 0 || at > CLOSING_NAME_LIMIT) {
-    return { ...shown, rest: shown.text }
+    return { text: line, rest: line }
   }
-  return { ...shown, name: shown.text.slice(0, at), rest: shown.text.slice(at) }
-}
-
-/**
- * 检查句里「通过：／不通过：」的起始下标。没有则 -1。
- *
- * <p>先认「不通过：」，避免被「通过：」截成半句。成员结论里没有这两个前缀，整句保留。
- *
- * @param line 已经去掉首尾空白的一行
- * @return 判定前缀下标
- */
-function verdictIndex(line: string): number {
-  const fail = line.indexOf('不通过：')
-  if (fail >= 0) {
-    return fail
-  }
-  return line.indexOf('通过：')
+  return { text: line, name: line.slice(0, at), rest: line.slice(at) }
 }
 
 /** 从助手块上读出的一份收口；下载地址要等整轮块齐了再对。 */
@@ -1152,7 +1125,7 @@ function downloadUrlOf(turn: ChatTurn, fileName: string, participantId: string):
 /**
  * 收口卡正文：优先按 JSON 里的线路结构分组，旧扁平 text 兜底成一段不带标题的平铺。
  *
- * <p>结构里的每条成员行按「名称 + 结论」拼成整行再做超长检查原因下展，
+ * <p>结构里的每条成员行按「名称 + 结论」拼成整行并原样展示（不再二次截断），
  * 名字单独留在 {@code name} 上供加粗；「：」与结论不进 {@code name}。
  * 返回的 {@code lines} 是平铺后的同一批行对象，{@code lanes} 只做展示分桶，不是第二份正文。
  *
@@ -1215,7 +1188,7 @@ function closingMessageOf(
     ...item,
     downloadUrl: downloadUrlOf(turn, item.fileName, item.participantId)
   }))
-  // 句与句之间空一行，Markdown 才不会把相邻结论粘成一段；超长原因不放进这段，避免整句被四行收起
+  // 句与句之间空一行，Markdown 才不会把相邻结论粘成一段；每句都是完整结论，不再拆出后半段
   const built = closingBodyOf(closing)
   const visible = built.lines.map((line) => line.text).join('\n\n')
   return {

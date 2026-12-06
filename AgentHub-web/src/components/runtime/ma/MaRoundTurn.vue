@@ -103,26 +103,10 @@
           </div>
         </template>
         <!--
-          收口挂在正文和成员文件行下面。超长检查原因只下展后半段；
+          收口挂在正文和成员文件行下面。结论与检查原因都已在正文里完整露出；
           产物用成员卡同一套文件卡，下载地址仍指向成员卡上那一份。
         -->
         <template #after-body>
-          <div v-if="hasClosingMore(message)" class="ma-round-more">
-            <div
-              v-for="(line, index) in message.closingLines"
-              :key="`${message.key}:more:${index}`"
-              class="ma-round-more-item"
-            >
-              <template v-if="line.more">
-                <button
-                  type="button"
-                  class="ma-round-more-toggle"
-                  @click="toggleMore(message.key, index)"
-                >{{ moreOpen(message.key, index) ? '收起原因' : '展开原因' }}</button>
-                <p v-if="moreOpen(message.key, index)" class="ma-round-more-text">{{ line.more }}</p>
-              </template>
-            </div>
-          </div>
           <div
             v-if="message.artifacts && message.artifacts.length"
             class="ma-round-files"
@@ -155,13 +139,13 @@
  * - 每位成员自己的署名消息，复用 {@link WorkbenchActorCard} 的四块；
  * - 相邻成员之间由方案主署名的短交接；
  * - 选项与「您的选择」回执挂在询问者自己的卡里，不落到整轮最底部；
- * - 方案收口的结论和检查句默认露在正文里；超长检查原因单独下展；
+ * - 方案收口的结论和检查句（含完整原因）默认整句露在正文里，不再二次截断或折进展开控件；
  * - 收口下方用与成员卡相同的文件卡列出本轮产物，并标明谁产出，文件本身仍留在成员卡上。
  *
  * <p>不负责：投影（`maRoundConversation.ts`）、点选续跑（壳层 `onChoice`）、
  * 计划生成 / 续跑交接 / 路由判定。本组件不发请求、不改轮次、不重算名单。
  */
-import { computed, reactive } from 'vue'
+import { computed } from 'vue'
 import type { ChatTurn, TrialFileView } from '@/types/runtime'
 import type {
   MaRoundArtifact,
@@ -286,41 +270,6 @@ function turnOf(message: MaRoundMessage): ChatTurn {
  */
 function onChoose(option: ParticipantChoiceOption) {
   emit('choose', option)
-}
-
-/** 已经点开的超长检查原因。键是消息 key 加行号，收起后再点开仍是同一处。 */
-const openMore = reactive<Record<string, boolean>>({})
-
-/**
- * 这一条收口有没有需要下展的检查原因。
- *
- * @param message 署名消息
- * @return true 表示至少一句检查的后半段还没收在正文里
- */
-function hasClosingMore(message: MaRoundMessage): boolean {
-  return (message.closingLines || []).some((line) => !!line.more)
-}
-
-/**
- * 这一句超长原因现在是否展开。
- *
- * @param messageKey 收口消息 key
- * @param index      展示行下标
- * @return true 表示后半段已经画出
- */
-function moreOpen(messageKey: string, index: number): boolean {
-  return openMore[`${messageKey}:${index}`] === true
-}
-
-/**
- * 展开或收起这一句的后半段原因。不碰其它句，也不收起已经露出的「通过：／不通过：」。
- *
- * @param messageKey 收口消息 key
- * @param index      展示行下标
- */
-function toggleMore(messageKey: string, index: number) {
-  const key = `${messageKey}:${index}`
-  openMore[key] = !openMore[key]
 }
 
 /**
@@ -580,32 +529,6 @@ function fileCardOf(file: MaRoundArtifact): TrialFileView {
 .ma-round-message :deep(.md.answer .md-table td) {
   overflow-wrap: anywhere;
   word-break: break-word;
-}
-
-/* 超长检查原因：按钮只展开后半段，挂在正文下面、文件卡上面 */
-.ma-round-more {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-top: 8px;
-}
-
-.ma-round-more-toggle {
-  border: none;
-  background: transparent;
-  padding: 0;
-  color: #635bff;
-  font-size: 13px;
-  cursor: pointer;
-}
-
-.ma-round-more-text {
-  margin: 4px 0 0;
-  color: #1f2937;
-  font-size: 14px;
-  line-height: 1.6;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
 }
 
 /* 引用文件卡：和成员卡的文件行同一间距，不另做文字行 */

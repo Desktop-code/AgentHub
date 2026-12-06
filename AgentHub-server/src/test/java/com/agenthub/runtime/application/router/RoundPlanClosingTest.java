@@ -114,6 +114,37 @@ class RoundPlanClosingTest {
                 && who.id().startsWith(RoundPlanClosing.PARTICIPANT_PREFIX)));
     }
 
+    /**
+     * 检查结论再长也整句写入：不从英文 token 中间截断，也不丢后文。
+     *
+     * <p>「通过：」之后约 160 字正好落在 aria-label 中间，是展示层曾切出 aria-la 的位置；
+     * 组装器只写原文，长度由展示整句承载。
+     */
+    @Test
+    void longGateConclusionIsWrittenWholeWithoutWordCut() throws Exception {
+        RoutedIntent impl = intent("game_implement", "游戏实现", "按规则写代码");
+        RoutedIntent gate = intent("game_check", "游戏体验检查", "按验收标准检查实现");
+        List<RoutedIntent> roster = List.of(impl, gate);
+        // 144 字前缀之后是 aria-label：旧展示上限正好切在 token 中间
+        String reason = "规则".repeat(72)
+                + "补足可操作 aria-label；其余落子、判胜/平局、换手、复位、锁定逻辑核对可正常游玩。";
+        String conclusion = "通过：" + reason;
+        List<ChildOutcome> outcomes = List.of(
+                done(impl, "p-impl", "已写好"),
+                done(gate, "p-check", conclusion));
+        SchemeRoundPlanTracker tracker = doneTracker(roster, outcomes);
+
+        RoundPlanClosing.Document doc = RoundPlanClosing.emit(tracker, "游戏研发团队",
+                RoundPlanClosing.fromIntents(roster, outcomes), progress);
+
+        // 正文逐行写入完整结论，尾句仍在
+        assertEquals(List.of("游戏实现：已写好", "游戏体验检查：" + conclusion),
+                List.of(doc.text().split("\n")));
+        // 结构化 JSON 也不截：前端分组直接读 conclusion
+        JsonNode lane = JSON.readTree(doc.bodyJson()).path("lanes").get(0);
+        assertEquals(conclusion, lane.path("members").get(1).path("conclusion").asText());
+    }
+
     @Test
     void noConclusionStillClosesShortAndAskFileStaysListed() {
         RoutedIntent ask = intent("game_ask", "询问实现语言", "只负责询问用户想用哪种语言");
