@@ -13,6 +13,9 @@ import com.agenthub.runtime.application.ChildPlanApprovalRegistry;
 import com.agenthub.runtime.application.PlanTrialExecutor;
 import com.agenthub.runtime.application.TrialBindingLoader;
 import com.agenthub.runtime.application.TrialMemoryCoordinator;
+import com.agenthub.runtime.application.WorkspaceActiveRunRegistry;
+import com.agenthub.runtime.application.WorkspaceRunJournal;
+import com.agenthub.runtime.application.WorkspaceSeedService;
 import com.agenthub.runtime.domain.model.AgentChoice;
 import com.agenthub.runtime.domain.model.ChildPlanPendingView;
 import com.agenthub.runtime.domain.model.ChoiceCapture;
@@ -53,6 +56,8 @@ import com.agenthub.runtime.domain.service.ScratchContext;
 import com.agenthub.runtime.domain.service.SoleChainHolder;
 import com.agenthub.runtime.domain.service.TrialFailure;
 import com.agenthub.runtime.domain.service.TrialProgress;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceScope;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceScopeContext;
 import com.agenthub.runtime.infra.agentscope.ReActTrialExecutor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -77,6 +82,7 @@ import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 
 /**
  * 子 Agent 执行：并行扇出 / 串行推进 / P&E 子计划与批准冒泡。所属域：runtime。
@@ -148,6 +154,12 @@ public class ChildRunner {
     private final AnswerAggregator answers;
 
     /**
+     * 线路播种。所属域 runtime 的 application；为空表示旧装配 / 窄测，不播种。
+     * <p>只在并行线路与方案成员上场前调用，不参与提示词装配。
+     */
+    private final WorkspaceSeedService workspaceSeed;
+
+    /**
      * 兼容构造：未装配工作流委托（大量窄测只验证 Agent / 方案链路）。
      *
      * @param loader             装配 REACT 子计划、收紧超时
@@ -199,6 +211,29 @@ public class ChildRunner {
                        PlanTrialExecutor planRunner, ChildPlanApprovalRegistry childApprovals,
                        ThreadPoolTaskExecutor routerTaskExecutor, MaTargetRunner maTargets,
                        WorkflowTargetRunner workflowTargets, AnswerAggregator answers) {
+        this(loader, react, memory, planRunner, childApprovals, routerTaskExecutor, maTargets,
+                workflowTargets, answers, null);
+    }
+
+    /**
+     * 生产装配：额外带线路播种。不播种时并行线路沙箱里没有会话输入，成员会凭空找文件。
+     *
+     * @param loader             装配 REACT 子计划、收紧超时
+     * @param react              REACT 子执行
+     * @param memory             记忆召回与注入统计
+     * @param planRunner         P&E 子规划与执行
+     * @param childApprovals     单批准槽 + 待批登记
+     * @param routerTaskExecutor 并行子执行池
+     * @param maTargets          目标方案执行委托
+     * @param workflowTargets    目标工作流执行委托；可空
+     * @param answers            方案判路由 / 汇总模型解析；可空
+     * @param workspaceSeed      线路播种；可空（窄测 / 旧装配不播种）
+     */
+    public ChildRunner(TrialBindingLoader loader, ReActTrialExecutor react, TrialMemoryCoordinator memory,
+                       PlanTrialExecutor planRunner, ChildPlanApprovalRegistry childApprovals,
+                       ThreadPoolTaskExecutor routerTaskExecutor, MaTargetRunner maTargets,
+                       WorkflowTargetRunner workflowTargets, AnswerAggregator answers,
+                       WorkspaceSeedService workspaceSeed) {
         this.loader = loader;
         this.react = react;
         this.memory = memory;
@@ -208,6 +243,7 @@ public class ChildRunner {
         this.maTargets = maTargets;
         this.workflowTargets = workflowTargets;
         this.answers = answers;
+        this.workspaceSeed = workspaceSeed;
     }
 
     /**
@@ -291,19 +327,31 @@ public class ChildRunner {
                     progress, trace, childParent, isolateChild, requireConclusion);
         }
         List<Future<ChildOutcome>> futures = new ArrayList<>(intents.size());
+        // 并行线路一律只吃自己的子问：绝不能把整条父会话历史（含另一路工具入参与文件正文）灌进来
+        boolean isolate = isolateChild || intents.size() > 1;
         // 并行子跑池线程：ThreadLocal 不跨线程继承，必须由提交线程把同一块草稿板带进 worker
         ScratchBoard scratch = ScratchContext.board();
         // 本轮素材同理：worker 读不到根线程的 EntryMaterialHolder，必须在提交前取快照显式带进去
         String material = EntryMaterialHolder.current();
         try {
             Thread submitter = Thread.currentThread();
-            for (RoutedIntent intent : intents) {
+            for (int index = 0; index < intents.size(); index++) {
+                RoutedIntent intent = intents.get(index);
+                // 并行无依赖：每条线各自沙箱，lane-N 由服务端派工算，模型和前端都拿不到这个号码
+                WorkspaceScope laneScope = laneScope(index + 1, intent);
+                // 登记线路作用域：运行中下载要先在成员自己的沙箱里找未上交文件
+                WorkspaceActiveRunRegistry.bind(sessionId, laneScope);
+                // 上场前把本条线该看见的会话输入播进它的沙箱；对不上的文件不拷
+                seedParallelLane(laneScope, userText, intent, material);
                 futures.add(routerTaskExecutor.submit(
-                        () -> ScratchContext.callAs(scratch, scratchOwner(intent), () ->
-                                EntryMaterialHolder.callAs(material, () ->
-                                        runOneChildCaptured(parent, intent, modelUser, userText, userId, sessionId,
-                                                deadlineNanos, progress, trace, childParent, true, isolateChild,
-                                                submitter, null, null, false, requireConclusion)))));
+                        () -> WorkspaceScopeContext.callAs(laneScope, () ->
+                                ScratchContext.callAs(scratch, scratchOwner(intent), () ->
+                                        EntryMaterialHolder.callAs(material, () ->
+                                                runOneChildCaptured(parent, intent, modelUser, userText, userId,
+                                                        sessionId,
+                                                        deadlineNanos, progress, trace, childParent, true,
+                                                        isolate,
+                                                        submitter, null, null, false, requireConclusion))))));
             }
             List<ChildOutcome> outcomes = new ArrayList<>(intents.size());
             for (int i = 0; i < futures.size(); i++) {
@@ -409,6 +457,8 @@ public class ChildRunner {
         // 多子并行不是单链：本层显式标 false，避免外层单链的标记被内部成员误读成「可以停等」
         boolean previousSole = SoleChainHolder.allows();
         SoleChainHolder.set(false);
+        // 并行无依赖：每路只吃自己的子问，兄弟线路正文 / 工具回执 / 文件内容一律不进提示词
+        boolean isolate = isolateChild || intents.size() > 1;
         try {
             List<Future<ChildOutcome>> futures = new ArrayList<>(intents.size());
             ScratchBoard scratch = ScratchContext.board();
@@ -421,13 +471,20 @@ public class ChildRunner {
             // 与草稿板同理：素材也是根线程的 ThreadLocal，泳道线程必须显式带进去
             String material = EntryMaterialHolder.current();
             Thread submitter = Thread.currentThread();
-            for (RoutedIntent intent : intents) {
+            for (int index = 0; index < intents.size(); index++) {
+                RoutedIntent intent = intents.get(index);
+                WorkspaceScope laneScope = laneScope(index + 1, intent);
+                WorkspaceActiveRunRegistry.bind(sessionId, laneScope);
+                seedParallelLane(laneScope, userText, intent, material);
                 futures.add(lane.submit(() -> MaNestedContext.callAt(nestedDepth, nestedParentKey, () ->
-                        ScratchContext.callAs(scratch, scratchOwner(intent), () ->
-                                EntryMaterialHolder.callAs(material, () ->
-                                        runOneChildCaptured(parent, intent, modelUser, userText, userId, sessionId,
-                                                deadlineNanos, progress, trace, childParent, true, isolateChild,
-                                                submitter, null, null, false, requireConclusion))))));
+                        WorkspaceScopeContext.call(laneScope, () ->
+                                ScratchContext.callAs(scratch, scratchOwner(intent), () ->
+                                        EntryMaterialHolder.callAs(material, () ->
+                                                runOneChildCaptured(parent, intent, modelUser, userText, userId,
+                                                        sessionId,
+                                                        deadlineNanos, progress, trace, childParent, true,
+                                                        isolate,
+                                                        submitter, null, null, false, requireConclusion)))))));
             }
             List<ChildOutcome> outcomes = new ArrayList<>(intents.size());
             for (int i = 0; i < futures.size(); i++) {
@@ -558,6 +615,20 @@ public class ChildRunner {
                 throw new TrialFailure("本轮计划成员「" + member.key() + "」不在已选候选中，无法派工");
             }
         }
+        /*
+         * 线路目录按「并行轨道」分配，不按计划步骤下标：
+         * 无依赖的普通成员各起一条线，后续成员并入第一个已落线前置的线路，屏障共用前置线路。
+         * 这样两路并行只会出现 lane-1、lane-2；起草 → 审校共用同一目录，不会为审校再建一条 lane。
+         */
+        Map<String, PlanLaneAssignment.Lane> planLanes = PlanLaneAssignment.of(members,
+                member -> planNeedsSerial(member, intentByKey.get(member.key())),
+                member -> scratchOwner(intentByKey.get(member.key())));
+        Map<String, WorkspaceScope> laneScopes = new LinkedHashMap<>();
+        for (MaPlanMember member : members) {
+            PlanLaneAssignment.Lane lane = planLanes.get(member.key());
+            laneScopes.put(member.key(), lane == null || !lane.isolated() ? null
+                    : laneScope(lane.index(), lane.memberKey()));
+        }
         Set<String> done = new LinkedHashSet<>();
         Set<String> inFlight = new LinkedHashSet<>();
         /** 已跑完、但没交出结论的成员：不标完成、不进前置摘要，等正在跑的成员收口后统一停等 */
@@ -622,13 +693,25 @@ public class ChildRunner {
                      */
                     MaPlanMember barrier = nextBarrier;
                     RoutedIntent barrierIntent = intentByKey.get(barrier.key());
+                    // 屏障与它检查的线路共用沙箱：有前置就进前置线路，没有前置仍用运行根；
+                    // 不再让闸门 / 审校落在运行根上把 lane-* 当普通子目录读穿
+                    WorkspaceScope barrierScope = laneScopes.get(barrier.key());
                     inFlight.add(barrier.key());
                     List<ChildOutcome> finishedOutcomes;
                     try {
-                        finishedOutcomes = runFixedSequenceInternal(parent, modelUser, userText, userId,
+                        if (barrierScope != null) {
+                            WorkspaceActiveRunRegistry.bind(sessionId, barrierScope);
+                            seedPlanMemberLane(barrierScope, barrier, barrierIntent, userText,
+                                    material, laneScopes);
+                        }
+                        Supplier<List<ChildOutcome>> runBarrier = () -> runFixedSequenceInternal(
+                                parent, modelUser, userText, userId,
                                 sessionId, deadlineNanos, progress, trace, childParent,
                                 List.of(barrierIntent), runtime, pauseScope, new ArrayList<>(prior), null,
                                 leafChoice, gatePolicy, spec, null, false, List.copyOf(all), true, intents);
+                        finishedOutcomes = barrierScope == null
+                                ? runBarrier.get()
+                                : WorkspaceScopeContext.call(barrierScope, runBarrier);
                     } catch (MaPauseSignal pause) {
                         // 停等不是失败：原样交给入口，续跑仍在同一 planId 上按依赖继续
                         throw pause;
@@ -660,7 +743,8 @@ public class ChildRunner {
                         dispatchPlanWork(member, intentByKey.get(member.key()), members, prior, priorIndex,
                                 userText, parent, modelUser, userId, sessionId, deadlineNanos, progress,
                                 trace, childParent, roundPlan, completions, workByFuture, inFlight,
-                                nestedDepth, nestedParentKey, scratch, material, submitter);
+                                nestedDepth, nestedParentKey, scratch, material, submitter,
+                                laneScopes.get(member.key()), laneScopes);
                     }
                     continue;
                 }
@@ -788,6 +872,8 @@ public class ChildRunner {
      * @param scratch        共享草稿板
      * @param material       入口素材
      * @param submitter      提交线程
+     * @param laneScope      本成员的线路沙箱；null 表示不拆线（沿用当前运行根）
+     * @param laneScopes     成员键 → 线路沙箱；播种依赖产物时按线路取，不再按计划下标推算
      */
     private void dispatchPlanWork(MaPlanMember member, RoutedIntent intent, List<MaPlanMember> members,
                                   List<FixedSequenceContext.PriorStep> prior, Map<String, Integer> priorIndex,
@@ -796,18 +882,27 @@ public class ChildRunner {
                                   SchemeRoundPlanTracker roundPlan, ExecutorCompletionService<List<ChildOutcome>> completions,
                                   Map<Future<List<ChildOutcome>>, PlanWork> workByFuture, Set<String> inFlight,
                                   int nestedDepth, String nestedParentKey, ScratchBoard scratch, String material,
-                                  Thread submitter) {
+                                  Thread submitter, WorkspaceScope laneScope,
+                                  Map<String, WorkspaceScope> laneScopes) {
         // 先推 STEP RUNNING：直播 / 回放能同时看到多位成员正在跑，而不是假串行进度
         roundPlan.beginStepAt(member.key());
         String dependentText = dependentModelTextOf(member, intent, members, prior, priorIndex, userText);
         inFlight.add(member.key());
+        // 线路号由 PlanLaneAssignment 统一算好：并行起点从 1 连续编号，同线成员复用同一目录
+        if (laneScope != null) {
+            WorkspaceActiveRunRegistry.bind(sessionId, laneScope);
+            // 成员上场前播种：本条任务点名的会话文件 + 直接依赖的产物（依赖已跑完才轮到它）
+            seedPlanMemberLane(laneScope, member, intent, userText, material, laneScopes);
+        }
         Future<List<ChildOutcome>> future = completions.submit(() ->
                 MaNestedContext.callAt(nestedDepth, nestedParentKey, () ->
-                        ScratchContext.callAs(scratch, scratchOwner(intent), () ->
-                                EntryMaterialHolder.callAs(material, () ->
-                                        List.of(runOneChildCaptured(parent, intent, modelUser, userText, userId,
-                                                sessionId, deadlineNanos, progress, trace, childParent, true, true,
-                                                submitter, dependentText, null, false, true))))));
+                        WorkspaceScopeContext.call(laneScope, () ->
+                                ScratchContext.callAs(scratch, scratchOwner(intent), () ->
+                                        EntryMaterialHolder.callAs(material, () ->
+                                                List.of(runOneChildCaptured(parent, intent, modelUser, userText,
+                                                        userId, sessionId, deadlineNanos, progress, trace,
+                                                        childParent, true, true,
+                                                        submitter, dependentText, null, false, true)))))));
         workByFuture.put(future, new PlanWork(member, intent));
     }
 
@@ -2656,6 +2751,8 @@ public class ChildRunner {
                         TrialProgress.PARTICIPANT_DONE, "");
             }
             // 工作流目标：卡片终态随结果交给上层落库；其它分支 workflowView 保持 null
+            // 成功结算：只记本线路，整次运行收尾时统一定义上交范围
+            WorkspaceRunJournal.success(WorkspaceScopeContext.current());
             if (workflowView != null) {
                 return ChildOutcome.okWorkflow(intent, notices, turn, workflowView).withParticipant(self);
             }
@@ -2680,6 +2777,13 @@ public class ChildRunner {
             throw pause;
         } catch (RuntimeException ex) {
             // 子 Agent 失败：完整堆栈由成员执行起源打一次；这里只留一行摘要，并行时被压成失败段
+            WorkspaceScope failedScope = WorkspaceScopeContext.current();
+            if (TrialFailure.isTimeout(ex) || TrialFailure.isCancelled(ex)) {
+                // 超时 / 取消：整次运行不上交，临时目录里的完整文件也不动
+                WorkspaceRunJournal.abort(failedScope);
+            } else {
+                WorkspaceRunJournal.failure(failedScope);
+            }
             log.warn("子 Agent 执行失败 agentId={} parallel={} type={} cause={}",
                     rootId(parent), parallelWorker, ex.getClass().getSimpleName(), CauseDigest.of(ex));
             if (trace != null && agentSpan != null) {
@@ -2925,6 +3029,100 @@ public class ChildRunner {
         }
         AgentDef agent = intent.candidate().agent();
         return agent == null || agent.getName() == null ? "" : agent.getName();
+    }
+
+    /**
+     * 为并行线路生成作用域。没有外层运行作用域时返回 null，保持旧路径不变；
+     * 线路号按服务端派工顺序从 1 开始，成员键只进清单署名，不进目录。
+     *
+     * <p>已经在线路里（内层方案 / 子编排）：成员与这条线共用目录，不再叠一层 lane-，
+     * 否则内层成员的 lane-N 会和外层的 lane-N 撞在同一个运行根下。
+     *
+     * @param laneIndex 1..N
+     * @param intent    子意图
+     * @return 线路作用域；无外层作用域时为空
+     */
+    private static WorkspaceScope laneScope(int laneIndex, RoutedIntent intent) {
+        return laneScope(laneIndex, intent == null ? "" : scratchOwner(intent));
+    }
+
+    /**
+     * 线路作用域重载：线路号与署名由 {@link PlanLaneAssignment} 统一给出，
+     * 同一线路上的后续成员拿到的链键与开线成员完全一致，播种基线 / 结算记录不会分裂。
+     *
+     * @param laneIndex 1..N；≤0 表示不拆线
+     * @param memberKey 线路署名（开线成员的草稿归属）
+     * @return 线路作用域；无外层作用域或已在线路内时保持当前作用域
+     */
+    private static WorkspaceScope laneScope(int laneIndex, String memberKey) {
+        WorkspaceScope scope = WorkspaceScopeContext.current();
+        if (scope == null || laneIndex <= 0) {
+            return scope;
+        }
+        if (scope.parallelLane()) {
+            return scope;
+        }
+        return scope.lane(laneIndex, memberKey);
+    }
+
+    /**
+     * 并行线路播种：用户原话 + 本条子问 + 入口素材作为命中文本。
+     * 没有装配播种服务（窄测 / 旧装配）时直接跳过。
+     *
+     * @param lane     线路作用域
+     * @param userText 用户原文
+     * @param intent   本条线意图
+     * @param material 入口素材
+     */
+    private void seedParallelLane(WorkspaceScope lane, String userText, RoutedIntent intent, String material) {
+        if (workspaceSeed == null || lane == null) {
+            return;
+        }
+        workspaceSeed.seedLane(lane, joinHints(userText, intent == null ? null : intent.subQuery(), material), null);
+    }
+
+    /**
+     * 方案成员播种：本条任务 + 用户原话 + 入口素材命中会话文件；
+     * 直接依赖的成员已跑完，把它的产物从上游线路拷进本线路，依赖不再靠共享目录暗中传递。
+     *
+     * @param lane    本成员线路
+     * @param member  计划成员
+     * @param intent  本轮意图
+     * @param userText 用户原文
+     * @param material 入口素材
+     * @param laneScopes 成员键 → 线路沙箱；依赖产物按前置真正所在的线路拷，不再按下标推算
+     */
+    private void seedPlanMemberLane(WorkspaceScope lane, MaPlanMember member,
+                                    RoutedIntent intent, String userText, String material,
+                                    Map<String, WorkspaceScope> laneScopes) {
+        if (workspaceSeed == null || lane == null || member == null) {
+            return;
+        }
+        List<WorkspaceScope> upstream = new ArrayList<>();
+        for (String dep : member.dependsOn()) {
+            WorkspaceScope depScope = laneScopes == null ? null : laneScopes.get(dep);
+            if (depScope != null && !depScope.chainKey().equals(lane.chainKey())) {
+                upstream.add(depScope);
+            }
+        }
+        workspaceSeed.seedLane(lane, joinHints(userText, member.title(), member.task(), material), upstream);
+    }
+
+    /**
+     * 拼播种命中文本：只用于「文件名是否被提到」的包含匹配，不参与提示词。
+     */
+    private static String joinHints(String... parts) {
+        StringBuilder text = new StringBuilder();
+        for (String part : parts) {
+            if (part == null || part.isBlank()) {
+                continue;
+            }
+            if (text.length() > 0) {
+                text.append('\n');
+            }
+            text.append(part);
+        }
+        return text.toString();
     }
 
     /**

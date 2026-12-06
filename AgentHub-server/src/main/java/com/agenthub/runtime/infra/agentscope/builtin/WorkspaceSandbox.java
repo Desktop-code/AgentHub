@@ -1,6 +1,8 @@
 package com.agenthub.runtime.infra.agentscope.builtin;
 
 import com.agenthub.runtime.domain.service.WorkspaceAccessException;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceScope;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceScopeCodec;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -11,6 +13,10 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
+import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.regex.Matcher;
@@ -44,6 +50,16 @@ public class WorkspaceSandbox {
 
     /** 对模型展示的虚拟路径前缀；真实路径永远不出现，避免模型学到本机绝对路径 */
     public static final String VIRTUAL_PREFIX = "/workspace/";
+    /** 运行临时目录的保留名；会话根下的 {@code .run} 只由平台播种 / 上交使用 */
+    public static final String RUN_DIR = ".run";
+    /**
+     * 保留目录名：模型与成员不得把它们当用户文件名写入。
+     * {@code .history} 是后续版本区预留名，本刀只做拒绝，不向模型暴露。
+     * {@code lane-N} 是并行线路的私有沙箱，停在运行根时它只是普通子目录，必须按保留区挡掉。
+     */
+    private static final Set<String> RESERVED_NAMES = Set.of(RUN_DIR, ".history");
+    /** 并行线路目录名：只认 {@code lane-数字}，不误伤 {@code lane-notes.md} 这类正常文件名 */
+    private static final Pattern LANE_DIR = Pattern.compile("lane-\\d+");
     /** 默认沙箱父目录名，留空 {@code agenthub.workspace.root-path} 时挂在系统临时目录下 */
     private static final String DEFAULT_SANDBOX_DIR = "agenthub_workspace";
     /** 文件名字符上限（含子目录），过长的名字只会是攻击面，不是真实用途 */
@@ -123,17 +139,79 @@ public class WorkspaceSandbox {
     }
 
     /**
-     * 计算并创建当前会话的沙箱根目录。
+     * 计算并创建当前运行 / 线路的沙箱根目录。
      *
-     * @param rawSessionId 引擎注入的 sessionId
+     * <p>没有作用域时仍是原来的会话根（长期目录），兼容旧调用与既有单测；
+     * 带作用域时逐层落到会话根下的 {@code .run/<类型>-<编码>-<runId>}，
+     * 并行线路再拆 {@code lane-N}。内层运行挂在父级线路目录下，不再新开 {@code trial-}。
+     *
+     * @param rawSessionId 引擎注入的 sessionId（可带作用域编码）
      * @return 已规范化（解析掉符号链接）的沙箱根路径
      * @throws WorkspaceAccessException 工作区根不可用、会话标识非法或目录无法创建
      */
     public Path sessionRoot(String rawSessionId) {
+        WorkspaceScopeCodec.Decoded decoded = WorkspaceScopeCodec.decode(rawSessionId);
+        Path sessionRoot = sessionRootOf(decoded.base());
+        if (decoded.chain().isEmpty()) {
+            return sessionRoot;
+        }
+        Path root = sessionRoot;
+        for (WorkspaceScope.Segment segment : decoded.chain()) {
+            root = root.resolve(RUN_DIR)
+                    .resolve(segment.kind().directoryPrefix() + "-"
+                            + WorkspaceScopeCodec.safe(segment.runCode()) + "-"
+                            + WorkspaceScopeCodec.safe(segment.runId()));
+            if (segment.laneIndex() > 0) {
+                root = root.resolve("lane-" + segment.laneIndex());
+            }
+        }
+        try {
+            Files.createDirectories(root);
+            return root.toRealPath();
+        } catch (InvalidPathException e) {
+            throw new WorkspaceAccessException("工作区路径不合法，无法创建。");
+        } catch (IOException e) {
+            log.warn("[Agent][workspace] 创建运行沙箱目录失败 err={}", e.getMessage(), e);
+            throw new WorkspaceAccessException("工作区目录创建失败，请稍后再试。");
+        }
+    }
+
+    /**
+     * 会话根（长期目录）。播种 / 上交必须显式拿这一份，不能把临时运行目录当成会话根。
+     *
+     * @param rawSessionId 引擎注入的 sessionId（可带作用域编码）
+     * @return 会话根
+     * @throws WorkspaceAccessException 工作区不可用或目录无法创建
+     */
+    public Path longTermSessionRoot(String rawSessionId) {
+        WorkspaceScopeCodec.Decoded decoded = WorkspaceScopeCodec.decode(rawSessionId);
+        return sessionRootOf(decoded.base());
+    }
+
+    /**
+     * 容器槽位 / 后端缓存键。同一会话的不同运行 / 线路必须各挂自己的目录，
+     * 因此带作用域时追加一段稳定摘要；不带作用域时保持原会话键，兼容既有容器复用。
+     *
+     * @param rawSessionId 原始 sessionId
+     * @return 后端缓存键（不含绝对路径）
+     */
+    public String sandboxKey(String rawSessionId) {
+        WorkspaceScopeCodec.Decoded decoded = WorkspaceScopeCodec.decode(rawSessionId);
+        String base = normalizeSessionKey(decoded.base().trim());
+        if (decoded.chain().isEmpty()) {
+            return base;
+        }
+        return base + "-" + scopeDigest(decoded.chain());
+    }
+
+    /**
+     * 只解析会话键对应的长期目录，不做作用域下钻。
+     */
+    private Path sessionRootOf(String baseSessionId) {
         if (workspaceRoot == null) {
             throw new WorkspaceAccessException("工作区尚未配置可用目录，无法读写文件。");
         }
-        Path root = workspaceRoot.resolve(sessionKey(rawSessionId));
+        Path root = workspaceRoot.resolve(sessionKey(baseSessionId));
         try {
             Files.createDirectories(root);
             // toRealPath 会把符号链接和 8.3 短名解析成真实路径，后续前缀校验以它为准才可信
@@ -143,6 +221,27 @@ public class WorkspaceSandbox {
         } catch (IOException e) {
             log.warn("[Agent][workspace] 创建沙箱目录失败 err={}", e.getMessage(), e);
             throw new WorkspaceAccessException("工作区目录创建失败，请稍后再试。");
+        }
+    }
+
+    /**
+     * 作用域链的稳定短摘要，只用于容器槽位区分，不写进任何用户可见文案。
+     */
+    private static String scopeDigest(List<WorkspaceScope.Segment> chain) {
+        StringBuilder raw = new StringBuilder();
+        for (WorkspaceScope.Segment segment : chain) {
+            raw.append(segment.kind().directoryPrefix()).append('|')
+                    .append(segment.runCode()).append('|')
+                    .append(segment.runId()).append('|')
+                    .append(segment.laneIndex()).append(';');
+        }
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(raw.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest, 0, 8);
+        } catch (NoSuchAlgorithmException ex) {
+            // JDK 17 必带 SHA-256；真取不到时退回 hashCode，仅影响容器槽位复用，不影响路径安全
+            return Integer.toHexString(raw.toString().hashCode());
         }
     }
 
@@ -178,6 +277,10 @@ public class WorkspaceSandbox {
         for (String segment : raw.split("/")) {
             if ("..".equals(segment)) {
                 throw new WorkspaceAccessException("文件名不能包含 ..，禁止跨越工作目录。");
+            }
+            // 平台保留区（运行临时目录 / 历史版本区 / 并行线路目录）不能被用户文件名覆盖或读穿
+            if (isReservedSegment(segment)) {
+                throw new WorkspaceAccessException("「" + segment + "」是平台保留目录，不能作为用户文件名写入。");
             }
         }
 
@@ -233,6 +336,41 @@ public class WorkspaceSandbox {
     }
 
     /**
+     * 平台保留目录 / 文件段：运行临时目录、历史版本区、并行线路目录与上交暂存目录。
+     * 路径校验、列目录、播种、上交共用这一套口径，避免哪一处漏挡 {@code lane-N}。
+     *
+     * @param name 单段名字（不含分隔符）
+     * @return true 表示内部路径，不对模型 / 前端暴露，也不能当用户文件名
+     */
+    public static boolean isReservedSegment(String name) {
+        if (name == null || name.isBlank()) {
+            return false;
+        }
+        String lower = name.trim().toLowerCase(Locale.ROOT);
+        return RESERVED_NAMES.contains(lower)
+                || LANE_DIR.matcher(lower).matches()
+                || lower.startsWith(".ah-");
+    }
+
+    /**
+     * 相对路径只要有一段命中保留区，整条路径都按内部路径处理。
+     *
+     * @param relative 相对会话 / 运行根的分段路径；可为空
+     * @return true 表示位于平台保留区
+     */
+    public static boolean isReservedRelative(Path relative) {
+        if (relative == null) {
+            return false;
+        }
+        for (Path part : relative) {
+            if (isReservedSegment(part.toString())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * @param root   沙箱根
      * @param target 已校验的目标路径
      * @return 相对根的统一斜杠路径，用于拼虚拟路径
@@ -247,10 +385,34 @@ public class WorkspaceSandbox {
      * @throws WorkspaceAccessException 取不到 sessionId 或归一后为空
      */
     public String sessionKey(String rawSessionId) {
-        if (rawSessionId == null || rawSessionId.isBlank()) {
+        WorkspaceScopeCodec.Decoded decoded = WorkspaceScopeCodec.decode(rawSessionId);
+        String base = decoded.base();
+        if (base == null || base.isBlank()) {
             throw new WorkspaceAccessException("当前会话缺少 sessionId，无法定位 /workspace/ 目录。");
         }
-        return normalizeSessionKey(rawSessionId.trim());
+        String key = normalizeSessionKey(base.trim());
+        // 同一会话的不同运行 / 线路必须各用各的容器槽位与运行态标记，避免并行两条线共用一个容器
+        return decoded.chain().isEmpty() ? key : key + "-" + scopeDigest(decoded.chain());
+    }
+
+    /**
+     * 去掉作用域摘要的会话级键。
+     *
+     * <p>沙箱形态（容器 / 目录）是按会话探一次的，不是按线路。若用 {@link #sessionKey(String)}
+     * 的线路级键去探测，每条线、每位成员都会各自重新探一次 Docker；Docker 未起时
+     * 运行线程会被串行卡住数秒。这里只给探测缓存用，容器槽位与目录仍用线路级键。
+     *
+     * @param rawSessionId 引擎注入的 sessionId
+     * @return 会话级键
+     * @throws WorkspaceAccessException 取不到 sessionId 或归一后为空
+     */
+    public String baseSessionKey(String rawSessionId) {
+        WorkspaceScopeCodec.Decoded decoded = WorkspaceScopeCodec.decode(rawSessionId);
+        String base = decoded.base();
+        if (base == null || base.isBlank()) {
+            throw new WorkspaceAccessException("当前会话缺少 sessionId，无法定位 /workspace/ 目录。");
+        }
+        return normalizeSessionKey(base.trim());
     }
 
     /**

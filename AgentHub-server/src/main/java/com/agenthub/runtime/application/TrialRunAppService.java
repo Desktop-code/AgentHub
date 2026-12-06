@@ -40,8 +40,11 @@ import com.agenthub.runtime.domain.model.RunStatus;
 import com.agenthub.runtime.domain.model.TrialIdemGuard;
 import com.agenthub.runtime.domain.model.TrialPlan;
 import com.agenthub.runtime.domain.model.TrialTurn;
+import com.agenthub.runtime.domain.model.WorkspaceRunKind;
 import com.agenthub.runtime.domain.repository.RunEventRepository;
 import com.agenthub.runtime.domain.repository.RunSessionRepository;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceScope;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceScopeContext;
 import com.agenthub.runtime.domain.service.CauseDigest;
 import com.agenthub.runtime.domain.service.ChoiceCaptureHolder;
 import com.agenthub.runtime.domain.service.ChoiceContinue;
@@ -73,6 +76,7 @@ import com.agenthub.runtime.infra.agentscope.VisionOcrExecutor;
 import com.agenthub.workflow.domain.model.WorkflowRun;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
@@ -158,6 +162,10 @@ public class TrialRunAppService {
     private final TrialAttachmentReader attachmentReader;
     /** 入口 Router 意图前预处理。首页与 MA 运行入口共用。 */
     private final EntryPreprocess entryPreprocess;
+    /** 运行开始时按清单 / 附件播种到本次临时沙箱；可空（窄测不装配） */
+    private final WorkspaceSeedService workspaceSeed;
+    /** 运行终态后把成功线路交回会话根；可空（窄测不装配） */
+    private final WorkspaceHandoverService workspaceHandover;
 
     /**
      * @param sessions        会话
@@ -189,7 +197,10 @@ public class TrialRunAppService {
      * @param userFiles         用户非图片附件落盘；无文件时不调用
      * @param attachmentReader  管理端附件正文；工作台 / 入口不使用
      * @param entryPreprocess   入口意图前预处理；没有附件时不调用
+     * @param workspaceSeed     运行前播种；可空时跳过（窄测）
+     * @param workspaceHandover 成功运行上交；可空时跳过（窄测）
      */
+    @Autowired
     public TrialRunAppService(RunSessionRepository sessions, RunEventRepository events, AgentDefRepository agents,
                               TrialAccess access, TrialBindingLoader loader, ReActTrialExecutor react,
                               RouterTrialExecutor router, PlanTrialExecutor planRunner,
@@ -202,7 +213,8 @@ public class TrialRunAppService {
                               WorkbenchRouteForceRegistry routeForce, StaleRunCloser staleRuns,
                               TrialUserImageStorage userImages, TrialUserFileStorage userFiles,
                               TrialAttachmentReader attachmentReader, EntryPreprocess entryPreprocess,
-                              WorkflowReplyResumer workflowReplies, MaReplyResumer maReplies) {
+                              WorkflowReplyResumer workflowReplies, MaReplyResumer maReplies,
+                              WorkspaceSeedService workspaceSeed, WorkspaceHandoverService workspaceHandover) {
         this.sessions = sessions;
         this.events = events;
         this.agents = agents;
@@ -236,8 +248,36 @@ public class TrialRunAppService {
         this.userFiles = userFiles;
         this.attachmentReader = attachmentReader;
         this.entryPreprocess = entryPreprocess;
+        this.workspaceSeed = workspaceSeed;
+        this.workspaceHandover = workspaceHandover;
         this.workflowReplies = workflowReplies;
         this.maReplies = maReplies;
+    }
+
+    /**
+     * 窄测兼容构造：不播种、不上交。
+     *
+     * <p>大量既有单测按原参数表反射构造本类；生产装配一律走带工作区服务的构造，
+     * 由 Spring 注入 {@code workspaceSeed} / {@code workspaceHandover}。
+     */
+    @Deprecated
+    public TrialRunAppService(RunSessionRepository sessions, RunEventRepository events, AgentDefRepository agents,
+                              TrialAccess access, TrialBindingLoader loader, ReActTrialExecutor react,
+                              RouterTrialExecutor router, PlanTrialExecutor planRunner,
+                              PlanPendingRegistry pendingPlans, ChildPlanApprovalRegistry childApprovals,
+                              TrialEventWriter writer, TrialFlight flight,
+                              OperatorContext operatorContext, OperLogWriter operLogWriter, TrialObsHooks obs,
+                              TrialMemoryCoordinator memory, TrialLiveBuffer live, VisionOcrExecutor vision,
+                              SessionTitleGeneratorAppService titleGenerator, MaTrialSpecLoader maSpecs,
+                              TrialMessageIdempotency idempotency, ReceptionSchemeResolver reception,
+                              WorkbenchRouteForceRegistry routeForce, StaleRunCloser staleRuns,
+                              TrialUserImageStorage userImages, TrialUserFileStorage userFiles,
+                              TrialAttachmentReader attachmentReader, EntryPreprocess entryPreprocess,
+                              WorkflowReplyResumer workflowReplies, MaReplyResumer maReplies) {
+        this(sessions, events, agents, access, loader, react, router, planRunner, pendingPlans, childApprovals,
+                writer, flight, operatorContext, operLogWriter, obs, memory, live, vision, titleGenerator, maSpecs,
+                idempotency, reception, routeForce, staleRuns, userImages, userFiles, attachmentReader,
+                entryPreprocess, workflowReplies, maReplies, null, null);
     }
 
     /**
@@ -1282,6 +1322,9 @@ public class TrialRunAppService {
         } finally {
             // 线程池复用：必须清掉本轮 turnKey，避免污染下一轮账本去重键
             MeterTurnHolder.clear();
+            // 运行结束（成功 / 业务失败 / 异常）都必须清作用域，不能把临时线路带进下一次运行
+            WorkspaceScopeContext.clear();
+            WorkspaceActiveRunRegistry.clear(sessionId);
         }
     }
 
@@ -1588,7 +1631,8 @@ public class TrialRunAppService {
                     && (modelContent == null || modelContent.isBlank())) {
                 modelContent = UserMessageFiles.FILE_ONLY_LABEL;
             }
-            TrialTurn turn = run(agent, spec, modelContent, memoryText, visionNote, session, written, seq, mirrored);
+            TrialTurn turn = run(agent, spec, modelContent, memoryText, visionNote, session, written, seq, mirrored,
+                    acceptedFiles);
             obs.finishOk(trace);
             MessageResp done = succeed(session, turn, written, titleSeed);
             settled = true;
@@ -1664,8 +1708,30 @@ public class TrialRunAppService {
     }
 
     private TrialTurn run(AgentDef agent, MaRunSpec spec, String content, String memoryText, String ocrText,
-                          RunSession session, List<RunEvent> written, int seq, TrialProgress progress) {
+                          RunSession session, List<RunEvent> written, int seq, TrialProgress progress,
+                          List<UserMessageFiles.Draft> attachments) {
         long userId = session.getUserId();
+        // 本次运行的沙箱根：会话长期目录仍是 trial-<id>，运行中读写落在 .run/<类型>-<编码>-<会话>。
+        // runId 用会话主键而不是每轮序号，停等续跑 / 主纠错打回会自然复用同一临时目录。
+        WorkspaceRunKind runKind = spec != null ? WorkspaceRunKind.PLAN : WorkspaceRunKind.AGENT;
+        String runCode = spec != null && spec.maId() != null
+                ? String.valueOf(spec.maId())
+                : (agent != null && agent.getId() != null ? String.valueOf(agent.getId()) : "0");
+        WorkspaceScope rootScope = WorkspaceScope.root("trial-" + session.getId(), "trial-" + session.getId(),
+                runKind, runCode, String.valueOf(session.getId()));
+        WorkspaceScopeContext.bind(rootScope);
+        WorkspaceActiveRunRegistry.bind(session.getId(), rootScope);
+        WorkspaceRunJournal.begin(rootScope);
+        // 播种在计划 / 分支确定前完成：按用户原话、附件名与会话清单只拷相关文件，成员不能回根目录自己翻
+        if (workspaceSeed != null) {
+            try {
+                workspaceSeed.seed(rootScope, content + "\n" + memoryText, attachments);
+            } catch (RuntimeException ex) {
+                // 播种失败不阻断主链：模型仍可在空沙箱里从零产出，失败目录留给会话关闭清理
+                log.warn("[Agent][workspace] 运行前播种失败 sessionId={} cause={}",
+                        session.getId(), ex.getMessage());
+            }
+        }
         // 方案会话（spec 非空）以方案自己为根：没有 Agent 记忆策略，不给它开写窗口
         // （afterAssistant 仍跳过）；但本轮仍要拼会话前文，否则「上一轮问了技术栈、这轮答 1」
         // 会让入口判定与专家都只看得到一句孤立的「1」。只读预览不写 Redis、不做摘要。
@@ -1718,6 +1784,9 @@ public class TrialRunAppService {
             try {
                 routed = router.execute(root, spec, query, modelUser, userId,
                         session.getId(), progress, workbenchHint(session, modelUser));
+                // 本轮到达成功终态：只交成功结算的线路，全部成功才删临时目录
+                WorkspaceRunJournal.success(rootScope);
+                settleWorkspace(rootScope, true, true);
                 // 先落计划卡与步骤，再写各参与者分段：刷新后计划卡仍在执行卡之前
                 seq = timeline.appendPlanFrames(session.getId(), seq, MaRoundPlanJournal.drain(), written);
                 // 先取出收口，finally 清槽位时这份已经在手里；分段写完后再落，才能排在成员文件后面
@@ -1730,6 +1799,8 @@ public class TrialRunAppService {
                  */
                 seq = timeline.appendPlanFrames(session.getId(), seq, MaRoundPlanJournal.drain(), written);
                 seq = timeline.appendRoundClosings(session.getId(), seq, RoundPlanClosing.drain(), written);
+                // 停等不是失败：已成功结算的线路可以上交，但保留临时目录供续跑
+                settleWorkspace(rootScope, true, false);
                 return maReplies.pauseRun(session.getId(), pause.state(), seq, written);
             } catch (RuntimeException ex) {
                 // 失败也要把已产生的计划帧落库：时间线必须能看出停在哪一步
@@ -1744,6 +1815,8 @@ public class TrialRunAppService {
                     seq = failureRecorder.persistPartial(session.getId(), written);
                 }
                 seq = timeline.appendRoundClosings(session.getId(), seq, RoundPlanClosing.drain(), written);
+                // 失败 / 超时 / 中断：不上交，临时目录保留给会话关闭清理
+                settleWorkspace(rootScope, false, false);
                 throw ex;
             } finally {
                 MaRoundPlanJournal.clear();
@@ -1810,6 +1883,8 @@ public class TrialRunAppService {
             // 单专家没有分段：终稿与思考、工具、文件写在同一段，不再在过程之后另补一条
             seq = timeline.appendParticipantTurn(session.getId(), seq, turn, written);
             memory.afterAssistant(session, turn.getAssistantText());
+            WorkspaceRunJournal.success(rootScope);
+            settleWorkspace(rootScope, true, true);
             return turn;
         } catch (RuntimeException ex) {
             // AGENT 根步骤失败：完整堆栈已在起源打过，这里只留一行并带脱敏 cause 关 span
@@ -1823,11 +1898,44 @@ public class TrialRunAppService {
                 agentErr.setAttrsJson(ObsAttrs.withCause(ObsAttrs.withBrief(null, "Agent 失败"), CauseDigest.of(ex)));
                 trace.close(agentSpan, agentErr);
             }
+            // 失败 / 超时 / 中断：不上交
+            settleWorkspace(rootScope, false, false);
             throw ex;
         } finally {
             if (trace != null) {
                 trace.bindParent(null);
             }
+        }
+    }
+
+    /**
+     * 运行收尾时上交工作区文件。所属域：runtime 的 application。
+     *
+     * <p>只有运行正常返回 / 停等才上交成功结算的线路；抛异常（超时 / 失败 / 中断）一律不交，
+     * 临时目录留给会话关闭清理。全部线路成功时再删本次临时目录。
+     *
+     * @param root     最外层运行作用域
+     * @param handover true 表示本轮可上交；false 表示失败收口，只清记录
+     * @param finish   true 表示全部线路成功后可删临时目录；停等 / 部分成功传 false
+     */
+    private void settleWorkspace(WorkspaceScope root, boolean handover, boolean finish) {
+        try {
+            if (workspaceHandover != null && handover && !WorkspaceRunJournal.aborted(root)) {
+                Set<WorkspaceScope> settled = WorkspaceRunJournal.successes(root);
+                if (!settled.isEmpty()) {
+                    workspaceHandover.handover(root, settled);
+                    // 只有全部线路成功且本轮确实结束才删临时目录；停等要留着续跑
+                    if (finish && !WorkspaceRunJournal.hasFailure(root)) {
+                        workspaceHandover.finish(root);
+                    }
+                }
+            }
+        } catch (RuntimeException ex) {
+            // 上交是旁路：失败只记录，不改本轮业务结论；临时目录保留
+            log.warn("[Agent][workspace] 运行收尾上交失败 session={} cause={}",
+                    root.sessionKey(), ex.getMessage());
+        } finally {
+            WorkspaceRunJournal.end(root);
         }
     }
 
@@ -2010,15 +2118,38 @@ public class TrialRunAppService {
     private TrialTurn executePendingPlan(AgentDef agent, PendingPlan pending, RunSession session,
                                           List<RunEvent> written, int seq, PlanProgressRecorder recorder) {
         PlanTrialExecutor.ExecutedTurn executed;
+        // 批准接口续跑时没有外层运行上下文：补一份与会话绑定的作用域，续跑仍落在同一个临时目录
+        WorkspaceScope planRoot = WorkspaceScopeContext.current();
+        boolean boundHere = false;
+        if (planRoot == null) {
+            String base = "trial-" + session.getId();
+            planRoot = WorkspaceScope.root(base, base, WorkspaceRunKind.AGENT,
+                    agent.getId() == null ? "0" : String.valueOf(agent.getId()), String.valueOf(session.getId()));
+            WorkspaceScopeContext.bind(planRoot);
+            WorkspaceActiveRunRegistry.bind(session.getId(), planRoot);
+            WorkspaceRunJournal.begin(planRoot);
+            // 续跑沿用临时目录：不再从会话根播种
+            WorkspaceRunJournal.markSeeded(planRoot);
+            boundHere = true;
+        }
         try {
             executed = planRunner.execute(agent, pending, recorder);
+            WorkspaceRunJournal.success(planRoot);
+            settleWorkspace(planRoot, true, true);
         } catch (RuntimeException ex) {
             // 失败也要落计划/步骤帧：时间线要能看出「执行到第几步、失败在哪」
             // 步骤失败已在起源打过完整堆栈，这里只留一行摘要
             log.warn("计划执行阶段失败 sessionId={} type={} cause={}",
                     session.getId(), ex.getClass().getSimpleName(), CauseDigest.of(ex));
             timeline.appendPlanFrames(session.getId(), seq, recorder.drain(), written);
+            settleWorkspace(planRoot, false, false);
             throw ex;
+        } finally {
+            if (boundHere) {
+                // 批准接口的线程同样来自池：不清会把这一轮临时目录带进下一次请求
+                WorkspaceScopeContext.clear();
+                WorkspaceActiveRunRegistry.clear(session.getId());
+            }
         }
         seq = timeline.appendPlanFrames(session.getId(), seq, recorder.drain(), written);
         // 计划模式的思考/工具已由 recorder 按发生顺序逐条登记并随帧落库，

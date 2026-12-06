@@ -25,6 +25,9 @@ import com.agenthub.runtime.domain.model.MaRoundPlan;
 import com.agenthub.runtime.domain.model.MaRunSpec;
 import com.agenthub.runtime.domain.model.PlanState;
 import com.agenthub.runtime.domain.model.PlanView;
+import com.agenthub.runtime.domain.model.WorkspaceRunKind;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceScope;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceScopeContext;
 import com.agenthub.runtime.domain.model.ParticipantView;
 import com.agenthub.runtime.domain.model.RunEvent;
 import com.agenthub.runtime.domain.model.RunSession;
@@ -39,6 +42,7 @@ import com.agenthub.runtime.domain.service.TrialFailure;
 import com.agenthub.runtime.domain.service.TrialProgress;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
@@ -86,6 +90,8 @@ public class MaReplyResumer {
     private final ReceptionSchemeResolver reception;
     /** 等待卡规则吃不准时的模型兜底；只在用户自己打字时调用一次。 */
     private final MaWaitStopJudge waitStopJudge;
+    /** 续跑成功后的上交；单测可空，空时只保留临时目录 */
+    private final WorkspaceHandoverService workspaceHandover;
 
     /**
      * @param waits         等待态仓储（一条会话最多一条 WAITING）
@@ -100,6 +106,25 @@ public class MaReplyResumer {
     public MaReplyResumer(MaRunWaitRepository waits, TrialEventWriter writer, RunEventRepository events,
                           RouterTrialExecutor router, MaTrialSpecLoader maSpecs, AgentDefRepository agents,
                           ReceptionSchemeResolver reception, MaWaitStopJudge waitStopJudge) {
+        this(waits, writer, events, router, maSpecs, agents, reception, waitStopJudge, null);
+    }
+
+    /**
+     * @param waits         等待态仓储
+     * @param writer        事件写入
+     * @param events        取会话内下一个序号
+     * @param router        串行续跑执行器
+     * @param maSpecs       方案执行来源装载（续跑时重新读候选）
+     * @param agents        Agent 仓储（旧 Agent 固定串行续跑用）
+     * @param reception     默认接待方案解析
+     * @param waitStopJudge 等待卡「停 / 答」模型兜底
+     * @param workspaceHandover 续跑成功后的工作区上交；可空（窄测）
+     */
+    @Autowired
+    public MaReplyResumer(MaRunWaitRepository waits, TrialEventWriter writer, RunEventRepository events,
+                          RouterTrialExecutor router, MaTrialSpecLoader maSpecs, AgentDefRepository agents,
+                          ReceptionSchemeResolver reception, MaWaitStopJudge waitStopJudge,
+                          WorkspaceHandoverService workspaceHandover) {
         this.waits = waits;
         this.writer = writer;
         this.events = events;
@@ -109,6 +134,7 @@ public class MaReplyResumer {
         this.agents = agents;
         this.reception = reception;
         this.waitStopJudge = waitStopJudge;
+        this.workspaceHandover = workspaceHandover;
     }
 
     /**
@@ -494,6 +520,18 @@ public class MaReplyResumer {
         // 续跑轮同样允许这位专家再次询问：capture 与选项开关都要开
         ChoiceCaptureHolder.begin();
         LeafChoiceHolder.set(true);
+        // 续跑沿用首跑同一个临时沙箱：runId 用会话主键，不按新回复重新建目录，也不从根目录重新播种
+        WorkspaceScope resumeScope = WorkspaceScope.root("trial-" + sessionId, "trial-" + sessionId,
+                WorkspaceRunKind.PLAN,
+                state.getMaDefId() == null ? "0" : String.valueOf(state.getMaDefId()),
+                String.valueOf(sessionId));
+        WorkspaceScopeContext.bind(resumeScope);
+        WorkspaceActiveRunRegistry.bind(sessionId, resumeScope);
+        WorkspaceRunJournal.begin(resumeScope);
+        // 续跑沿用原临时目录，不再从会话根播种；清单基线仍由会话根现有版本兜底
+        WorkspaceRunJournal.markSeeded(resumeScope);
+        boolean handover = false;
+        boolean finish = false;
         // 续跑同样推进计划光标：计划 / 步骤帧先收集，再按发生顺序落库
         MaRoundPlanJournal.begin();
         // 续跑收口与首跑共用同一槽：resumeSerial 里组装，这里在成员分段之后落库
@@ -543,12 +581,18 @@ public class MaReplyResumer {
             if (!endsWithAssistant(written)) {
                 written.add(writer.append(sessionId, seq, EventType.ASSISTANT, "", null, null));
             }
+            // 续跑完整成功：与首跑同口径，把已结算文件交给会话根并清理临时目录
+            WorkspaceRunJournal.success(resumeScope);
+            handover = true;
+            finish = true;
             return Optional.of(new Resumed(turn, written));
         } catch (MaPauseSignal pause) {
             // 续跑中又有人问：先把已产生的计划帧落库，再按同一套事件补停等
             seq = timeline.appendPlanFrames(sessionId, seq, MaRoundPlanJournal.drain(), written);
             seq = timeline.appendRoundClosings(sessionId, seq, RoundPlanClosing.drain(), written);
             TrialTurn waiting = pauseRun(sessionId, pause.state(), seq, written);
+            // 再次停等：已成功结算的线路可以上交，但保留临时目录供下一次续跑
+            handover = true;
             return Optional.of(new Resumed(waiting, written));
         } catch (RuntimeException ex) {
             /*
@@ -572,6 +616,37 @@ public class MaReplyResumer {
             MaRoundOutcomeJournal.clear();
             LeafChoiceHolder.clear();
             ChoiceCaptureHolder.clear();
+            // 续跑收尾：成功上交，失败 / 超时不上交；临时目录由 finish 决定是否删
+            settleWorkspace(resumeScope, handover, finish);
+            // 续跑结束也必须清作用域，避免池化线程把这条线带进下一次运行
+            WorkspaceScopeContext.clear();
+            WorkspaceActiveRunRegistry.clear(sessionId);
+        }
+    }
+
+    /**
+     * 续跑收尾的工作区上交。只有显式成功才交；失败 / 超时一律保留临时目录。
+     *
+     * @param scope    本次续跑作用域
+     * @param handover 是否尝试上交
+     * @param finish   是否在全部成功后删除临时目录
+     */
+    private void settleWorkspace(WorkspaceScope scope, boolean handover, boolean finish) {
+        try {
+            if (workspaceHandover != null && handover && !WorkspaceRunJournal.aborted(scope)) {
+                Set<WorkspaceScope> settled = WorkspaceRunJournal.successes(scope);
+                if (!settled.isEmpty()) {
+                    workspaceHandover.handover(scope, settled);
+                    if (finish && !WorkspaceRunJournal.hasFailure(scope)) {
+                        workspaceHandover.finish(scope);
+                    }
+                }
+            }
+        } catch (RuntimeException ex) {
+            log.warn("[Agent][workspace] 续跑收尾上交失败 session={} cause={}",
+                    scope.sessionKey(), ex.getMessage());
+        } finally {
+            WorkspaceRunJournal.end(scope);
         }
     }
 

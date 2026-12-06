@@ -73,6 +73,16 @@ public final class TrialChunkWriter implements TrialProgress, TrialStreamEnd {
     private String lastParticipantId = "";
 
     /**
+     * 当前线程最近一次声明的归属。
+     *
+     * <p>为什么用 ThreadLocal 而不是共享字段：并行子会在各自线程上先
+     * {@link #attributeParticipant(String)} 再推增量；合批发生在出站层、可能晚于另一路切换，
+     * 只有把归属绑定到「入缓冲的那一刻」才能保证 A 的字不会被算到 B 的卡上。
+     * 用共享字段会被另一路线程覆盖，正是正文串台的成因。
+     */
+    private final ThreadLocal<String> deltaParticipant = new ThreadLocal<>();
+
+    /**
      * @param response 已设为 text/event-stream 的响应
      * @param json     把 data 收成一行，避免换行截断 SSE
      */
@@ -87,6 +97,9 @@ public final class TrialChunkWriter implements TrialProgress, TrialStreamEnd {
      */
     public TrialChunkWriter(HttpServletResponse response, ObjectMapper json, SseBatchOptions batch) {
         this.writer = new UnifiedSseWriter(new ServletSseFrameSink(response, true), json, batch);
+        // 合批后的正文出站前，由写入器回调这里补一帧归属；身份帧与正文在同一把锁内，
+        // 两路同时流式时不会出现「身份是 B、正文却是 A」的交叉
+        this.writer.setTextAttribution(this::emitAttribution);
     }
 
     /**
@@ -154,7 +167,7 @@ public final class TrialChunkWriter implements TrialProgress, TrialStreamEnd {
      * <p>载荷带 {@code begin=true}：与「只是切换归属」的轻量帧区分开，前端只在 begin 时新建块。
      * 同一 id 重复开始（并行子偶发）只发一次，避免出现两块同名参与者。
      *
-     * <p>重复 id 只告警、不补帧、不改 id 规则：这里的 id 由 {@code ChildRunner.participantIdOf}
+     * <p>重复 id 只告警、不再补 begin 帧、不改 id 规则：这里的 id 由 {@code ChildRunner.participantIdOf}
      * 按「深度 + 父方案键 + 叶子键」拼出，若同一轮里真的撞了车，第二张卡就再也收不到 begin，
      * 页面只能等收尾回放补——现象是「子专家后面才一起出现」。留一条 WARN 用来确认是否撞车，
      * 撞车本身要靠 id 规则单独收口，不在出站层偷偷补一张卡。
@@ -165,11 +178,17 @@ public final class TrialChunkWriter implements TrialProgress, TrialStreamEnd {
             return;
         }
         ParticipantView previous = participants.putIfAbsent(participant.id(), participant);
+        // begin 同时把本线程的归属钉到这位：随后不经 attribute 的整段结论（如方案收口）
+        // 也只会落到刚建立的卡上，不会沿用线程上一次残留的参与者
+        deltaParticipant.set(participant.id());
         // 已经登记过：说明这一步早已开始过，不重复发 begin 帧；同名不同人则必须留痕
         if (previous != null) {
             log.warn("参与者 begin 撞车，已忽略本次身份帧 id={} 本次={} 已登记={} kind={} depth={} routeKey={}",
                     participant.id(), participant.name(), previous.name(), participant.kind(),
                     participant.depth(), participant.routeKey());
+            // 撞车不补 begin，但归属必须切回来：该成员返工 / 复检的增量仍属于它，
+            // 不能被上一路正在流式的参与者吞掉（旧实现直接 return，后续增量归属悬空）
+            emitAttribution(participant.id());
             return;
         }
         emitParticipant(participant, true);
@@ -178,7 +197,11 @@ public final class TrialChunkWriter implements TrialProgress, TrialStreamEnd {
     /** {@inheritDoc} */
     @Override
     public void attributeParticipant(String participantId) {
-        emitAttribution(participantId == null ? "" : participantId.trim());
+        String owner = participantId == null ? "" : participantId.trim();
+        if (!owner.isEmpty()) {
+            deltaParticipant.set(owner);
+        }
+        emitAttribution(owner);
     }
 
     /**
@@ -223,20 +246,34 @@ public final class TrialChunkWriter implements TrialProgress, TrialStreamEnd {
      * @param participantId 参与者标识
      */
     private void emitAttribution(String participantId) {
-        if (participantId.isEmpty()) {
+        if (participantId == null || participantId.isEmpty()) {
             return;
         }
         ParticipantView known = participants.get(participantId);
         if (known == null) {
             return;
         }
-        synchronized (this) {
-            if (participantId.equals(lastParticipantId)) {
-                return;
+        /*
+         * 锁序固定为先写入器、再本对象：合批正文出站时写入器已经持有自己的锁，
+         * 并回调这里补身份帧。若这里反向先拿本对象再等写入器，并行两路会互相等成死锁。
+         */
+        synchronized (writer) {
+            /*
+             * 先把上一段正文按它自己的归属发出去，再切身份。
+             * 否则「切换身份」这个动作会触发写入器 flush，把上一路的半句话挂到新身份上；
+             * 并行两路交替流式时，这正是半截词与整句串台的直接来源。
+             */
+            writer.flushText();
+            // 判定与写出必须在同一把锁内：两个线程同时切 A / B 时，后写身份帧的那位必须
+            // 同时成为 lastParticipantId，否则紧接着的正文会按错误身份出站
+            synchronized (this) {
+                if (participantId.equals(lastParticipantId)) {
+                    return;
+                }
+                lastParticipantId = participantId;
+                emitParticipant(known, false);
             }
-            lastParticipantId = participantId;
         }
-        emitParticipant(known, false);
     }
 
     /**
@@ -262,7 +299,7 @@ public final class TrialChunkWriter implements TrialProgress, TrialStreamEnd {
     public void reasoning(String delta) {
         String text = TrialTexts.redact(delta);
         if (!text.isEmpty()) {
-            writer.thinkingDelta(text);
+            writer.thinkingDelta(text, currentOwner());
         }
     }
 
@@ -311,7 +348,7 @@ public final class TrialChunkWriter implements TrialProgress, TrialStreamEnd {
     public void assistant(String delta) {
         String text = TrialTexts.redact(delta);
         if (!text.isEmpty()) {
-            writer.messageDelta(text);
+            writer.messageDelta(text, currentOwner());
         }
     }
 
@@ -325,8 +362,20 @@ public final class TrialChunkWriter implements TrialProgress, TrialStreamEnd {
     public void assistantRetracted(String text) {
         String body = TrialTexts.redact(text);
         if (!body.isEmpty()) {
+            // 撤回作用于「当前这一位」的正文：先切到本线程归属，避免撤掉另一路刚流出的字
+            emitAttribution(currentOwner());
             writer.emitLegacy("assistant_retract", body);
         }
+    }
+
+    /**
+     * 本线程当前归属；没有显式声明时为空串，按旧行为由前端沿用最后一次身份帧。
+     *
+     * @return 参与者 id；未绑定返回空串
+     */
+    private String currentOwner() {
+        String owner = deltaParticipant.get();
+        return owner == null ? "" : owner;
     }
 
     /**

@@ -440,11 +440,38 @@ public class SandboxContainers implements SessionSandboxLifecycle {
         return args;
     }
 
+    /**
+     * 会话键 → 容器名。Docker 容器名没有 63 字符硬限，但过长的名字不利于排障；
+     * 截断时保留一段摘要，避免「两条并行线路的会话键只差尾部摘要」被截成同一个容器名
+     * （同名会先删掉另一条线正在用的容器，直接击穿线路隔离）。
+     *
+     * @param sessionKey 已归一化、可能带作用域摘要的会话键
+     * @return 合法且在同一会话内唯一的容器名
+     */
     private String containerName(String sessionKey) {
         String safe = sessionKey.replaceAll("[^A-Za-z0-9_.-]", "_");
         String name = NAME_PREFIX + safe;
-        // Docker 容器名没有 63 字符硬限，但过长的名字不利于排障；保留前缀 + 前 60 字符
-        return name.length() <= 80 ? name : name.substring(0, 80);
+        int limit = 80;
+        if (name.length() <= limit) {
+            return name;
+        }
+        // 保留前缀 + 前段可读标识 + 全键短摘要，确保不同线路不会撞名
+        int keep = Math.max(1, limit - NAME_PREFIX.length() - 9);
+        return NAME_PREFIX + safe.substring(0, keep) + "-" + digestOf(safe);
+    }
+
+    /**
+     * 会话键的稳定短摘要，只用于容器名去重，不写进任何用户可见文案。
+     */
+    private static String digestOf(String value) {
+        try {
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(value.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return java.util.HexFormat.of().formatHex(digest, 0, 4);
+        } catch (java.security.NoSuchAlgorithmException ex) {
+            // JDK 17 必带 SHA-256；真取不到时退回 hashCode，仅影响容器名去重强度
+            return Integer.toHexString(value.hashCode());
+        }
     }
 
     private Duration shortTimeout() {

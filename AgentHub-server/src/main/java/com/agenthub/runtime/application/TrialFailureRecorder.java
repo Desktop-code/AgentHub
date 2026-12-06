@@ -78,6 +78,12 @@ public class TrialFailureRecorder {
                 return next;
             }
             Set<String> seen = new HashSet<>();
+            /*
+             * 只记录「补写开始前」已经落库过的键。参与者归属帧会被合法地重复写
+             * （A → B → A 的切换正文相同），不能像正文那样按内容去重，
+             * 否则回放会丢掉后一次切换，把 B 的正文挂回 A。
+             */
+            Set<String> preWritten = new HashSet<>();
             boolean planWritten = false;
             boolean stepWritten = false;
             if (written != null) {
@@ -85,7 +91,9 @@ public class TrialFailureRecorder {
                     if (row == null) {
                         continue;
                     }
-                    seen.add(eventKey(row.getEventType(), row.getContentText(), row.getSummary()));
+                    String rowKey = eventKey(row.getEventType(), row.getContentText(), row.getSummary());
+                    seen.add(rowKey);
+                    preWritten.add(rowKey);
                     String code = row.getEventType() == null ? "" : row.getEventType().trim().toLowerCase();
                     if ("plan".equals(code)) {
                         planWritten = true;
@@ -105,7 +113,12 @@ public class TrialFailureRecorder {
                     continue;
                 }
                 String key = eventKey(type, item.getContentText(), item.getSummary());
-                if (!seen.add(key)) {
+                // 归属帧允许重复：只跳过补写前真正落过库的同键事件
+                if ("participant".equals(code)) {
+                    if (preWritten.contains(key)) {
+                        continue;
+                    }
+                } else if (!seen.add(key)) {
                     continue;
                 }
                 EventType kind = eventTypeOf(type);

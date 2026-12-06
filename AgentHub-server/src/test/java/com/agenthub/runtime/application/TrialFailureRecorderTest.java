@@ -158,6 +158,56 @@ class TrialFailureRecorderTest {
     }
 
     /**
+     * 并行两路 A → B → A：同一归属帧在快照里合法重复，补写不得按正文口径去重。
+     *
+     * <p>旧实现按「类型 + 摘要 + 正文」整类去重，第二次切回 A 的归属帧会被丢掉，
+     * 回放就把 A 的返工正文挂到 B 名下。这里锁住：两次切回 A 都要落库。
+     */
+    @Test
+    void keepsRepeatedAttributionSwitches() {
+        ParticipantView game = ParticipantView.agent("p-1-game", "游戏实现", "game_implement", 1);
+        ParticipantView copy = ParticipantView.agent("p-1-copy", "文稿起草", "copy_write", 1);
+
+        TrialLiveBuffer live = new TrialLiveBuffer();
+        live.begin(SESSION_ID, 1, "两路并行");
+        TrialLiveBuffer.Recorder recorder = live.recorder(SESSION_ID);
+        recorder.beginParticipant(game);
+        recorder.beginParticipant(copy);
+        // 游戏先流一段、工具事件把该桶落地；再切文稿、再切回游戏返工
+        recorder.attributeParticipant(game.id());
+        recorder.assistant("棋盘用 minimax。");
+        recorder.tool("workspaceListFiles", "{}", "ok", true);
+        recorder.attributeParticipant(copy.id());
+        recorder.assistant("市集主稿写到展架海报。");
+        recorder.tool("workspaceListFiles", "{}", "ok", true);
+        recorder.attributeParticipant(game.id());
+        recorder.assistant("返工后补 locked 判断。");
+        recorder.tool("workspaceListFiles", "{}", "ok", true);
+
+        FakeRunEventRepository repository = new FakeRunEventRepository();
+        repository.seed(1, EventType.USER, "两路并行", "两路并行");
+        TrialFailureRecorder failure = new TrialFailureRecorder(live, repository,
+                new TrialEventWriter(repository, new TrialProperties()));
+
+        failure.persistPartial(SESSION_ID, new ArrayList<>(repository.rows));
+
+        long switchesToGame = repository.rows.stream()
+                .filter(row -> EventType.PARTICIPANT.code().equals(row.getEventType()))
+                .filter(row -> row.getContentText() != null)
+                .filter(row -> row.getContentText().contains("\"id\":\"" + game.id() + "\"")
+                        && row.getContentText().contains("\"begin\":false"))
+                .count();
+        assertEquals(2, switchesToGame, "两次切回游戏实现的归属帧都必须落库");
+        // 各条正文只含本路关键词，补写不得把两路拼进同一行
+        List<String> bodies = repository.rows.stream()
+                .filter(row -> EventType.ASSISTANT.code().equals(row.getEventType()))
+                .map(RunEvent::getContentText)
+                .toList();
+        assertTrue(bodies.stream().anyMatch(text -> text.contains("locked") && !text.contains("市集")));
+        assertTrue(bodies.stream().anyMatch(text -> text.contains("市集") && !text.contains("minimax")));
+    }
+
+    /**
      * 用户已停止时走取消封口，本类不再补写，避免同一段过程出现两份。
      */
     @Test

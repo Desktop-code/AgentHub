@@ -1582,4 +1582,31 @@ CREATE TABLE `agent_run_ma_wait`  (
   INDEX `idx_ma_wait_session_state`(`session_id`, `state`) USING BTREE
 ) ENGINE = InnoDB AUTO_INCREMENT = 1 CHARACTER SET = utf8mb4 COLLATE = utf8mb4_general_ci COMMENT = '方案中途停等：子专家询问时的可恢复状态' ROW_FORMAT = Dynamic;
 
+-- -----------------------------------------------------------------------------
+-- workspace_file_manifest：线路工作区隔离的会话文件清单
+-- 只记相对会话根的逻辑路径与来源运行；不存主机绝对路径、.run 临时目录或密钥。
+-- -----------------------------------------------------------------------------
+CREATE TABLE `workspace_file_manifest` (
+  `id` bigint(20) NOT NULL AUTO_INCREMENT COMMENT '主键',
+  `session_key` varchar(96) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL COMMENT '归一化会话键，如 trial-123',
+  `session_id` bigint(20) NULL DEFAULT NULL COMMENT 'agent_run_session.id；工作流独立运行可空',
+  `logical_path` varchar(512) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL COMMENT '相对会话根的逻辑路径，/ 分隔，不含 .run',
+  `content_hash` char(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL COMMENT '内容 SHA-256 十六进制',
+  `size_bytes` bigint(20) NOT NULL DEFAULT 0 COMMENT '字节数',
+  `source_run_kind` varchar(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL COMMENT 'AGENT / PLAN / WORKFLOW',
+  `source_run_code` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL DEFAULT '' COMMENT '方案 / 工作流 / Agent 编码',
+  `source_run_id` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL DEFAULT '' COMMENT '运行稳定标识（不含主机路径）',
+  `source_lane` int(11) NOT NULL DEFAULT 0 COMMENT '线路号；0=单路',
+  `source_member` varchar(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL DEFAULT '' COMMENT '成员路由键；可空',
+  `version` int(11) NOT NULL DEFAULT 1 COMMENT '同一逻辑路径的版本号，从 1 递增',
+  `status` varchar(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL DEFAULT 'ACTIVE' COMMENT 'ACTIVE 当前有效 / SUPERSEDED 已被替代',
+  `storage_path` varchar(512) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL COMMENT '相对会话根的存储位置，禁止写主机绝对路径',
+  `create_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+  `update_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+  PRIMARY KEY (`id`) USING BTREE,
+  UNIQUE INDEX `uk_session_path_version`(`session_key`, `logical_path`, `version`) USING BTREE,
+  INDEX `idx_session_status`(`session_key`, `status`, `logical_path`) USING BTREE,
+  INDEX `idx_source_run`(`session_key`, `source_run_id`) USING BTREE
+) ENGINE = InnoDB AUTO_INCREMENT = 1 CHARACTER SET = utf8mb4 COLLATE = utf8mb4_general_ci COMMENT = '会话工作区文件清单（当前有效版本与来源）' ROW_FORMAT = Dynamic;
+
 SET FOREIGN_KEY_CHECKS = 1;

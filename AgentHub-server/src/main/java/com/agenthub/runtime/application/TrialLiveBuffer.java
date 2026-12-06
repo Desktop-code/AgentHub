@@ -23,6 +23,8 @@ import org.springframework.stereotype.Component;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -233,11 +235,13 @@ public class TrialLiveBuffer {
             }
 
             /**
-             * 归属切换只走出站：快照里每条增量都已按顺序记录，回放时按 begin 事件归属，
-             * 不必为每次切换再写一条（否则快照会被翻转的标记撑大）。
+             * 归属切换两边都要记下线程上下文：快照按「参与者 + 类型」分桶，
+             * 不跟随切换就会把两路增量并进同一条；但快照侧不在这里立刻写帧，
+             * 真正写归属帧的时机是正文 flush 前，避免每次切换都把快照撑大。
              */
             @Override
             public void attributeParticipant(String participantId) {
+                recorder.attributeParticipant(participantId);
                 delegate.attributeParticipant(participantId);
             }
 
@@ -368,9 +372,64 @@ public class TrialLiveBuffer {
         private int nextSeq;
         /** 用户是否已点停止：封口后快照按中断终态出站，不再表示「还在跑」 */
         private boolean cancelled;
+        /** 已登记的参与者身份：归属切换帧要带展示名 / 类型 / 层级 */
+        private final Map<String, ParticipantView> participants = new HashMap<>();
+        /**
+         * 最近一条会决定后续正文归属的事件（begin / 切换 / 终态）对应的参与者。
+         *
+         * <p>只记 begin 不够：并行两路会交替流式，刷新回放若按「最近一次 begin」归属，
+         * 后写的增量会整段挂到先开始的那位名下，另一路则拿到碎片。
+         */
+        private String lastAttributedId = "";
+        /**
+         * 每条事件所属的参与者，与 {@link #events} 同下标。撤回时只删自己那一条，
+         * 避免并行时从末尾误删另一路刚流出的正文。
+         */
+        private final List<String> eventOwners = new ArrayList<>();
+        /**
+         * 待合并的正文：键 = 参与者 + 类型，值 = 该段文本。
+         *
+         * <p>为什么按参与者分桶：两路同时流式时，若只按类型「末尾续写」，
+         * A 的半句话会和 B 的增量拼进同一条事件，回放无法再拆开，正是串台与半截词的来源。
+         * 控制事件 / 参与者切换 / 快照读取前统一 flush，桶数只随参与者与类型增长，不随 token 数增长。
+         */
+        private final Map<TextKey, StringBuilder> pendingText = new LinkedHashMap<>();
 
         private LiveTurn(Long sessionId) {
             this.sessionId = sessionId;
+        }
+
+        /**
+         * 正文分桶键。record 的 equals / hashCode 由字段生成，可直接做 Map 键。
+         *
+         * @param participantId 参与者 id；空串表示旧的无归属路径
+         * @param type          正文类型（reasoning / assistant）
+         */
+        private record TextKey(String participantId, EventType type) {
+        }
+
+        /**
+         * 登记参与者身份并把「后续正文归谁」切到它。
+         *
+         * @param participant 已开始的参与者
+         */
+        private synchronized void markParticipant(ParticipantView participant) {
+            if (participant == null || participant.id() == null || participant.id().isBlank()) {
+                return;
+            }
+            participants.put(participant.id(), participant);
+            lastAttributedId = participant.id();
+        }
+
+        /**
+         * 只更新归属（终态帧写出后，后续正文仍算这一位，直到另一路切换）。
+         *
+         * @param participantId 参与者 id；空值忽略
+         */
+        private synchronized void markAttributed(String participantId) {
+            if (participantId != null && !participantId.isBlank()) {
+                lastAttributedId = participantId;
+            }
         }
 
         /** 追加一条完整事件。 */
@@ -441,6 +500,8 @@ public class TrialLiveBuffer {
             if (cancelled) {
                 return;
             }
+            // 封口前先把已流出的正文按归属落地，否则「已中断」会抢在最后半句话前面
+            flushPendingLocked();
             cancelled = true;
             for (EventResp item : events) {
                 if (!EventType.WORKFLOW.code().equals(item.getEventType())) {
@@ -474,6 +535,19 @@ public class TrialLiveBuffer {
          * 摘要与正文不同的完整事件（计划 / 步骤：摘要是人话，正文是 JSON）。
          */
         private synchronized void append(EventType type, String summary, String content, Integer fixedSeq) {
+            // 控制事件到来前先把正文按各自的参与者落地：工具 / 路由 / 计划不能插在
+            // 另一路还没发出去的一句话中间，否则回放顺序会把句子切坏
+            flushPendingLocked();
+            appendInternal(type, summary, content, fixedSeq, lastAttributedId);
+        }
+
+        /**
+         * 真正写入一条事件；不再触发 flush，避免 flush 递归。
+         *
+         * @param owner 该事件所属参与者；空串表示无归属
+         */
+        private synchronized void appendInternal(EventType type, String summary, String content,
+                                                Integer fixedSeq, String owner) {
             /*
              * 停止后快照只允许再写「已中断」闭环：执行线程可能还在收尾，迟到的正文 / 工具 / 工作流帧
              * 若继续追加，会把末尾的闭环说明顶掉，刷新时 hasOpenTurn 又把这一轮当成还在跑。
@@ -494,20 +568,24 @@ public class TrialLiveBuffer {
             resp.setContentText(content);
             resp.setCreateTime(LocalDateTime.now());
             events.add(resp);
+            eventOwners.add(owner == null ? "" : owner);
         }
 
         /**
-         * 追加增量：末尾同类型事件就续写，避免一个 token 一条。
-         * 续写会重新脱敏与截断，保证与落库内容同一口径。
+         * 追加无归属的增量：末尾同类型事件就续写，避免一个 token 一条。
+         *
+         * <p>只保留给「没有身份帧」的旧路径。有归属的正文必须走
+         * {@link #appendOwnedDelta(EventType, String, String)}，否则两路会被并进同一条。
+         *
+         * @param type  正文类型
+         * @param delta 增量文本
          */
         private synchronized void appendDelta(EventType type, String delta) {
-            if (delta == null || delta.isEmpty()) {
+            if (delta == null || delta.isEmpty() || cancelled) {
                 return;
             }
-            // 停止后冻结快照：流式正文的尾巴不能把闭环说明顶下去
-            if (cancelled) {
-                return;
-            }
+            // 有归属的正文还攒在桶里时，先按它自己的归属落地，避免顺序颠倒
+            flushPendingLocked();
             EventResp last = events.isEmpty() ? null : events.get(events.size() - 1);
             if (last != null && type.code().equals(last.getEventType())) {
                 String merged = (last.getContentText() == null ? "" : last.getContentText()) + delta;
@@ -516,32 +594,157 @@ public class TrialLiveBuffer {
                 last.setSummary(TrialTexts.summary(safe));
                 return;
             }
-            append(type, TrialTexts.content(delta, LIVE_TEXT_LIMIT), null);
+            String safe = TrialTexts.content(delta, LIVE_TEXT_LIMIT);
+            appendInternal(type, TrialTexts.summary(safe), safe, null, "");
         }
 
         /**
-         * 从末尾同类型增量里撤回一段已写下的正文。
+         * 追加有归属的增量。按「参与者 + 类型」分桶暂存，绝不与另一路拼在同一条事件里。
          *
-         * <p>口径：只按「尾部完全一致」删除，绝不按前缀做模糊清洗——撤错了会把真正的终答
-         * 从快照里抹掉。跨多条增量时从后往前逐段摘（批量合批后可能被并成一条）。
-         * 对不上就原地不动：宁可让刷新后多一句说明，也不能误删正文。
+         * <p>为什么不在到达时就写：并行两路 token 级交替，若每段都新开一条，
+         * 失败补写会把一次流式拆成上千行。分桶后控制事件 / 切换 / 快照前统一 flush，
+         * 桶数不随 token 增长，串台与事件量同时收住。
          *
-         * @param type 事件类型（当前只用于正文）
-         * @param text 需要撤回的文本；调用方保证与已追加的增量同源
+         * @param type          正文类型
+         * @param delta         增量文本
+         * @param participantId 所属参与者；空串退回旧的无归属路径
          */
-        private synchronized void retractDelta(EventType type, String text) {
+        private synchronized void appendOwnedDelta(EventType type, String delta, String participantId) {
+            if (delta == null || delta.isEmpty() || cancelled) {
+                return;
+            }
+            String owner = participantId == null ? "" : participantId.trim();
+            if (owner.isEmpty()) {
+                appendDelta(type, delta);
+                return;
+            }
+            pendingText.computeIfAbsent(new TextKey(owner, type), key -> new StringBuilder()).append(delta);
+        }
+
+        /**
+         * 把所有待合并正文按首次出现顺序落地。
+         *
+         * <p>每条正文前先补一帧归属（若与最近一次归属不同）：前端与回放都按身份帧挂块，
+         * 只有正文而没有归属，刷新回放又会退回「最近一次 begin」而串到别人卡上。
+         *
+         * <p>调用方必须已持有本对象锁；本方法只调 appendInternal，不递归 flush。
+         */
+        private void flushPendingLocked() {
+            if (pendingText.isEmpty()) {
+                return;
+            }
+            for (Map.Entry<TextKey, StringBuilder> entry : pendingText.entrySet()) {
+                TextKey key = entry.getKey();
+                String text = entry.getValue().toString();
+                if (text.isEmpty()) {
+                    continue;
+                }
+                ensureAttributionLocked(key.participantId());
+                String safe = TrialTexts.content(text, LIVE_TEXT_LIMIT);
+                appendInternal(key.type(), TrialTexts.summary(safe), safe, null, key.participantId());
+            }
+            pendingText.clear();
+        }
+
+        /**
+         * 在正文之前补一帧归属切换（begin=false，不带 state）。
+         *
+         * <p>前端的回放读取器只认 begin 建块；不带 state 的 begin=false 是「后续正文归谁」，
+         * 不新建块，也不会被误当成收口。
+         *
+         * @param participantId 正文所属参与者
+         */
+        private void ensureAttributionLocked(String participantId) {
+            if (participantId == null || participantId.isEmpty() || participantId.equals(lastAttributedId)) {
+                return;
+            }
+            ParticipantView who = participants.get(participantId);
+            if (who == null) {
+                return;
+            }
+            String payload = ParticipantJson.payload(who, false);
+            if (payload == null) {
+                return;
+            }
+            appendInternal(EventType.PARTICIPANT, TrialTexts.summary(who.name()), payload, null, participantId);
+            lastAttributedId = participantId;
+        }
+
+        /**
+         * 从「当前参与者自己的」正文里撤回一段已写下的字。
+         *
+         * <p>先看尚未落地的分桶：流式中的中途说明通常还在桶里，直接摘尾部即可；
+         * 已经 flush 到事件列表的，只允许删同一位参与者的事件，绝不从末尾误删另一路的正文。
+         *
+         * @param type          事件类型（当前只用于正文）
+         * @param text          需要撤回的文本
+         * @param participantId 正文所属参与者；空串退回旧的无归属路径
+         */
+        private synchronized void retractOwnedDelta(EventType type, String text, String participantId) {
             if (text == null || text.isEmpty() || cancelled) {
                 return;
             }
-            // 与 appendDelta 的写入口径对齐：先脱敏，再统一换行
             String safe = TrialTexts.redact(text);
             if (safe.isEmpty()) {
                 return;
             }
             String remaining = safe.replace("\r\n", "\n").replace('\r', '\n');
+            String owner = participantId == null ? "" : participantId.trim();
+            if (!owner.isEmpty()) {
+                TextKey key = new TextKey(owner, type);
+                StringBuilder buffer = pendingText.get(key);
+                if (buffer != null) {
+                    String content = buffer.toString();
+                    // 桶里末尾正好是这段：截掉；整桶都被撤回就移除
+                    if (content.endsWith(remaining)) {
+                        String left = content.substring(0, content.length() - remaining.length());
+                        if (left.isEmpty()) {
+                            pendingText.remove(key);
+                        } else {
+                            buffer.setLength(0);
+                            buffer.append(left);
+                        }
+                        return;
+                    }
+                    // 整桶都落在被撤回的文本里：移除后继续往事件列表找
+                    if (remaining.endsWith(content)) {
+                        pendingText.remove(key);
+                        remaining = remaining.substring(0, remaining.length() - content.length());
+                    }
+                }
+                retractDelta(type, text, owner);
+                return;
+            }
+            retractDelta(type, text, "");
+        }
+
+        /**
+         * 从事件列表撤回一段正文。
+         *
+         * <p>口径：只按「尾部完全一致」删除，绝不按前缀做模糊清洗——撤错了会把真正的终答
+         * 从快照里抹掉。跨多条增量时从后往前逐段摘。
+         *
+         * @param type          事件类型（当前只用于正文）
+         * @param text          需要撤回的文本
+         * @param participantId 只允许删这位参与者的事件；空串表示不限制（旧路径）
+         */
+        private synchronized void retractDelta(EventType type, String text, String participantId) {
+            if (text == null || text.isEmpty() || cancelled) {
+                return;
+            }
+            String safe = TrialTexts.redact(text);
+            if (safe.isEmpty()) {
+                return;
+            }
+            String remaining = safe.replace("\r\n", "\n").replace('\r', '\n');
+            String owner = participantId == null ? "" : participantId.trim();
             for (int index = events.size() - 1; index >= 0 && !remaining.isEmpty(); index--) {
                 EventResp row = events.get(index);
                 if (!type.code().equals(row.getEventType())) {
+                    continue;
+                }
+                // 有归属时只撤自己的：并行另一路刚流出的正文不能被顺手截掉
+                if (!owner.isEmpty() && !owner.equals(eventOwners.get(index))) {
                     continue;
                 }
                 String content = row.getContentText() == null ? "" : row.getContentText();
@@ -553,6 +756,7 @@ public class TrialLiveBuffer {
                     String left = content.substring(0, content.length() - remaining.length());
                     if (left.isEmpty()) {
                         events.remove(index);
+                        eventOwners.remove(index);
                     } else {
                         row.setContentText(left);
                         row.setSummary(TrialTexts.summary(left));
@@ -563,6 +767,7 @@ public class TrialLiveBuffer {
                 if (remaining.endsWith(content)) {
                     remaining = remaining.substring(0, remaining.length() - content.length());
                     events.remove(index);
+                    eventOwners.remove(index);
                     continue;
                 }
                 // 对不上（脱敏改写过片段 / 中间夹了别的事件）：不冒险继续删
@@ -572,6 +777,8 @@ public class TrialLiveBuffer {
 
         /** 拷贝一份返回，避免调用方在序列化时与写入线程抢同一批对象。 */
         private synchronized List<EventResp> copy() {
+            // 刷新轮询拿到的是「此刻的完整画面」：先把还没到控制事件的正文按归属落地
+            flushPendingLocked();
             List<EventResp> out = new ArrayList<>(events.size());
             for (EventResp item : events) {
                 EventResp one = new EventResp();
@@ -595,8 +802,26 @@ public class TrialLiveBuffer {
 
         private final LiveTurn turn;
 
+        /**
+         * 本线程最近一次声明的归属。
+         *
+         * <p>并行子在各线程上「先 attribute 再推增量」；快照若用共享字段记归属，
+         * 会被另一路线程覆盖，把 A 的正文记到 B 名下。ThreadLocal 与出站层同一口径。
+         */
+        private final ThreadLocal<String> attribution = new ThreadLocal<>();
+
         private Recorder(LiveTurn turn) {
             this.turn = turn;
+        }
+
+        /**
+         * 本线程当前归属。
+         *
+         * @return 参与者 id；未声明时为空串
+         */
+        private String currentOwner() {
+            String owner = attribution.get();
+            return owner == null ? "" : owner;
         }
 
         @Override
@@ -612,15 +837,24 @@ public class TrialLiveBuffer {
         /**
          * 参与者开始：快照记一条身份事件，刷新后前端仍能按 id 建块。
          *
-         * <p>只记 begin：归属切换不写快照（见 {@link #attributeParticipant(String)}）。
+         * <p>begin 同时把本线程归属钉到这位：随后不经 attribute 的整段结论（如方案收口）
+         * 也只落到刚建立的卡上。
          */
         @Override
         public void beginParticipant(ParticipantView participant) {
+            if (participant == null || participant.id() == null || participant.id().isBlank()) {
+                return;
+            }
+            attribution.set(participant.id());
+            // begin 帧本身就是后续正文的归属依据：先登记，再写帧，回放可少写一帧切换
+            turn.markParticipant(participant);
             String payload = ParticipantJson.payload(participant, true);
             if (payload == null) {
                 return;
             }
             turn.append(EventType.PARTICIPANT, TrialTexts.summary(participant.name()), payload, null);
+            // flush 可能把上一路的正文先落地并改写归属；begin 写完后重新钉回这一位
+            turn.markAttributed(participant.id());
         }
 
         /**
@@ -635,25 +869,36 @@ public class TrialLiveBuffer {
          */
         @Override
         public void endParticipant(ParticipantView participant, String state, String note) {
+            if (participant == null || participant.id() == null || participant.id().isBlank()) {
+                return;
+            }
+            // 终态也可能在 begin 没进快照时单独到达：先登记身份，归属帧才有名字可写
+            turn.markParticipant(participant);
             String payload = ParticipantJson.payload(participant, state, note, ClosingSentence.current());
             if (payload == null) {
                 return;
             }
             turn.append(EventType.PARTICIPANT, TrialTexts.summary(participant.name()), payload, null);
+            turn.markAttributed(participant.id());
         }
 
         /**
-         * 归属切换不落快照：身份事件已按 begin 顺序记录，逐次切换只会把快照撑大，
-         * 而快照只用于「刷新时仍在进行中的一轮」，完整归属以落库时间线为准。
+         * 归属切换：只记线程上下文，不立刻写快照。
+         *
+         * <p>并行两路 token 级切换；每次切换都写一帧会把快照撑爆。真正写帧的时机是
+         * 正文 flush 前（{@code ensureAttributionLocked}），桶按参与者合并后一帧就够。
          */
         @Override
         public void attributeParticipant(String participantId) {
-            // 快照不记归属切换
+            String owner = participantId == null ? "" : participantId.trim();
+            if (!owner.isEmpty()) {
+                attribution.set(owner);
+            }
         }
 
         @Override
         public void reasoning(String delta) {
-            turn.appendDelta(EventType.REASONING, delta);
+            turn.appendOwnedDelta(EventType.REASONING, delta, currentOwner());
         }
 
         @Override
@@ -669,7 +914,7 @@ public class TrialLiveBuffer {
 
         @Override
         public void assistant(String delta) {
-            turn.appendDelta(EventType.ASSISTANT, delta);
+            turn.appendOwnedDelta(EventType.ASSISTANT, delta, currentOwner());
         }
 
         /**
@@ -680,7 +925,7 @@ public class TrialLiveBuffer {
          */
         @Override
         public void assistantRetracted(String text) {
-            turn.retractDelta(EventType.ASSISTANT, text);
+            turn.retractOwnedDelta(EventType.ASSISTANT, text, currentOwner());
         }
 
         @Override

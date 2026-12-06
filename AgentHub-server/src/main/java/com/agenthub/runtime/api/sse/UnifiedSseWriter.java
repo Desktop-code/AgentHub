@@ -75,6 +75,14 @@ public final class UnifiedSseWriter {
     private final TextFlushPump flushPump;
 
     /**
+     * 正文归属写出钩子。合批把一段文本攒起来后，归属可能已经因为另一路并行而变了；
+     * 真正写出正文前必须先把「这段属于谁」下发，前端才能把整段挂到正确的成员卡上。
+     *
+     * <p>由 {@code TrialChunkWriter} 注入；为空时保持旧行为（前端按最后一次身份帧归属）。
+     */
+    private java.util.function.Consumer<String> textAttribution;
+
+    /**
      * 是否已登记一次「窗口到点」的 flush。
      * 同一段缓冲只登记一次：模型高速输出时每来一个 chunk 都登记会让调度队列膨胀。
      */
@@ -137,6 +145,26 @@ public final class UnifiedSseWriter {
      */
     public synchronized void bindSession(Long sessionId) {
         this.sessionId = sessionId;
+    }
+
+    /**
+     * 注入正文归属写出钩子。
+     *
+     * <p>合批后的正文可能在另一路增量到达后才出站，不能只靠「上一次身份帧」判断归属；
+     * 写入器在写出每段正文前调用该钩子，由调用方把归属帧原子地补在前面。
+     *
+     * @param attribution 收到参与者 id 后立即写出一帧归属；空值表示停用
+     */
+    public synchronized void setTextAttribution(java.util.function.Consumer<String> attribution) {
+        this.textAttribution = attribution;
+    }
+
+    /**
+     * 立刻把正文缓冲落地。供归属帧写出前调用：先把上一段正文按旧归属发完，
+     * 再切换身份，避免把上一段的字算到新身份头上。
+     */
+    public synchronized void flushText() {
+        textBatcher.flush();
     }
 
     /**
@@ -221,12 +249,18 @@ public final class UnifiedSseWriter {
      * <p>由 {@link SseTextBatcher#flush()} 在写入器的锁内调用，因此不会被控制帧穿插。
      * 合并只发生在帧的粒度上，文本内容与顺序与逐 chunk 写出完全一致。
      *
-     * @param kind 正文类型（助手终答 / 思考）
-     * @param text 本帧合并后的完整文本
+     * @param kind          正文类型（助手终答 / 思考）
+     * @param text          本帧合并后的完整文本
+     * @param participantId 该段文本所属参与者；空串表示无归属
      */
-    private void writeBatchedText(SseTextBatcher.Kind kind, String text) {
+    private void writeBatchedText(SseTextBatcher.Kind kind, String text, String participantId) {
         if (text == null || text.isEmpty() || doneSent.get()) {
             return;
+        }
+        // 合批期间归属可能已被另一路改走：写出正文前先把这段的身份补一帧，
+        // 且该调用发生在锁内，身份帧与正文之间不会插进别的参与者的增量。
+        if (participantId != null && !participantId.isBlank() && textAttribution != null) {
+            textAttribution.accept(participantId);
         }
         UnifiedStreamEvent event = kind == SseTextBatcher.Kind.REASONING
                 ? UnifiedStreamEvent.thinkingDelta(text)
@@ -482,7 +516,18 @@ public final class UnifiedSseWriter {
      * @return true 表示已收下（可能仍在缓冲里）；false 表示本轮已收尾，帧会被丢弃
      */
     public synchronized boolean messageDelta(String text) {
-        return queueText(SseTextBatcher.Kind.ASSISTANT, text);
+        return messageDelta(text, "");
+    }
+
+    /**
+     * 带归属的助手正文增量。
+     *
+     * @param text          正文片段；空串直接忽略
+     * @param participantId 本段所属参与者；空串表示无归属
+     * @return true 表示已收下（可能仍在缓冲里）
+     */
+    public synchronized boolean messageDelta(String text, String participantId) {
+        return queueText(SseTextBatcher.Kind.ASSISTANT, text, participantId);
     }
 
     /**
@@ -492,7 +537,18 @@ public final class UnifiedSseWriter {
      * @return true 表示已收下（可能仍在缓冲里）
      */
     public synchronized boolean thinkingDelta(String text) {
-        return queueText(SseTextBatcher.Kind.REASONING, text);
+        return thinkingDelta(text, "");
+    }
+
+    /**
+     * 带归属的思考增量。
+     *
+     * @param text          思考片段；空串直接忽略
+     * @param participantId 本段所属参与者；空串表示无归属
+     * @return true 表示已收下（可能仍在缓冲里）
+     */
+    public synchronized boolean thinkingDelta(String text, String participantId) {
+        return queueText(SseTextBatcher.Kind.REASONING, text, participantId);
     }
 
     /**
@@ -502,11 +558,11 @@ public final class UnifiedSseWriter {
      * @param text 片段文本，空串忽略
      * @return true 表示已收下；false 表示已收尾或片段为空
      */
-    private boolean queueText(SseTextBatcher.Kind kind, String text) {
+    private boolean queueText(SseTextBatcher.Kind kind, String text, String participantId) {
         if (text == null || text.isEmpty() || doneSent.get()) {
             return false;
         }
-        textBatcher.accept(kind, text);
+        textBatcher.accept(kind, text, participantId);
         // 缓冲里有东西就登记一次「窗口到点」的 flush：模型停顿 / 收尾前的半句话不再等下一段
         if (textBatcher.hasPending()) {
             scheduleTextFlush();

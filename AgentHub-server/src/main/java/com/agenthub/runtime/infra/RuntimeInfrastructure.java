@@ -7,6 +7,7 @@ import com.agenthub.runtime.infra.agentscope.WorkspaceReadProperties;
 import com.agenthub.runtime.infra.cache.AgentDictCacheProperties;
 import com.agenthub.runtime.infra.idempotency.TrialIdempotencyProperties;
 import com.agenthub.runtime.infra.sandbox.SandboxProperties;
+import com.agenthub.runtime.infra.sandbox.WorkspaceLimitsProperties;
 import com.agenthub.runtime.model.acl.impl.ModelAdapterFactory;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.core.state.InMemoryAgentStateStore;
@@ -25,7 +26,8 @@ import java.time.Duration;
 @Configuration
 @EnableConfigurationProperties({TrialProperties.class, RuntimeLimitsProperties.class,
         RequiredArgProperties.class, VoiceProperties.class, AgentDictCacheProperties.class,
-        TrialIdempotencyProperties.class, SandboxProperties.class, WorkspaceReadProperties.class})
+        TrialIdempotencyProperties.class, SandboxProperties.class, WorkspaceReadProperties.class,
+        WorkspaceLimitsProperties.class})
 public class RuntimeInfrastructure {
 
     /**
