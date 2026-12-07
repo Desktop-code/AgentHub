@@ -46,6 +46,7 @@ import com.agenthub.runtime.domain.repository.RunSessionRepository;
 import com.agenthub.runtime.domain.service.sandbox.WorkspaceScope;
 import com.agenthub.runtime.domain.service.sandbox.WorkspaceScopeContext;
 import com.agenthub.runtime.domain.service.CauseDigest;
+import com.agenthub.runtime.domain.service.WorkspaceAccessException;
 import com.agenthub.runtime.domain.service.ChoiceCaptureHolder;
 import com.agenthub.runtime.domain.service.ChoiceContinue;
 import com.agenthub.runtime.domain.service.EntryMaterialHolder;
@@ -643,6 +644,7 @@ public class TrialRunAppService {
             return done;
         } catch (TrialFailure ex) {
             logTrialFailure("续作失败", sessionId, ex, ex.getMessage());
+            closeRunOnFailure(ex);
             obs.finishError(trace, ex.getMessage(), ex.getFinishReason(), ex.getCause());
             MessageResp failed = fail(session, written, ex.getMessage(), label);
             settled = true;
@@ -651,6 +653,7 @@ public class TrialRunAppService {
             // 续作失败：底下的成员执行已打过完整堆栈，这里只补一行定位摘要
             log.warn("续作失败 sessionId={} type={} cause={}",
                     sessionId, ex.getClass().getSimpleName(), CauseDigest.of(ex));
+            closeRunOnFailure(ex);
             obs.finishError(trace, "运行失败", null, ex);
             MessageResp failed = fail(session, written, "运行失败", label);
             settled = true;
@@ -1645,6 +1648,8 @@ public class TrialRunAppService {
                 // 否则「连通测成功、试跑失败」在控制台仍只剩一句业务短句
                 logTrialFailure("试跑失败", sessionId, ex, ex.getMessage());
             }
+            // 先关写入闸门：不再接受本运行任何晚到的工具写入 / 上交
+            closeRunOnFailure(ex);
             obs.finishError(trace, ex.getMessage(), ex.getFinishReason(), ex.getCause());
             MessageResp failed = fail(session, written, ex.getMessage(), titleSeed);
             settled = true;
@@ -1653,6 +1658,7 @@ public class TrialRunAppService {
             // 同步路径兜底 catch：起源已打过完整堆栈，这里只补一行摘要，保证控制台能定位
             log.warn("试跑失败 sessionId={} type={} cause={}",
                     sessionId, ex.getClass().getSimpleName(), CauseDigest.of(ex));
+            closeRunOnFailure(ex);
             obs.finishError(trace, "试跑失败", null, ex);
             MessageResp failed = fail(session, written, "试跑失败", titleSeed);
             settled = true;
@@ -1815,7 +1821,13 @@ public class TrialRunAppService {
                     seq = failureRecorder.persistPartial(session.getId(), written);
                 }
                 seq = timeline.appendRoundClosings(session.getId(), seq, RoundPlanClosing.drain(), written);
-                // 失败 / 超时 / 中断：不上交，临时目录保留给会话关闭清理
+                // 失败 / 超时 / 中断：先关写入闸门，再收记录；临时目录保留给会话关闭清理。
+                // 关闸必须在 settle 之前：settle 会移除本次记录，之后再关就找不到运行键了。
+                if (TrialFailure.isCancelled(ex) || TrialFailure.isTimeout(ex)) {
+                    WorkspaceRunJournal.abort(rootScope);
+                } else {
+                    WorkspaceRunJournal.failure(rootScope);
+                }
                 settleWorkspace(rootScope, false, false);
                 throw ex;
             } finally {
@@ -1913,6 +1925,26 @@ public class TrialRunAppService {
     }
 
     /**
+     * 失败 / 超时 / 中断时关闭当前运行的写入闸门。
+     *
+     * <p>单 Agent 路径没有本地 settle，必须在这一层关；关闸后内层晚到的工具回调、
+     * 上交重试都会被 {@code WorkspaceRunGuard} 拒绝，不能把已失败运行的文件写回父级。
+     *
+     * @param ex 本轮异常；按取消 / 超时区分「整次不上交」与「单线路失败」
+     */
+    private static void closeRunOnFailure(RuntimeException ex) {
+        WorkspaceScope scope = WorkspaceScopeContext.current();
+        if (scope == null || scope.chain().isEmpty()) {
+            return;
+        }
+        if (TrialFailure.isCancelled(ex) || TrialFailure.isTimeout(ex)) {
+            WorkspaceRunJournal.abort(scope);
+        } else {
+            WorkspaceRunJournal.failure(scope);
+        }
+    }
+
+    /**
      * 运行收尾时上交工作区文件。所属域：runtime 的 application。
      *
      * <p>只有运行正常返回 / 停等才上交成功结算的线路；抛异常（超时 / 失败 / 中断）一律不交，
@@ -1925,15 +1957,26 @@ public class TrialRunAppService {
     private void settleWorkspace(WorkspaceScope root, boolean handover, boolean finish) {
         try {
             if (workspaceHandover != null && handover && !WorkspaceRunJournal.aborted(root)) {
-                Set<WorkspaceScope> settled = WorkspaceRunJournal.successes(root);
-                if (!settled.isEmpty()) {
-                    workspaceHandover.handover(root, settled);
-                    // 只有全部线路成功且本轮确实结束才删临时目录；停等要留着续跑
-                    if (finish && !WorkspaceRunJournal.hasFailure(root)) {
-                        workspaceHandover.finish(root);
-                    }
+                /*
+                 * 先等内层全部到终态，再按本轮真正成功的集合上交：
+                 * 「先停在这里」只交已完成部分，未成功的内层文件不进入会话根；
+                 * 短等待窗口到点只继续等，不把仍在跑的内层对应外层打成失败。
+                 */
+                workspaceHandover.handoverSettled(root);
+                // 只有全部线路成功且本轮确实结束才删临时目录；停等要留着续跑
+                if (finish && !WorkspaceRunJournal.hasFailure(root)) {
+                    workspaceHandover.finish(root);
                 }
             }
+        } catch (WorkspaceAccessException ex) {
+            // 会话容量超限：外层不能假装成功或已停等，转成可读失败让用户处理
+            String message = ex.getMessage() == null ? "" : ex.getMessage();
+            if (message.contains("会话工作区空间不足")) {
+                throw new TrialFailure(message);
+            }
+            // 其余上交失败（磁盘等）仍是旁路：只记录，不改本轮业务结论；临时目录保留
+            log.warn("[Agent][workspace] 运行收尾上交失败 session={} cause={}",
+                    root.sessionKey(), ex.getMessage());
         } catch (RuntimeException ex) {
             // 上交是旁路：失败只记录，不改本轮业务结论；临时目录保留
             log.warn("[Agent][workspace] 运行收尾上交失败 session={} cause={}",

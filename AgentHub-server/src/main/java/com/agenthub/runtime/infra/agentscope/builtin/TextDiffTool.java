@@ -93,10 +93,12 @@ public class TextDiffTool {
             int limit = maxEntries == null ? DEFAULT_MAX_ENTRIES : Math.max(1, Math.min(maxEntries, MAX_ENTRIES_CAP));
             return render(fileA.trim(), fileB.trim(), oldLines.length, newLines.length, entries, limit);
         } catch (WorkspaceAccessException rejected) {
-            return "比对失败：" + rejected.getMessage();
+            return "比对失败：" + com.agenthub.runtime.domain.service.sandbox.WorkspaceErrorTexts
+                    .scrub(rejected.getMessage());
         } catch (RuntimeException ex) {
             // 比对是纯内存计算，走到这里多半是脏输入（极长单行等）；原始异常只进日志
-            log.warn("[Agent][textDiffReport] 比对异常 a={} b={} err={}", fileA, fileB, ex.getMessage(), ex);
+            log.warn("[Agent][textDiffReport] 比对异常 a={} b={} err={}", fileA, fileB,
+                    com.agenthub.runtime.domain.service.sandbox.WorkspaceErrorTexts.scrub(ex.getMessage()));
             return "比对失败：文件内容无法解析为文本，请确认是 UTF-8 文本文件。";
         }
     }

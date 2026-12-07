@@ -73,8 +73,9 @@ final class WorkshopFiles {
             }
             return "写入失败：" + message;
         } catch (RuntimeException ex) {
-            // 原始异常可能带本机绝对路径，只进日志
-            log.warn("[Agent][workshopWrite] 写入失败 file={} err={}", fileName, ex.getMessage(), ex);
+            // 原始异常可能带本机绝对路径；日志也只写脱敏摘要，不回显给模型
+            log.warn("[Agent][workshopWrite] 写入失败 file={} err={}", fileName,
+                    com.agenthub.runtime.domain.service.sandbox.WorkspaceErrorTexts.scrub(ex.getMessage()));
             return "写入失败：工作区暂不可用，请稍后重试或换一个文件名。";
         }
     }

@@ -305,9 +305,9 @@ public class WorkflowTrialDispatcher {
             if (handover != null && latest != null
                     && WorkflowRunStatus.SUCCESS == WorkflowRunStatus.parse(latest.getStatus())
                     && !WorkspaceRunJournal.aborted(scope)) {
-                // 整段成功：内层节点先交给本工作流临时沙箱，再统一交给会话根
+                // 整段成功：先等内层节点到终态，再只交已成功结算的部分，最后统一交给会话根
                 WorkspaceRunJournal.success(scope);
-                handover.handover(scope, WorkspaceRunJournal.successes(scope));
+                handover.handoverSettled(scope);
                 if (!WorkspaceRunJournal.hasFailure(scope)) {
                     handover.finish(scope);
                 }

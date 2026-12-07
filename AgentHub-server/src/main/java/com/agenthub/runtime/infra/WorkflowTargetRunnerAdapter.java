@@ -2,10 +2,13 @@ package com.agenthub.runtime.infra;
 
 import com.agenthub.common.error.BizException;
 import com.agenthub.common.text.UserFacingText;
+import com.agenthub.runtime.application.WorkspaceRunJournal;
 import com.agenthub.runtime.application.router.RoutedIntent;
 import com.agenthub.runtime.application.router.RouterClock;
 import com.agenthub.runtime.application.router.WorkflowTargetRunner;
 import com.agenthub.runtime.application.router.MaNestedContext;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceScope;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceScopeContext;
 import com.agenthub.runtime.domain.model.GeneratedFile;
 import com.agenthub.runtime.domain.model.TrialTurn;
 import com.agenthub.runtime.domain.model.WorkflowRunSpec;
@@ -88,6 +91,9 @@ public class WorkflowTargetRunnerAdapter implements WorkflowTargetRunner {
         // 文件范围与卡片同一身份：节点里写出的源码才能挂到这张工作流卡上，并落到本会话工作区；
         // 同时把子 Agent 的思考 / 工具交回这张卡，挂到对应节点内部
         WorkflowAgentFileScope.open(progress, participantId(intent, target), target.label(), sessionId, collector);
+        // 工作流目标按内层运行登记：外层收口 / 上交前必须等它跑完，不能提前收口
+        WorkspaceScope workflowScope = WorkspaceScopeContext.current();
+        WorkspaceRunJournal.enterNested(workflowScope);
         try {
             WorkflowWorkbenchOutcome outcome;
             try {
@@ -127,6 +133,7 @@ public class WorkflowTargetRunnerAdapter implements WorkflowTargetRunner {
              */
             return withFiles(new WorkflowTargetResult(turn(view.answer()), List.of(), view));
         } finally {
+            WorkspaceRunJournal.exitNested(workflowScope);
             WorkflowAgentFileScope.close();
         }
     }

@@ -1,6 +1,7 @@
 package com.agenthub.runtime.infra.sandbox;
 
 import com.agenthub.runtime.domain.service.WorkspaceAccessException;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceErrorTexts;
 import com.agenthub.runtime.domain.service.sandbox.SandboxMode;
 import com.agenthub.runtime.domain.service.sandbox.WorkspaceExecResult;
 import com.agenthub.runtime.domain.service.sandbox.WorkspaceFileEntry;
@@ -63,7 +64,8 @@ public class DirectorySandboxBackend implements WorkspaceSandboxBackend {
         } catch (WorkspaceAccessException ex) {
             throw ex;
         } catch (IOException ex) {
-            log.warn("[Agent][sandbox] directory write failed file={} err={}", relative, ex.getMessage(), ex);
+            log.warn("[Agent][sandbox] directory write failed file={} err={}", relative,
+                    WorkspaceErrorTexts.scrub(ex.getMessage()));
             throw new WorkspaceAccessException("磁盘写入异常，请稍后重试或换一个文件名。");
         }
     }
@@ -86,7 +88,8 @@ public class DirectorySandboxBackend implements WorkspaceSandboxBackend {
         } catch (WorkspaceAccessException ex) {
             throw ex;
         } catch (IOException ex) {
-            log.warn("[Agent][sandbox] directory read failed file={} err={}", relative, ex.getMessage(), ex);
+            log.warn("[Agent][sandbox] directory read failed file={} err={}", relative,
+                    WorkspaceErrorTexts.scrub(ex.getMessage()));
             throw new WorkspaceAccessException("文件读取异常，请稍后重试。");
         }
     }
@@ -112,7 +115,7 @@ public class DirectorySandboxBackend implements WorkspaceSandboxBackend {
             }
             return entries;
         } catch (IOException ex) {
-            log.warn("[Agent][sandbox] directory list failed err={}", ex.getMessage(), ex);
+            log.warn("[Agent][sandbox] directory list failed err={}", WorkspaceErrorTexts.scrub(ex.getMessage()));
             throw new WorkspaceAccessException("工作区目录读取异常，请稍后重试。");
         }
     }

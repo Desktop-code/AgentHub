@@ -34,7 +34,8 @@ import java.util.List;
  * 释放会落到另一条连接上，锁只能等连接被回收才消失。这里由租约持有连接，
  * 事务提交 / 回滚后统一释放并关闭，保证后来者读到的是已提交清单。
  *
- * <p>本类只做排队，不做冲突裁决；超时直接拒绝本次上交，临时目录保留，交给后续版本恢复。
+ * <p>本类只做排队，不做冲突裁决；超时直接拒绝本次上交，临时目录保留，交给后续重试。
+ * 持锁进程崩溃时连接随之断开，MySQL 会回收该连接上的命名锁，不会永久卡住后来者。
  */
 @Component
 public class MySqlWorkspaceParentLock implements WorkspaceParentLock {

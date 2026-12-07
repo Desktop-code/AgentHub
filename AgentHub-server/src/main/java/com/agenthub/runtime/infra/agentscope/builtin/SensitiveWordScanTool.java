@@ -104,10 +104,12 @@ public class SensitiveWordScanTool {
             int limit = maxHits == null ? DEFAULT_MAX_HITS : Math.max(1, Math.min(maxHits, MAX_HITS_CAP));
             return render(fileName.trim(), wordFile.trim(), words, source, limit);
         } catch (WorkspaceAccessException rejected) {
-            return "扫描失败：" + rejected.getMessage();
+            return "扫描失败：" + com.agenthub.runtime.domain.service.sandbox.WorkspaceErrorTexts
+                    .scrub(rejected.getMessage());
         } catch (RuntimeException ex) {
             log.warn("[Agent][sensitiveWordScan] 扫描异常 file={} wordFile={} err={}",
-                    fileName, wordFile, ex.getMessage(), ex);
+                    fileName, wordFile,
+                    com.agenthub.runtime.domain.service.sandbox.WorkspaceErrorTexts.scrub(ex.getMessage()));
             return "扫描失败：文件内容无法按文本解析，请确认是 UTF-8 文本文件。";
         }
     }

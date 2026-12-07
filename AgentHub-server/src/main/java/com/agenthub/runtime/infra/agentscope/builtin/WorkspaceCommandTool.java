@@ -5,6 +5,7 @@ import com.agenthub.runtime.domain.service.sandbox.SandboxCallMarker;
 import com.agenthub.runtime.domain.service.sandbox.SandboxCallProbe;
 import com.agenthub.runtime.domain.service.sandbox.SandboxMode;
 import com.agenthub.runtime.domain.service.sandbox.WorkspaceCommandPolicy;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceErrorTexts;
 import com.agenthub.runtime.domain.service.sandbox.WorkspaceExecResult;
 import com.agenthub.runtime.domain.service.sandbox.WorkspaceSandboxFacade;
 import io.agentscope.core.agent.RuntimeContext;
@@ -105,7 +106,7 @@ public class WorkspaceCommandTool {
         try {
             argv = parse(command);
         } catch (IllegalArgumentException rejected) {
-            return "执行失败：" + rejected.getMessage();
+            return "执行失败：" + WorkspaceErrorTexts.scrub(rejected.getMessage());
         }
         if (argv.isEmpty()) {
             return "执行失败：command 不能为空。";
@@ -133,7 +134,7 @@ public class WorkspaceCommandTool {
         try {
             rejectOutsideWorkspace(argv);
         } catch (IllegalArgumentException rejected) {
-            return "执行失败：" + rejected.getMessage();
+            return "执行失败：" + WorkspaceErrorTexts.scrub(rejected.getMessage());
         }
         try {
             // 时限传 null：沿用执行口自带的默认时限，本刀不新增超时配置
@@ -143,10 +144,10 @@ public class WorkspaceCommandTool {
         } catch (WorkspaceAccessException rejected) {
             // 强制容器探测失败、运行中降级、执行代理异常都走这里：可见失败，绝不回落到宿主进程
             log.warn("[Agent][{}] 沙箱执行被拒绝 err={}", TOOL_NAME, brief(rejected.getMessage()));
-            return notContainerFailure(unavailableLabel(), rejected.getMessage());
+            return notContainerFailure(unavailableLabel(), WorkspaceErrorTexts.scrub(rejected.getMessage()));
         } catch (RuntimeException ex) {
             // 异常可能含本机路径或 docker 输出，只进日志；模型侧给可行动的一句话
-            log.warn("[Agent][{}] 执行异常 err={}", TOOL_NAME, ex.getMessage(), ex);
+            log.warn("[Agent][{}] 执行异常 err={}", TOOL_NAME, WorkspaceErrorTexts.scrub(ex.getMessage()));
             return "执行失败：沙箱执行异常，命令未执行。请稍后重试。";
         }
     }

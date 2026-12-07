@@ -7,6 +7,7 @@ import com.agenthub.runtime.domain.service.GeneratedFileMarker;
 import com.agenthub.runtime.domain.service.WorkspaceAccessException;
 import com.agenthub.runtime.domain.service.sandbox.SandboxCallMarker;
 import com.agenthub.runtime.domain.service.sandbox.SandboxCallProbe;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceErrorTexts;
 import com.agenthub.runtime.domain.service.sandbox.WorkspaceFileEntry;
 import com.agenthub.runtime.domain.service.sandbox.WorkspaceSandboxFacade;
 import com.agenthub.runtime.domain.service.sandbox.WorkspaceWriteMode;
@@ -175,10 +176,10 @@ public class WorkspaceFileTool {
             return withSandboxMarker(text, probe) + "\n"
                     + GeneratedFileMarker.mark(result.relativePath(), result.totalSize());
         } catch (WorkspaceAccessException rejected) {
-            return "写入失败：" + rejected.getMessage();
+            return "写入失败：" + WorkspaceErrorTexts.scrub(rejected.getMessage());
         } catch (RuntimeException ex) {
             // 后端异常可能含本机路径，只进日志；模型侧只给可行动的一句话
-            log.warn("[Agent][workspaceWriteFile] 写入失败 err={}", ex.getMessage(), ex);
+            log.warn("[Agent][workspaceWriteFile] 写入失败 err={}", WorkspaceErrorTexts.scrub(ex.getMessage()));
             return "写入失败：工作区暂不可用，请稍后重试或换一个文件名。";
         }
     }
@@ -299,9 +300,9 @@ public class WorkspaceFileTool {
             }
             return withSandboxMarker(body.toString(), probe);
         } catch (WorkspaceAccessException rejected) {
-            return "读取失败：" + rejected.getMessage();
+            return "读取失败：" + WorkspaceErrorTexts.scrub(rejected.getMessage());
         } catch (RuntimeException ex) {
-            log.warn("[Agent][workspaceReadFile] 读取失败 err={}", ex.getMessage(), ex);
+            log.warn("[Agent][workspaceReadFile] 读取失败 err={}", WorkspaceErrorTexts.scrub(ex.getMessage()));
             return "读取失败：文件读取异常，请稍后重试。";
         }
     }
@@ -321,7 +322,7 @@ public class WorkspaceFileTool {
         // 只读一次调用前的沙箱模式；成功返回后再读一次，前后都是容器才加【容器】标记
         SandboxCallProbe probe = SandboxCallProbe.beginForRawSession(facade, sessionId(runtimeContext));
         try {
-            List<WorkspaceFileEntry> entries = facade.list(sessionId(runtimeContext),
+            List<WorkspaceFileEntry> entries = facade.listWithSessionRoot(sessionId(runtimeContext),
                     MAX_LIST_DEPTH, MAX_LIST_ENTRIES + 1);
             if (entries.isEmpty()) {
                 return withSandboxMarker("当前会话工作区还没有任何文件。可以先用 workspaceWriteFile 落盘长文本。", probe);
@@ -343,9 +344,9 @@ public class WorkspaceFileTool {
             }
             return withSandboxMarker(body.toString().trim(), probe);
         } catch (WorkspaceAccessException rejected) {
-            return "列出文件失败：" + rejected.getMessage();
+            return "列出文件失败：" + WorkspaceErrorTexts.scrub(rejected.getMessage());
         } catch (RuntimeException ex) {
-            log.warn("[Agent][workspaceListFiles] 列目录失败 err={}", ex.getMessage(), ex);
+            log.warn("[Agent][workspaceListFiles] 列目录失败 err={}", WorkspaceErrorTexts.scrub(ex.getMessage()));
             return "列出文件失败：工作区目录读取异常，请稍后重试。";
         }
     }
@@ -387,7 +388,8 @@ public class WorkspaceFileTool {
         } catch (WorkspaceAccessException ex) {
             throw ex;
         } catch (RuntimeException ex) {
-            log.warn("[Agent][readWholeBytes] 读取失败 file={} err={}", fileName, ex.getMessage(), ex);
+            log.warn("[Agent][readWholeBytes] 读取失败 file={} err={}", fileName,
+                    WorkspaceErrorTexts.scrub(ex.getMessage()));
             throw new WorkspaceAccessException("文件读取失败，请稍后重试。");
         }
     }
@@ -418,7 +420,8 @@ public class WorkspaceFileTool {
      * @throws WorkspaceAccessException 会话缺失或目录不可读
      */
     public List<WorkspaceFileEntry> listEntries(RuntimeContext runtimeContext, int maxDepth, int maxEntries) {
-        return facade.list(sessionId(runtimeContext), maxDepth, maxEntries);
+        // 面向模型 /workspace/ 的清单：旧根 LEGACY 文件也要可见
+        return facade.listWithSessionRoot(sessionId(runtimeContext), maxDepth, maxEntries);
     }
 
     /**

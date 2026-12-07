@@ -21,6 +21,8 @@ public interface WorkspaceSandboxFacade {
 
     /** 默认单文件字节上限：4MB，与文件工具既有上限一致；配置覆盖后以门面返回值为准 */
     long DEFAULT_MAX_FILE_BYTES = 4L * 1024 * 1024;
+    /** 默认单会话长期目录上限：256MB；与配置默认值同源 */
+    long DEFAULT_MAX_SESSION_BYTES = 256L * 1024 * 1024;
 
     /**
      * @return true 表示宿主工作区根可用；false 时所有读写都应被拒绝
@@ -34,6 +36,15 @@ public interface WorkspaceSandboxFacade {
      */
     default long maxFileBytes() {
         return DEFAULT_MAX_FILE_BYTES;
+    }
+
+    /**
+     * 单会话长期目录上限。上交、播种、上传、解压都从这里取；目录 / 容器后端按当前实现返回配置值。
+     *
+     * @return 生效的单会话字节上限
+     */
+    default long maxSessionBytes() {
+        return DEFAULT_MAX_SESSION_BYTES;
     }
 
     /**
@@ -116,6 +127,23 @@ public interface WorkspaceSandboxFacade {
      * @throws WorkspaceAccessException 会话缺失或目录不可读
      */
     List<WorkspaceFileEntry> list(String rawSessionId, int maxDepth, int maxEntries);
+
+    /**
+     * 面向模型 / 前端的 /workspace/ 文件列表。
+     *
+     * <p>默认与 {@link #list(String, int, int)} 相同；实现可把会话根上已补登记、
+     * 尚未播种进当前运行沙箱的 LEGACY 旧文件一并列出。内部「线路是否已有文件」这类
+     * 判空逻辑必须继续用 {@link #list(String, int, int)}，不能被旧根条目误判成已播种。
+     *
+     * @param rawSessionId 原始 sessionId
+     * @param maxDepth     递归深度上限
+     * @param maxEntries   最多返回条数
+     * @return 按相对路径排序的文件记录
+     * @throws WorkspaceAccessException 会话缺失或目录不可读
+     */
+    default List<WorkspaceFileEntry> listWithSessionRoot(String rawSessionId, int maxDepth, int maxEntries) {
+        return list(rawSessionId, maxDepth, maxEntries);
+    }
 
     /**
      * 在当前会话的沙箱内执行命令。

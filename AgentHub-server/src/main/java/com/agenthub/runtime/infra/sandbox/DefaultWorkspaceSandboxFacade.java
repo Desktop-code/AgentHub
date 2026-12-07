@@ -3,6 +3,7 @@ package com.agenthub.runtime.infra.sandbox;
 import com.agenthub.runtime.domain.service.WorkspaceAccessException;
 import com.agenthub.runtime.domain.service.sandbox.SandboxMode;
 import com.agenthub.runtime.domain.service.sandbox.SandboxRuntime;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceErrorTexts;
 import com.agenthub.runtime.domain.service.sandbox.WorkspaceExecResult;
 import com.agenthub.runtime.domain.service.sandbox.WorkspaceFileEntry;
 import com.agenthub.runtime.domain.service.sandbox.WorkspaceRenameAliases;
@@ -20,7 +21,12 @@ import org.springframework.stereotype.Component;
 
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 
 /**
  * 沙箱门面的默认实现：先统一校验，再按运行态选择目录/容器后端。所属域：runtime 的 infra。
@@ -167,6 +173,11 @@ public class DefaultWorkspaceSandboxFacade implements WorkspaceSandboxFacade {
     }
 
     @Override
+    public long maxSessionBytes() {
+        return limits.effectiveMaxSessionBytes();
+    }
+
+    @Override
     public WorkspaceWriteResult write(String rawSessionId, String fileName, byte[] content,
                                       WorkspaceWriteMode mode, long maxBytes) {
         requireWritable(rawSessionId);
@@ -183,17 +194,67 @@ public class DefaultWorkspaceSandboxFacade implements WorkspaceSandboxFacade {
     @Override
     public byte[] read(String rawSessionId, String fileName, long maxBytes) {
         Target target = fileTarget(rawSessionId, fileName, true);
-        return call(target, "read",
-                backend -> backend.read(target.sessionKey, target.root, target.relative, maxBytes),
-                backend -> backend.read(target.sessionKey, target.root, target.relative, maxBytes));
+        try {
+            return call(target, "read",
+                    backend -> backend.read(target.sessionKey, target.root, target.relative, maxBytes),
+                    backend -> backend.read(target.sessionKey, target.root, target.relative, maxBytes));
+        } catch (WorkspaceAccessException ex) {
+            // 旧会话升级前落在会话根、尚未登记清单的文件：补登记前仍要能读。
+            // 只在「当前作用域根没有」时回落，且只读会话长期根，不做物理搬迁、不进 /workspace 列表。
+            byte[] legacy = readLegacy(target, maxBytes);
+            if (legacy != null) {
+                return legacy;
+            }
+            throw ex;
+        }
+    }
+
+    /**
+     * 读取旧会话根上的未登记文件（双读）。
+     *
+     * <p>作用域根与会话根相同时没有旧布局，直接返回 {@code null}；文件不存在、过大或路径不合法
+     * 也返回 {@code null}，让调用方抛出原始错误，避免把「缺文件」伪装成其它失败。
+     *
+     * @param target   已校验的当前作用域目标
+     * @param maxBytes 允许读取的最大字节数
+     * @return 旧根文件内容；没有可读旧文件时为 null
+     */
+    private byte[] readLegacy(Target target, long maxBytes) {
+        if (!target.scoped || target.sessionRoot == null) {
+            return null;
+        }
+        try {
+            java.nio.file.Path legacy = sandbox.resolveStored(target.sessionRoot, target.relative);
+            if (!java.nio.file.Files.isRegularFile(legacy)) {
+                return null;
+            }
+            long size = java.nio.file.Files.size(legacy);
+            if (maxBytes > 0 && size > maxBytes) {
+                return null;
+            }
+            return java.nio.file.Files.readAllBytes(legacy);
+        } catch (WorkspaceAccessException | java.io.IOException ex) {
+            // 双读是兼容路径，失败不能盖住当前作用域的原始错误
+            return null;
+        }
     }
 
     @Override
     public boolean exists(String rawSessionId, String fileName) {
         Target target = fileTarget(rawSessionId, fileName, true);
-        return call(target, "exists",
+        boolean exists = call(target, "exists",
                 backend -> backend.exists(target.sessionKey, target.root, target.relative),
                 backend -> backend.exists(target.sessionKey, target.root, target.relative));
+        if (exists || !target.scoped) {
+            return exists;
+        }
+        // 与读取同一口径：补登记完成前，旧根上的文件也算存在，避免老会话工具误判
+        try {
+            return java.nio.file.Files.isRegularFile(
+                    sandbox.resolveStored(target.sessionRoot, target.relative));
+        } catch (WorkspaceAccessException ex) {
+            return false;
+        }
     }
 
     @Override
@@ -205,6 +266,78 @@ public class DefaultWorkspaceSandboxFacade implements WorkspaceSandboxFacade {
         // 运行临时区只在平台内部使用；列目录绝不把 .run / 版本区漏给模型或前端
         return entries.stream()
                 .filter(entry -> !isReservedPath(entry.relativePath()))
+                .toList();
+    }
+
+    /**
+     * 面向模型 / 前端的 /workspace/ 列表：在当前沙箱之外补上会话根的 LEGACY 旧文件。
+     *
+     * <p>与 {@link #list} 分开的原因：内部判空（线路是否已有文件、父级输入是否已存在）
+     * 只看当前沙箱；若把会话根条目混进去，新线路会被误判成「已播种」而跳过输入拷贝。
+     */
+    @Override
+    public List<WorkspaceFileEntry> listWithSessionRoot(String rawSessionId, int maxDepth, int maxEntries) {
+        Target target = sessionTarget(rawSessionId);
+        /*
+         * 运行沙箱可能还没落任何文件（只读本轮、尚未写入）：把不存在的 scoped 根当空表，
+         * 才能继续合并会话根上的 LEGACY 旧文件；非 scoped 会话根仍按原错误如实抛出。
+         */
+        List<WorkspaceFileEntry> entries = target.scoped && !java.nio.file.Files.isDirectory(target.root)
+                ? List.of()
+                : call(target, "list",
+                        backend -> backend.list(target.sessionKey, target.root, maxDepth, maxEntries),
+                        backend -> backend.list(target.sessionKey, target.root, maxDepth, maxEntries));
+        /*
+         * 运行态只列当前沙箱会漏掉「会话根上已有、尚未播种进来」的旧文件：
+         * 它们已被补登记为 LEGACY，读取也走旧根双读，列目录必须同口径可见。
+         * 同路径以当前沙箱为准，避免用旧大小 / 旧时间覆盖本轮的改动。
+         */
+        if (target.scoped && target.sessionRoot != null && !target.sessionRoot.equals(target.root)) {
+            entries = mergeSessionRoot(target, entries, maxDepth, maxEntries);
+        }
+        return entries.stream()
+                .filter(entry -> !isReservedPath(entry.relativePath()))
+                .toList();
+    }
+
+    /**
+     * 合并会话长期根与当前运行沙箱的文件列表。
+     *
+     * <p>只做只读枚举：不搬文件、不改清单。当前沙箱里已有的同路径条目优先；
+     * 会话根的 {@code .run} / {@code .ah-*} / 历史区 / 线路目录仍由统一保留区规则挡掉。
+     *
+     * @param target       已解析的当前作用域
+     * @param scopedEntries 当前沙箱列出的条目
+     * @param maxDepth     递归深度上限
+     * @param maxEntries   最多返回条数
+     * @return 合并并按路径排序后的条目
+     */
+    private List<WorkspaceFileEntry> mergeSessionRoot(Target target, List<WorkspaceFileEntry> scopedEntries,
+                                                      int maxDepth, int maxEntries) {
+        Map<String, WorkspaceFileEntry> merged = new LinkedHashMap<>();
+        for (WorkspaceFileEntry entry : scopedEntries) {
+            if (!isReservedPath(entry.relativePath())) {
+                merged.put(entry.relativePath(), entry);
+            }
+        }
+        if (directory == null) {
+            return new ArrayList<>(merged.values());
+        }
+        try {
+            for (WorkspaceFileEntry entry : directory.list(target.sessionKey, target.sessionRoot,
+                    Math.max(1, maxDepth), Math.max(1, maxEntries))) {
+                if (!isReservedPath(entry.relativePath())) {
+                    merged.putIfAbsent(entry.relativePath(), entry);
+                }
+            }
+        } catch (RuntimeException ex) {
+            // 旧根枚举失败只影响兼容可见性，不能把当前沙箱的列目录一起打断
+            log.warn("[Agent][workspace] 列出会话根旧文件失败 session={} cause={}",
+                    target.sessionKey, brief(ex.getMessage()));
+        }
+        return merged.values().stream()
+                .sorted(Comparator.comparing(entry -> entry.relativePath().toLowerCase(Locale.ROOT)))
+                .limit(Math.max(1, maxEntries))
                 .toList();
     }
 
@@ -245,7 +378,7 @@ public class DefaultWorkspaceSandboxFacade implements WorkspaceSandboxFacade {
             if (!properties.autoMode()) {
                 // 强制容器：本次可见失败，标记后下一次调用仍可重新探活
                 runtime.onContainerFailure(ex.getMessage());
-                throw new WorkspaceAccessException("沙箱不可用：" + ex.getMessage());
+                throw new WorkspaceAccessException("沙箱不可用：" + WorkspaceErrorTexts.scrub(ex.getMessage()));
             }
             // 自动模式运行中失效：可见降级，但执行本身没有目录版兜底，必须明确失败。
             // 本会话固定为目录，后续调用不再探活、不翻回容器。
@@ -344,12 +477,22 @@ public class DefaultWorkspaceSandboxFacade implements WorkspaceSandboxFacade {
             throw new WorkspaceAccessException("文件超过单文件上限（" + humanBytes(effectiveFileLimit)
                     + "），请拆分或压缩后再写入。");
         }
-        long used = usedBytes(target.root);
+        long used = usedBytes(target.root, false);
         long delta = Math.max(0L, resulting - existing);
         long sandboxLimit = limits.effectiveMaxSandboxBytes();
         if (used + delta > sandboxLimit) {
             throw new WorkspaceAccessException("当前工作区已超过单沙箱上限（" + humanBytes(sandboxLimit)
                     + "），请清理不再需要的临时文件后再写入。");
+        }
+        // 会话总容量只在「直接落会话根」时同步卡住；运行 / 线路临时沙箱的产物最终要上交，
+        // 由上交入口按同一上限统一校验，避免写临时目录时把尚未定稿的体积重复算进会话。
+        if (!target.scoped) {
+            long sessionUsed = usedBytes(target.sessionRoot, true);
+            long sessionLimit = limits.effectiveMaxSessionBytes();
+            if (sessionUsed + delta > sessionLimit) {
+                throw new WorkspaceAccessException("会话工作区空间不足（上限 " + humanBytes(sessionLimit)
+                        + "），请清理旧文件或拆分后再写入。");
+            }
         }
     }
 
@@ -365,15 +508,20 @@ public class DefaultWorkspaceSandboxFacade implements WorkspaceSandboxFacade {
     }
 
     /**
-     * 统计沙箱内普通文件总字节。运行 / 线路沙箱通常很小，按写入前现算即可；
-     * 只统计当前沙箱，不把会话长期目录或兄弟线路算进来。
+     * 统计沙箱内普通文件总字节。
+     *
+     * @param root            要统计的根
+     * @param excludeReserved true 表示跳过 {@code .run} / {@code lane-N} / {@code .ah-*} 等平台保留区，
+     *                        用于会话总容量口径：临时产物尚未上交，不能先算进正式配额
      */
-    private static long usedBytes(Path root) {
+    private static long usedBytes(Path root, boolean excludeReserved) {
         if (root == null || !java.nio.file.Files.isDirectory(root)) {
             return 0L;
         }
         try (java.util.stream.Stream<Path> stream = java.nio.file.Files.walk(root)) {
             return stream.filter(java.nio.file.Files::isRegularFile)
+                    .filter(path -> !excludeReserved
+                            || !isReservedPath(WorkspaceSandbox.relativeOf(root, path)))
                     .mapToLong(DefaultWorkspaceSandboxFacade::sizeOf)
                     .sum();
         } catch (java.io.IOException ex) {
@@ -426,7 +574,7 @@ public class DefaultWorkspaceSandboxFacade implements WorkspaceSandboxFacade {
                 // 强制容器：失败就是失败，不允许把文件写到宿主其它路径；
                 // 标记后下一次调用仍可重新探活
                 runtime.onContainerFailure(ex.getMessage());
-                throw new WorkspaceAccessException("沙箱不可用：" + ex.getMessage());
+                throw new WorkspaceAccessException("沙箱不可用：" + WorkspaceErrorTexts.scrub(ex.getMessage()));
             }
             // 自动模式：可见降级，并让本次调用走目录后端；工作区仍是同一份会话目录。
             // directoryCall 会把本会话固定为目录，之后不再探活、不翻回容器。
@@ -496,6 +644,7 @@ public class DefaultWorkspaceSandboxFacade implements WorkspaceSandboxFacade {
         String key = sandbox.sessionKey(rawSessionId);
         String modeKey = sandbox.baseSessionKey(rawSessionId);
         Path root = sandbox.sessionRoot(rawSessionId);
+        Path sessionRoot = sandbox.longTermSessionRoot(rawSessionId);
         Path host = sandbox.resolveInside(root, fileName);
         sandbox.rejectExecutable(host.getFileName().toString());
         String relative = WorkspaceSandbox.relativeOf(root, host);
@@ -508,7 +657,7 @@ public class DefaultWorkspaceSandboxFacade implements WorkspaceSandboxFacade {
                 relative = WorkspaceSandbox.relativeOf(root, host);
             }
         }
-        return new Target(key, modeKey, root, host, relative);
+        return new Target(key, modeKey, root, sessionRoot, host, relative, !root.equals(sessionRoot));
     }
 
     /**
@@ -550,14 +699,18 @@ public class DefaultWorkspaceSandboxFacade implements WorkspaceSandboxFacade {
         }
         String key = sandbox.sessionKey(rawSessionId);
         Path root = sandbox.sessionRoot(rawSessionId);
-        return new Target(key, sandbox.baseSessionKey(rawSessionId), root, root, "");
+        Path sessionRoot = sandbox.longTermSessionRoot(rawSessionId);
+        return new Target(key, sandbox.baseSessionKey(rawSessionId), root, sessionRoot, root, "",
+                !root.equals(sessionRoot));
     }
 
     private static String brief(String text) {
         if (text == null) {
             return "";
         }
-        String flat = text.replace('\r', ' ').replace('\n', ' ').trim();
+        // 日志与异常摘要都不得带出主机绝对路径 / .run 实路径
+        String safe = WorkspaceErrorTexts.scrub(text);
+        String flat = safe.replace('\r', ' ').replace('\n', ' ').trim();
         return flat.length() <= 200 ? flat : flat.substring(0, 200) + "…";
     }
 
@@ -566,11 +719,14 @@ public class DefaultWorkspaceSandboxFacade implements WorkspaceSandboxFacade {
      *
      * @param sessionKey 归一化会话键（含作用域摘要，用于容器槽位与日志）
      * @param modeKey    会话级沙箱键（不含作用域摘要）；同一会话的并行线路共用一次探测结果
-     * @param root       宿主会话工作区根
+     * @param root       当前沙箱根
+     * @param sessionRoot 会话长期根：旧文件双读与会话总容量的真源
      * @param hostPath   已通过越界校验的宿主路径
-     * @param relative   相对会话根的 / 分隔路径
+     * @param relative   相对当前沙箱根的 / 分隔路径
+     * @param scoped     true 表示当前在运行 / 线路临时沙箱内，文件最终要上交
      */
-    private record Target(String sessionKey, String modeKey, Path root, Path hostPath, String relative) {
+    private record Target(String sessionKey, String modeKey, Path root, Path sessionRoot,
+                          Path hostPath, String relative, boolean scoped) {
     }
 
     /**
