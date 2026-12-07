@@ -53,6 +53,9 @@ import com.agenthub.runtime.domain.model.MaPauseSnapshot;
 import com.agenthub.runtime.domain.model.MaPlanGate;
 import com.agenthub.runtime.domain.model.MaPlanMember;
 import com.agenthub.runtime.domain.model.MaRunSpec;
+import com.agenthub.runtime.application.WorkspaceRunJournal;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceScope;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceScopeContext;
 import com.agenthub.runtime.domain.model.ParticipantView;
 import com.agenthub.runtime.domain.model.RouteHint;
 import com.agenthub.runtime.domain.model.RouteSticky;
@@ -1059,6 +1062,9 @@ public class RouterTrialExecutor {
         TurnNotes outerNotes = TurnNotes.current();
         boolean outermostEntry = MaNestedContext.depth() == 0;
         MaNestedContext.enter(schemeRouteKey);
+        // 内层方案与父线路共用作用域时也要记一层「仍在跑」：外层收口 / 上交前必须等到它归零
+        WorkspaceScope nestedScope = WorkspaceScopeContext.current();
+        WorkspaceRunJournal.enterNested(nestedScope);
         try {
             // parent 传 null：目标方案不需要任何 Agent 根，执行器按 spec 装配。
             // 观测父传外壳：只有这一层嵌套才把方案根挂上去，顶层调用仍传 null。
@@ -1092,6 +1098,7 @@ public class RouterTrialExecutor {
             }
             throw pause;
         } finally {
+            WorkspaceRunJournal.exitNested(nestedScope);
             MaNestedContext.exit();
             if (trace != null) {
                 // 写回外层模型步，再把栈父还原到外壳；内层按父索引的 LLM 留在表里，不跟这次写回一起清掉

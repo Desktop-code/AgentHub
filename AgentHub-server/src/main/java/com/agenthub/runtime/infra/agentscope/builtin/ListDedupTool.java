@@ -82,9 +82,11 @@ public class ListDedupTool {
             }
             return render(name, lines);
         } catch (WorkspaceAccessException rejected) {
-            return "去重失败：" + rejected.getMessage();
+            return "去重失败：" + com.agenthub.runtime.domain.service.sandbox.WorkspaceErrorTexts
+                    .scrub(rejected.getMessage());
         } catch (RuntimeException ex) {
-            log.warn("[Agent][listDedup] 处理异常 file={} err={}", name, ex.getMessage(), ex);
+            log.warn("[Agent][listDedup] 处理异常 file={} err={}", name,
+                    com.agenthub.runtime.domain.service.sandbox.WorkspaceErrorTexts.scrub(ex.getMessage()));
             return "去重失败：文件内容无法按文本解析，请确认是 UTF-8 文本文件。";
         }
     }

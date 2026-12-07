@@ -135,8 +135,14 @@ public class WorkspaceSeedService {
             if (!bundles.contains(bundleKey(entry))) {
                 continue;
             }
-            Path source = longTerm.resolve(entry.getStoragePath()).normalize();
-            if (!source.startsWith(longTerm) || !Files.isRegularFile(source)) {
+            Path source;
+            try {
+                source = facade.resolveStoredPath(raw, entry.getStoragePath());
+            } catch (WorkspaceAccessException ex) {
+                log.warn("[Agent][workspace] 播种路径不合法，跳过 path={}", entry.getLogicalPath());
+                continue;
+            }
+            if (!Files.isRegularFile(source) || sizeOf(source) > facade.maxFileBytes()) {
                 continue;
             }
             try {
@@ -207,7 +213,6 @@ public class WorkspaceSeedService {
             return;
         }
         String raw = lane.scopedSessionId();
-        Path longTerm = facade.longTermSessionRoot(raw);
         Map<String, String> baseline = new LinkedHashMap<>();
         List<WorkspaceManifestEntry> active = manifests.activeBySession(lane.sessionKey());
         // 已各自更名：只把本人那份正式文件交给这位写手，别把另一位写手的正式文件也灌进来
@@ -229,8 +234,14 @@ public class WorkspaceSeedService {
             if (!bundles.contains(bundleKey(entry))) {
                 continue;
             }
-            Path source = longTerm.resolve(entry.getStoragePath()).normalize();
-            if (!source.startsWith(longTerm) || !Files.isRegularFile(source)) {
+            Path source;
+            try {
+                source = facade.resolveStoredPath(raw, entry.getStoragePath());
+            } catch (WorkspaceAccessException ex) {
+                log.warn("[Agent][workspace] 线路播种路径不合法，跳过 path={}", entry.getLogicalPath());
+                continue;
+            }
+            if (!Files.isRegularFile(source) || sizeOf(source) > facade.maxFileBytes()) {
                 continue;
             }
             try {
@@ -345,6 +356,10 @@ public class WorkspaceSeedService {
             if (logical == null || logical.isBlank() || logical.startsWith("/") || logical.contains("..")) {
                 continue;
             }
+            // 单文件超限 / 大小未知的条目不整包读进堆
+            if (entry.size() < 0 || entry.size() > maxBytes) {
+                continue;
+            }
             // 会话里该路径仍冲突：上游这一份也不能被下游当成唯一正本
             if (conflictKeys.contains(nameKey(logical))) {
                 continue;
@@ -445,14 +460,25 @@ public class WorkspaceSeedService {
      * @param longTerm 会话长期根
      */
     private void registerExisting(WorkspaceScope scope, Path longTerm) {
-        if (manifests.hasAny(scope.sessionKey()) || !Files.isDirectory(longTerm)) {
+        if (!Files.isDirectory(longTerm)) {
             return;
+        }
+        // 不再用「清单为空才扫」：升级过程中可能已有部分行，漏登记的旧文件仍要补；
+        // 已登记过的逻辑路径（含 SUPERSEDED）跳过，避免每次运行重复插入。
+        Set<String> known = new LinkedHashSet<>();
+        for (WorkspaceManifestEntry entry : manifests.allBySession(scope.sessionKey())) {
+            if (entry.getLogicalPath() != null) {
+                known.add(nameKey(entry.getLogicalPath()));
+            }
         }
         try (Stream<Path> stream = Files.walk(longTerm)) {
             stream.filter(Files::isRegularFile)
                     .filter(path -> !isReservedRelative(longTerm.relativize(path)))
                     .forEach(path -> {
                         String relative = slash(longTerm.relativize(path));
+                        if (!known.add(nameKey(relative))) {
+                            return;
+                        }
                         WorkspaceManifestEntry entry = new WorkspaceManifestEntry();
                         entry.setSessionKey(scope.sessionKey());
                         entry.setSessionId(parseSessionId(scope));

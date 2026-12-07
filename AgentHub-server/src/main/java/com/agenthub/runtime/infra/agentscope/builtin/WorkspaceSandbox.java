@@ -1,6 +1,7 @@
 package com.agenthub.runtime.infra.agentscope.builtin;
 
 import com.agenthub.runtime.domain.service.WorkspaceAccessException;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceErrorTexts;
 import com.agenthub.runtime.domain.service.sandbox.WorkspaceScope;
 import com.agenthub.runtime.domain.service.sandbox.WorkspaceScopeCodec;
 import org.slf4j.Logger;
@@ -15,6 +16,7 @@ import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.text.Normalizer;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
@@ -74,6 +76,24 @@ public class WorkspaceSandbox {
             ".vbs", ".vbe", ".jse", ".wsf", ".wsh", ".hta", ".cpl", ".lnk", ".reg");
 
     /**
+     * Windows 保留设备名。这些名字即使带扩展名（{@code con.txt}）也会被系统当成设备，
+     * 落到 NTFS 上可能绕过普通文件语义，一律拒绝。
+     */
+    private static final Set<String> RESERVED_DEVICE_NAMES = Set.of(
+            "con", "prn", "aux", "nul", "clock$", "conin$", "conout$",
+            "com0", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+            "lpt0", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9");
+
+    /** Windows 文件名非法字符；跨平台也一并拒绝，避免同一份数据在 Windows 上突然写不进去 */
+    private static final String FORBIDDEN_NAME_CHARS = "<>\"|?*";
+
+    /**
+     * URL 编码的穿越 / 分隔符片段。正常情况下 {@code Path.of} 不会解码，但上游（前端、HTTP、MCP）
+     * 可能原样回传编码后的名字；先拒绝，避免某一层替我们解码后形成越界。
+     */
+    private static final String[] ENCODED_TRAVERSAL = {"%2e", "%2f", "%5c", "%00"};
+
+    /**
      * 试跑会话的 RuntimeContext.sessionId 形如 {@code trial-12-agent-3-987654321}，尾部的纳秒每轮都变。
      * 沙箱目录必须跟「试跑会话」绑定而不是跟「某一轮」绑定，否则上一轮落盘的文件下一轮就找不到了；
      * 同时抹掉 agentId，让 Router 的子 Agent 与父 Agent 共用同一份会话工作区。
@@ -96,7 +116,8 @@ public class WorkspaceSandbox {
     @org.springframework.beans.factory.annotation.Autowired
     public WorkspaceSandbox(@Value("${agenthub.workspace.root-path:}") String rootPath) {
         this.workspaceRoot = resolveWorkspaceRoot(rootPath);
-        log.info("[Agent][workspace] 工作区根目录 {}", workspaceRoot == null ? "(不可用)" : workspaceRoot);
+        // 日志不带主机绝对路径：只说明工作区是否就绪，排障看配置项本身
+        log.info("[Agent][workspace] 工作区根目录 {}", workspaceRoot == null ? "(不可用)" : "(已就绪)");
     }
 
     /**
@@ -111,8 +132,9 @@ public class WorkspaceSandbox {
                 // 相对路径（如 ./workspace-test）按进程工作目录解析，即项目根目录
                 return Path.of(rootPath.trim()).toAbsolutePath().normalize();
             } catch (InvalidPathException e) {
-                // 配置写错（如含 Windows 非法字符）不该让整个应用起不来，退回临时目录并留警告
-                log.warn("[Agent][workspace] 配置的工作区根目录不合法，改用系统临时目录 value={}", rootPath);
+                // 配置写错（如含 Windows 非法字符）不该让整个应用起不来，退回临时目录并留警告；
+                // 不打印原始配置值，避免日志带出主机路径
+                log.warn("[Agent][workspace] 配置的工作区根目录不合法，改用系统临时目录");
             }
         }
         return defaultRoot();
@@ -136,6 +158,18 @@ public class WorkspaceSandbox {
      */
     public boolean available() {
         return workspaceRoot != null;
+    }
+
+    /**
+     * 工作区根（只给门面的回收 / 对账使用）。
+     *
+     * <p>这是宿主绝对路径，<b>不得</b>出现在工具回执、接口响应或日志正文里；
+     * 仅供 runtime 内部扫描过期临时目录。
+     *
+     * @return 已规范化的工作区根；未配置时为 null
+     */
+    public Path workspaceRoot() {
+        return workspaceRoot;
     }
 
     /**
@@ -171,7 +205,8 @@ public class WorkspaceSandbox {
         } catch (InvalidPathException e) {
             throw new WorkspaceAccessException("工作区路径不合法，无法创建。");
         } catch (IOException e) {
-            log.warn("[Agent][workspace] 创建运行沙箱目录失败 err={}", e.getMessage(), e);
+            log.warn("[Agent][workspace] 创建运行沙箱目录失败 err={}",
+                    WorkspaceErrorTexts.scrub(e.getMessage()));
             throw new WorkspaceAccessException("工作区目录创建失败，请稍后再试。");
         }
     }
@@ -219,7 +254,8 @@ public class WorkspaceSandbox {
         } catch (InvalidPathException e) {
             throw new WorkspaceAccessException("工作区路径不合法，无法创建。");
         } catch (IOException e) {
-            log.warn("[Agent][workspace] 创建沙箱目录失败 err={}", e.getMessage(), e);
+            log.warn("[Agent][workspace] 创建沙箱目录失败 err={}",
+                    WorkspaceErrorTexts.scrub(e.getMessage()));
             throw new WorkspaceAccessException("工作区目录创建失败，请稍后再试。");
         }
     }
@@ -274,19 +310,48 @@ public class WorkspaceSandbox {
 
     /**
      * 解析相对路径的唯一实现。是否放行平台保留区由 {@code allowReserved} 决定，
-     * 其余闸门（绝对路径、盘符、{@code ..}、长度、符号链接越界）两侧完全一致。
+     * 其余闸门（空字节、控制字符、编码穿越、绝对路径、盘符、{@code ..}、保留设备名、
+     * 尾点 / 尾空格、长度、符号链接越界）两侧完全一致。
      */
     private Path resolve(Path root, String fileName, boolean allowReserved) {
+        return resolveUnder(root, fileName, allowReserved);
+    }
+
+    /**
+     * 纯路径校验：把「模型 / 前端 / 清单里的相对路径」解析到给定根之下。
+     *
+     * <p>公开给上交、冲突裁决等平台服务复用同一套闸门，禁止它们自己再拼一套
+     * {@code target.resolve(relative)}——那种写法既不过滤空字节，也不挡符号链接越界。
+     *
+     * @param root          已经规范化的沙箱根
+     * @param fileName      相对文件名，可带 {@code /workspace/} 前缀
+     * @param allowReserved true 表示放行 {@code .run} / {@code lane-N} / {@code .ah-*} 等平台保留区
+     * @return 落在 root 之内的规范化绝对路径
+     * @throws WorkspaceAccessException 任一路径闸门不通过
+     */
+    public static Path resolveUnder(Path root, String fileName, boolean allowReserved) {
+        if (root == null) {
+            throw new WorkspaceAccessException("工作区根尚未就绪，无法读写文件。");
+        }
         if (fileName == null || fileName.isBlank()) {
             throw new WorkspaceAccessException("文件名不能为空。");
         }
         // 统一分隔符后再判：模型可能按 Windows 习惯写反斜杠
         String raw = stripVirtualPrefix(fileName.trim().replace('\\', '/'));
+        // NFKC 归一：全角点（．．）与兼容字符会在某些系统调用里被当成半角，校验和落盘必须用同一份
+        raw = Normalizer.normalize(raw, Normalizer.Form.NFKC);
         if (raw.isEmpty()) {
             throw new WorkspaceAccessException("文件名不能为空。");
         }
         if (raw.length() > MAX_NAME_LENGTH) {
             throw new WorkspaceAccessException("文件名过长（超过 " + MAX_NAME_LENGTH + " 个字符）。");
+        }
+        // 空字节会在 Windows 上截断文件名；控制字符则可能被日志 / 终端二次解释
+        for (int index = 0; index < raw.length(); index++) {
+            char ch = raw.charAt(index);
+            if (ch == '\0' || ch < 0x20 || ch == 0x7f) {
+                throw new WorkspaceAccessException("文件名包含不可见控制字符，请换一个名字。");
+            }
         }
         // 冒号在 Windows 上是盘符与 NTFS 备用数据流的入口，一律不收
         if (raw.indexOf(':') >= 0) {
@@ -297,9 +362,42 @@ public class WorkspaceSandbox {
         if (raw.startsWith("/")) {
             throw new WorkspaceAccessException("只允许 /workspace/ 下的相对文件名，不要以 / 开头。");
         }
+        // 编码后的 ../ 不能靠 Path.of 兜底：上游若先解码就会变成真正的穿越
+        String lower = raw.toLowerCase(Locale.ROOT);
+        for (String encoded : ENCODED_TRAVERSAL) {
+            if (lower.contains(encoded)) {
+                throw new WorkspaceAccessException("文件名包含编码后的路径字符，请使用普通相对路径。");
+            }
+        }
+        if (lower.startsWith("file:")) {
+            throw new WorkspaceAccessException("只允许 /workspace/ 下的相对文件名，不接受 file 协议路径。");
+        }
         for (String segment : raw.split("/")) {
+            if (segment.isBlank() || ".".equals(segment)) {
+                // 空段（a//b）与当前目录段没有业务含义，直接拒绝，避免不同层归一结果不一致
+                throw new WorkspaceAccessException("文件名包含空路径段或「.」，请使用普通的相对路径。");
+            }
             if ("..".equals(segment)) {
                 throw new WorkspaceAccessException("文件名不能包含 ..，禁止跨越工作目录。");
+            }
+            // Windows 会忽略结尾的点和空格：a.txt. 与 a.txt 实际落同一个文件，必须拒绝而不是静默改名
+            char tail = segment.charAt(segment.length() - 1);
+            if (tail == '.' || tail == ' ') {
+                throw new WorkspaceAccessException("文件名不能以点或空格结尾，请换一个名字。");
+            }
+            for (int index = 0; index < segment.length(); index++) {
+                if (FORBIDDEN_NAME_CHARS.indexOf(segment.charAt(index)) >= 0) {
+                    throw new WorkspaceAccessException("文件名包含非法字符（" + FORBIDDEN_NAME_CHARS + "）。");
+                }
+            }
+            // 保留设备名：扩展名不改变设备语义（con.txt 仍是 con），取第一段再判
+            String base = segment;
+            int dot = base.indexOf('.');
+            if (dot >= 0) {
+                base = base.substring(0, dot);
+            }
+            if (RESERVED_DEVICE_NAMES.contains(base.toLowerCase(Locale.ROOT))) {
+                throw new WorkspaceAccessException("「" + segment + "」是系统保留名，不能作为文件名。");
             }
             // 平台保留区（运行临时目录 / 历史版本区 / 并行线路目录）不能被用户文件名覆盖或读穿
             if (!allowReserved && isReservedSegment(segment)) {

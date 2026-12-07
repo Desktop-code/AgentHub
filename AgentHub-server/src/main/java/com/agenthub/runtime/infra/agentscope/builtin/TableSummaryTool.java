@@ -106,10 +106,12 @@ public class TableSummaryTool {
             Table table = lower.endsWith(".csv") ? readCsv(data) : readExcel(data);
             return summarize(name, table, valueColumn.trim(), groupColumn == null ? "" : groupColumn.trim());
         } catch (WorkspaceAccessException rejected) {
-            return "汇总失败：" + rejected.getMessage();
+            return "汇总失败：" + com.agenthub.runtime.domain.service.sandbox.WorkspaceErrorTexts
+                    .scrub(rejected.getMessage());
         } catch (Exception ex) {
             // POI / IO 的原始异常含本机路径与包名，只进日志
-            log.warn("[Agent][tableSummary] 读取失败 file={} err={}", name, ex.getMessage(), ex);
+            log.warn("[Agent][tableSummary] 读取失败 file={} err={}", name,
+                    com.agenthub.runtime.domain.service.sandbox.WorkspaceErrorTexts.scrub(ex.getMessage()));
             return "汇总失败：表格无法解析，请确认是标准 CSV 或 Excel 文件，且第一行是表头。";
         }
     }

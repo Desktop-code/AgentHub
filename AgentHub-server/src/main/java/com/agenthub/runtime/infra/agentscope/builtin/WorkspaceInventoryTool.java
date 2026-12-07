@@ -91,9 +91,11 @@ public class WorkspaceInventoryTool {
             return SandboxCallMarker.markIfContainer(render(items, mode, overflow),
                     probe != null && probe.usedContainer());
         } catch (WorkspaceAccessException rejected) {
-            return "列清单失败：" + rejected.getMessage();
+            return "列清单失败：" + com.agenthub.runtime.domain.service.sandbox.WorkspaceErrorTexts
+                    .scrub(rejected.getMessage());
         } catch (RuntimeException ex) {
-            log.warn("[Agent][workspaceInventory] 列目录失败 err={}", ex.getMessage(), ex);
+            log.warn("[Agent][workspaceInventory] 列目录失败 err={}",
+                    com.agenthub.runtime.domain.service.sandbox.WorkspaceErrorTexts.scrub(ex.getMessage()));
             return "列清单失败：操作空间目录读取异常，请稍后重试。";
         }
     }

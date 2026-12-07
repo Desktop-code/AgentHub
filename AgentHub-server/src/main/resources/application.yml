@@ -131,11 +131,18 @@ agenthub:
       tmpfs-size: 64m
       # 可选的可写层磁盘上限（Docker --storage-opt size=...）；不支持时自动去掉重试
       disk-limit: ${AGENTHUB_WORKSPACE_SANDBOX_DISK_LIMIT:}
-    # 单文件 / 单沙箱配额：写入、上传、播种与上游产物拷贝共用同一套上限，超限返回中文错误。
-    # 默认单文件 4MB（与现网文件工具一致）、单沙箱 64MB；只算当前运行 / 线路，不含会话长期目录。
+    # 单文件 / 单沙箱 / 单会话配额：写入、上传、播种与上游产物拷贝共用同一套上限，超限返回中文错误。
+    # 默认单文件 4MB、单沙箱 64MB、单会话 256MB；单沙箱只算当前运行 / 线路，单会话只算正式文件。
     limits:
       max-file-bytes: ${AGENTHUB_WORKSPACE_MAX_FILE_BYTES:4194304}
       max-sandbox-bytes: ${AGENTHUB_WORKSPACE_MAX_SANDBOX_BYTES:67108864}
+      # 上交 / 播种累计到会话根的总字节上限；定时扫盘只兜底回收，不是限额主防线
+      max-session-bytes: ${AGENTHUB_WORKSPACE_MAX_SESSION_BYTES:268435456}
+      # 上交收尾时观察内层终态的短窗口（默认 15 秒）：只做分段等待与日志节流；
+      # 内层仍在跑就继续等，窗口到点不把外层或上交判失败
+      handover-child-wait-ms: ${AGENTHUB_WORKSPACE_HANDOVER_CHILD_WAIT_MS:15000}
+      # 半截上交暂存目录（.ah-handover-*）的回收 TTL；崩溃后由下一次上交 / 会话关闭对账
+      handover-staging-ttl-minutes: ${AGENTHUB_WORKSPACE_HANDOVER_STAGING_TTL_MINUTES:30}
   crypto:
     # 当前主密钥：32 字节，只从环境变量或仓库外 config/ 注入；为空启动即失败，禁止写真实密钥。
     # 新写入一律用它加密，密文带 v2 前缀与密钥指纹。

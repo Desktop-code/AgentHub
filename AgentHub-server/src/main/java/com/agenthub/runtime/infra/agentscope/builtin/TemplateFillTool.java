@@ -174,10 +174,12 @@ public class TemplateFillTool {
             }
             return body.toString().trim();
         } catch (WorkspaceAccessException rejected) {
-            return "填充失败：" + rejected.getMessage();
+            return "填充失败：" + com.agenthub.runtime.domain.service.sandbox.WorkspaceErrorTexts
+                    .scrub(rejected.getMessage());
         } catch (RuntimeException ex) {
             log.warn("[Agent][templateFill] 填充异常 template={} output={} err={}",
-                    source, target, ex.getMessage(), ex);
+                    source, target,
+                    com.agenthub.runtime.domain.service.sandbox.WorkspaceErrorTexts.scrub(ex.getMessage()));
             return "填充失败：模板内容无法处理，请确认是 UTF-8 文本文件。";
         }
     }

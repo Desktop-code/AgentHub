@@ -607,6 +607,12 @@ public class MaReplyResumer {
             seq = appendOutcomes(sessionId, state, seq, MaRoundOutcomeJournal.drain(), written);
             timeline.appendRoundClosings(sessionId, seq, RoundPlanClosing.drain(), written);
             String reason = TrialFailure.userText(ex, "方案续跑失败");
+            // 失败 / 超时 / 中断：关写入闸门，内层晚到写入与上交一律拒绝
+            if (TrialFailure.isCancelled(ex) || TrialFailure.isTimeout(ex)) {
+                WorkspaceRunJournal.abort(resumeScope);
+            } else {
+                WorkspaceRunJournal.failure(resumeScope);
+            }
             log.warn("方案续跑失败，已落库已产生的过程 sessionId={} type={} reason={}",
                     sessionId, ex.getClass().getSimpleName(), reason);
             return Optional.of(new Resumed(failureTurn(reason), written, reason));
@@ -634,12 +640,10 @@ public class MaReplyResumer {
     private void settleWorkspace(WorkspaceScope scope, boolean handover, boolean finish) {
         try {
             if (workspaceHandover != null && handover && !WorkspaceRunJournal.aborted(scope)) {
-                Set<WorkspaceScope> settled = WorkspaceRunJournal.successes(scope);
-                if (!settled.isEmpty()) {
-                    workspaceHandover.handover(scope, settled);
-                    if (finish && !WorkspaceRunJournal.hasFailure(scope)) {
-                        workspaceHandover.finish(scope);
-                    }
+                // 与首跑同口径：先等内层终态，再只交已成功结算的部分；短窗口到点不判失败
+                workspaceHandover.handoverSettled(scope);
+                if (finish && !WorkspaceRunJournal.hasFailure(scope)) {
+                    workspaceHandover.finish(scope);
                 }
             }
         } catch (RuntimeException ex) {
