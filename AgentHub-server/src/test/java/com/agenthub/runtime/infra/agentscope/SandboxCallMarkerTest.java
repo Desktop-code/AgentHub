@@ -221,5 +221,10 @@ class SandboxCallMarkerTest {
         public Path longTermSessionRoot(String rawSessionId) {
             throw new UnsupportedOperationException();
         }
+
+        @Override
+        public Path resolveStoredPath(String rawSessionId, String storagePath) {
+            throw new UnsupportedOperationException();
+        }
     }
 }

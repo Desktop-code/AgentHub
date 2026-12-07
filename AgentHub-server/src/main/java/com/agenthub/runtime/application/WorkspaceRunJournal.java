@@ -5,6 +5,7 @@ import com.agenthub.runtime.domain.service.sandbox.WorkspaceScope;
 
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -28,17 +29,45 @@ public final class WorkspaceRunJournal {
     }
 
     /**
-     * 开始一次运行，清掉同键的旧记录。
+     * 开始一次运行，清掉同键的旧记录，并为本次运行生成新的并发波键。
+     *
+     * <p>一次运行（含其全部并列方案 / 线路 / 内层成员）共用一个波键：同波交来同名
+     * 不同内容按冲突保留两份；下一次运行结算重新生成本键，视为新的一轮，可覆盖并解除冲突。
      *
      * @param root 最外层运行作用域
      */
     public static void begin(WorkspaceScope root) {
+        begin(root, newWave(root));
+    }
+
+    /**
+     * 按指定波键开始运行。只给测试与需要显式合并多个根运行的调用方使用；
+     * 业务代码默认走 {@link #begin(WorkspaceScope)}，不要把它当策略开关乱传。
+     *
+     * @param root    最外层运行作用域
+     * @param waveKey 并发波稳定键；空值时自动生成
+     */
+    public static void begin(WorkspaceScope root, String waveKey) {
         if (root != null && !root.chain().isEmpty()) {
             String key = root.runKey();
-            RUNS.put(key, new Record(key));
+            RUNS.put(key, new Record(key, normalizeWave(waveKey, key)));
             // 同名运行键可能是上一轮失败残留；新运行开始必须重新开放写入
             WorkspaceRunGuard.open(key);
         }
+    }
+
+    /**
+     * 本次运行的上交波键。没有结算记录（旧调用 / 直连单测）时退回运行键的稳定值。
+     *
+     * @param scope 任意层作用域
+     * @return 并发波键；空作用域为空串
+     */
+    public static String wave(WorkspaceScope scope) {
+        Record record = recordOf(scope);
+        if (record != null) {
+            return record.wave;
+        }
+        return scope == null || scope.chain().isEmpty() ? "" : scope.runKey() + "#legacy";
     }
 
     /**
@@ -191,6 +220,23 @@ public final class WorkspaceRunJournal {
     }
 
     /**
+     * 生成新的并发波键：运行键 + 随机后缀，保证下一次运行不会误判为同一波。
+     */
+    private static String newWave(WorkspaceScope root) {
+        if (root == null || root.chain().isEmpty()) {
+            return "";
+        }
+        return root.runKey() + "#" + UUID.randomUUID();
+    }
+
+    /**
+     * 波键归一：显式传入空值时按运行键生成，避免把空串当成「同波」。
+     */
+    private static String normalizeWave(String waveKey, String runKey) {
+        return waveKey == null || waveKey.isBlank() ? runKey + "#" + UUID.randomUUID() : waveKey.trim();
+    }
+
+    /**
      * 任意层作用域都归到最外层运行键；没有链时返回 null。
      */
     private static Record recordOf(WorkspaceScope scope) {
@@ -203,6 +249,8 @@ public final class WorkspaceRunJournal {
     /** 一次运行的可变记录。只在本次运行存活期间使用。 */
     private static final class Record {
         private final String key;
+        /** 本次运行的并发波键；上交冲突判断用 */
+        private final String wave;
         private final ConcurrentMap<String, WorkspaceScope> success = new ConcurrentHashMap<>();
         private final Set<String> failed = ConcurrentHashMap.newKeySet();
         private final AtomicBoolean aborted = new AtomicBoolean(false);
@@ -211,8 +259,9 @@ public final class WorkspaceRunJournal {
         /** 作用域链键 → 该作用域从会话根 / 父级拷入的播种基线 */
         private final ConcurrentMap<String, Map<String, String>> baselines = new ConcurrentHashMap<>();
 
-        private Record(String key) {
+        private Record(String key, String wave) {
             this.key = key;
+            this.wave = wave;
         }
     }
 }

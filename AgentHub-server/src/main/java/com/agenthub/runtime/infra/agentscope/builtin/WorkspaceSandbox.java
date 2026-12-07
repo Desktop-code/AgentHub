@@ -254,6 +254,29 @@ public class WorkspaceSandbox {
      * @throws WorkspaceAccessException 名字为空、过长为绝对路径、含 .. 或规范化后跑出沙箱
      */
     public Path resolveInside(Path root, String fileName) {
+        return resolve(root, fileName, false);
+    }
+
+    /**
+     * 解析平台内部存储位置（含 {@code .ah-conflict} 冲突副本）。
+     *
+     * <p>只给已鉴权的平台服务使用：用户指定正本、冲突候选下载。模型工具与前端传来的文件名
+     * 仍然只能走 {@link #resolveInside(Path, String)}，不得通过本方法读穿平台保留区。
+     *
+     * @param root        会话长期根
+     * @param storagePath 相对会话根的存储位置
+     * @return 落在 root 之内的规范化绝对路径
+     * @throws WorkspaceAccessException 名字为空、绝对路径、含 .. 或规范化后跑出根目录
+     */
+    public Path resolveStored(Path root, String storagePath) {
+        return resolve(root, storagePath, true);
+    }
+
+    /**
+     * 解析相对路径的唯一实现。是否放行平台保留区由 {@code allowReserved} 决定，
+     * 其余闸门（绝对路径、盘符、{@code ..}、长度、符号链接越界）两侧完全一致。
+     */
+    private Path resolve(Path root, String fileName, boolean allowReserved) {
         if (fileName == null || fileName.isBlank()) {
             throw new WorkspaceAccessException("文件名不能为空。");
         }
@@ -279,7 +302,7 @@ public class WorkspaceSandbox {
                 throw new WorkspaceAccessException("文件名不能包含 ..，禁止跨越工作目录。");
             }
             // 平台保留区（运行临时目录 / 历史版本区 / 并行线路目录）不能被用户文件名覆盖或读穿
-            if (isReservedSegment(segment)) {
+            if (!allowReserved && isReservedSegment(segment)) {
                 throw new WorkspaceAccessException("「" + segment + "」是平台保留目录，不能作为用户文件名写入。");
             }
         }

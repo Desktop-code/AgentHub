@@ -182,7 +182,7 @@
  * 首条用户消息发送时再 create + 流式；临时条用返回的 session 转正。切历史/关页丢掉临时。
  * 「清空当前」只对已落库会话：删事件并重置轮次，会话和标题保留。
  */
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   approveTrialPlan,
@@ -198,6 +198,12 @@ import {
   listTrialAgents,
   listTrialEvents,
   listTrialLiveEvents,
+  listWorkspaceConflicts,
+  listWorkspaceRenames,
+  renameWorkspaceConflicts,
+  resolveWorkspaceConflict,
+  type WorkspaceConflictGroupView,
+  type WorkspaceConflictRenameView,
   newTrialIdempotencyKey,
   pageTrialSessions,
   rejectTrialPlan,
@@ -206,6 +212,14 @@ import {
   type TrialChildPlanPendingChunk
 } from '@/api/runtime'
 import ChatPanel from '@/components/runtime/ChatPanel.vue'
+import {
+  WORKSPACE_CONFLICT_KEY,
+  conflictGroupsOf,
+  conflictRenamesOf,
+  conflictSignatureOf,
+  workspaceConflictReceiptOf,
+  type WorkspaceConflictReceipts
+} from '@/components/runtime/workspaceConflictContext'
 import { pendingAttachments } from '@/components/runtime/userMessageImages'
 import RouterExecutionCard from '@/components/runtime/RouterExecutionCard.vue'
 import MaRunFlow from '@/components/runtime/ma/MaRunFlow.vue'
@@ -1143,6 +1157,184 @@ function beginLocalDraft() {
 function isTempSession(item?: TrialSession | null) {
   return !!item && item.id === TEMP_SESSION_ID
 }
+
+/** 当前会话未解除的同名冲突组；产物卡消费，MA 调试页与对话页共用同一份接口。 */
+const conflictGroups = ref<WorkspaceConflictGroupView[]>([])
+/** 已「各自更名」的文件映射：产物行据此把旧短名刷新成新正式名。 */
+const conflictRenames = ref<WorkspaceConflictRenameView[]>([])
+/**
+ * 改名映射的按轮快照：作出改名选择的那一轮 → 当时的映射。
+ *
+ * <p>旧短名在后续轮次重新落盘后，接口不再返回旧映射；快照让作出选择的那一轮
+ * 仍显示正式名，而新轮次的产物行不会套用上一轮的改名。
+ */
+const conflictRoundRenames = ref<Record<string, WorkspaceConflictRenameView[]>>({})
+/** 指定正本请求进行中，卡片按钮防连点。 */
+const conflictResolving = ref(false)
+/** 已选结果回执：冲突组签名 → 回执（含作出选择的轮次）；选完后选项卡就地收成这一行。 */
+const conflictReceipts = ref<WorkspaceConflictReceipts>({})
+/** 冲突列表请求令牌：切会话 / 连点刷新时，旧响应不得回写到新会话 */
+let conflictToken = 0
+
+/**
+ * 当前会话是否已有可查工作区的真实主键。
+ *
+ * <p>草稿条（{@link TEMP_SESSION_ID}）与尚未落库的空会话不做工作区查询：
+ * 后端 `TrialAccess.requireWorkspace` 会回「会话不存在」，那句错误不该出现在页顶。
+ *
+ * @param id 会话主键
+ * @return true 表示可以查询工作区冲突
+ */
+function canLoadWorkspaceConflicts(id: number | undefined): id is number {
+  return typeof id === 'number' && Number.isFinite(id) && id > 0 && !isTempSession(session.value)
+}
+
+/**
+ * 拉取当前会话冲突组。
+ *
+ * <p>辅助信息：失败清空不弹错，不阻塞对话与下载主路径。
+ * 冲突组在统一 `Result` 包的 `data.data` 上；拆不开时按空表处理，
+ * 绝不让整包 Result 流进产物卡（那会在渲染期抛错，把产物行一起带走）。
+ */
+async function loadWorkspaceConflicts() {
+  const token = ++conflictToken
+  const id = session.value?.id
+  if (!canLoadWorkspaceConflicts(id) || props.pageActive === false) {
+    conflictGroups.value = []
+    conflictRenames.value = []
+    return
+  }
+  // 两组辅助信息分开静默取：改名映射失败不能把已经在显示的另一组一起清掉
+  try {
+    const { data } = await listWorkspaceConflicts(id, true)
+    // 期间切了会话：这次响应作废，不能污染当前会话的产物行
+    if (token !== conflictToken) {
+      return
+    }
+    conflictGroups.value = conflictGroupsOf(data?.data)
+  } catch {
+    // 未就绪 / 多实例读不到 / 权限外：产物行照常展示，只是不带冲突标记
+    if (token === conflictToken) {
+      conflictGroups.value = []
+    }
+  }
+  if (token !== conflictToken) {
+    return
+  }
+  try {
+    const { data } = await listWorkspaceRenames(id, true)
+    if (token === conflictToken) {
+      // 历史产物行据此刷新展示名；取不到就保持当时的短名，不影响行本身
+      conflictRenames.value = conflictRenamesOf(data?.data)
+    }
+  } catch {
+    if (token === conflictToken) {
+      conflictRenames.value = []
+    }
+  }
+}
+
+/**
+ * 指定冲突候选为正本，再刷新冲突列表。
+ *
+ * @param group       冲突组（取展示路径与签名）
+ * @param candidateId 候选项清单主键
+ * @param receipt     选完后展示的回执文案
+ * @param turnKey     作出选择的那一轮助手消息 key；回执据此留在原轮
+ */
+async function applyWorkspaceConflict(
+  group: WorkspaceConflictGroupView,
+  candidateId: number,
+  receipt: string,
+  turnKey: string
+) {
+  const id = session.value?.id
+  if (!canLoadWorkspaceConflicts(id) || conflictResolving.value) {
+    return
+  }
+  conflictResolving.value = true
+  try {
+    const { data } = await resolveWorkspaceConflict(id, group.logicalPath, candidateId)
+    // 后端已把同一份回执写进会话正本；这里只用它即时收起选项卡，不再手拼文案
+    const applied = workspaceConflictReceiptOf(data?.data, id)
+    const signature = applied?.signature || conflictSignatureOf(group)
+    conflictReceipts.value = {
+      ...conflictReceipts.value,
+      [signature]: { path: group.logicalPath, text: applied?.receipt || receipt, turnKey }
+    }
+    await loadWorkspaceConflicts()
+  } finally {
+    conflictResolving.value = false
+  }
+}
+
+/**
+ * 两份都保留、分别改名，再刷新冲突列表。
+ *
+ * @param group   冲突组（取展示路径与签名）
+ * @param receipt 选完后展示的回执文案
+ * @param turnKey 作出选择的那一轮助手消息 key；回执与改名快照都锚在这一轮
+ */
+async function applyWorkspaceKeepBoth(
+  group: WorkspaceConflictGroupView,
+  receipt: string,
+  turnKey: string
+) {
+  const id = session.value?.id
+  if (!canLoadWorkspaceConflicts(id) || conflictResolving.value) {
+    return
+  }
+  conflictResolving.value = true
+  try {
+    const { data } = await renameWorkspaceConflicts(id, group.logicalPath)
+    // 真正落盘的新名以接口返回为准：撞名追加版本号时，点击前预演的名字会与磁盘不一致
+    const applied = workspaceConflictReceiptOf(data?.data, id)
+    const signature = applied?.signature || conflictSignatureOf(group)
+    conflictReceipts.value = {
+      ...conflictReceipts.value,
+      [signature]: { path: group.logicalPath, text: applied?.receipt || receipt, turnKey }
+    }
+    /*
+     * 当轮改名快照也以接口返回为准；旧短名在后续轮次重新落盘后「当前改名」接口会清空，
+     * 刷新 / 回放时再由会话正本里的同一份映射接管。
+     */
+    const appliedRenames = applied?.renames || []
+    await loadWorkspaceConflicts()
+    const snapshot = appliedRenames.length ? appliedRenames : conflictRenamesOf(conflictRenames.value)
+    if (snapshot.length) {
+      conflictRoundRenames.value = { ...conflictRoundRenames.value, [turnKey]: snapshot }
+    }
+  } finally {
+    conflictResolving.value = false
+  }
+}
+
+// 会话切换或本轮结束后刷新；冲突只在收口后才能出现
+watch(
+  [() => session.value?.id, () => sending.value, () => props.pageActive],
+  ([currentId], [previousId]) => {
+    // 换了会话：上一会话的回执、改名映射与按轮快照不能落到新会话
+    if (currentId !== previousId) {
+      conflictReceipts.value = {}
+      conflictRenames.value = []
+      conflictRoundRenames.value = {}
+    }
+    if (!sending.value) {
+      void loadWorkspaceConflicts()
+    }
+  },
+  { immediate: true }
+)
+
+provide(WORKSPACE_CONFLICT_KEY, {
+  groups: conflictGroups,
+  renames: conflictRenames,
+  roundRenames: conflictRoundRenames,
+  resolving: conflictResolving,
+  receipts: conflictReceipts,
+  resolve: applyWorkspaceConflict,
+  keepBoth: applyWorkspaceKeepBoth
+})
 
 /** 本地展示用时间戳，与列表相对时间解析兼容。 */
 function formatLocalStamp(date: Date) {

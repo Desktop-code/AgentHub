@@ -16,12 +16,14 @@ import type {
   TrialWorkflowLimitsView,
   TrialWorkflowNodeView,
   TrialWorkflowStepView,
-  TrialWorkflowView
+  TrialWorkflowView,
+  TrialWorkspaceConflictView
 } from '@/types/runtime'
 import { readUserMessage } from './userMessageImages.ts'
 import { renderSimpleMarkdown } from '../../utils/simpleMarkdown.ts'
 import { nextBlockId } from './trialTimeline.ts'
 import { readSandboxMarker } from './sandboxMarker.ts'
+import { workspaceConflictReceiptOf } from './workspaceConflictContext.ts'
 import {
   parseChildTitle as parseFixedChildTitle,
   parseRouteParticipant,
@@ -1255,6 +1257,24 @@ export function appendError(turn: ChatTurn, text: string) {
 }
 
 /**
+ * 判断一块是不是方案收口 JSON。所属域：runtime（前端）。
+ *
+ * <p>收口正文是一条完整 JSON（{@code {"roundClosing":true,...}}），不是流式 token。
+ * 只做最小识别：助手块、以左花括号开头、含 {@code "roundClosing"} 键。
+ * 它不能被后续正文合并，否则 JSON 尾部被粘字，投影解析失败、结束汇总消失。
+ *
+ * @param block 候选块
+ * @return true 表示这是收口文档，不应再往里拼字
+ */
+function isRoundClosingBlock(block: AssistantBlock): boolean {
+  if (block.kind !== 'assistant') {
+    return false
+  }
+  const text = (block.text || '').trim()
+  return text.startsWith('{') && text.includes('"roundClosing"')
+}
+
+/**
  * 连续的思考或回答拼进同一块，避免每个 token 一块。
  *
  * <p>{@code conclusion} 只在回放助手事件带了 {@code memberConclusion} 时传入。
@@ -1285,8 +1305,12 @@ export function appendText(
   /*
    * 同类型且同一位参与者才合并：并行 / 交错时两位参与者的 token 会相邻到达，
    * 只按类型合并会把 B 的话接进 A 的块里（串块）。身份不同就另起一块。
+   *
+   * 方案收口块显式排除：它是完整 JSON，后面若再来一句同参与者正文（例如入口结论），
+   * 拼进去会让 roundClosing 解析失败，结束汇总整张消失。宁可另起一块，也不拼坏收口。
    */
-  if (last && last.kind === kind && (last.participantId || '') === (participantId || '')) {
+  if (last && last.kind === kind && !isRoundClosingBlock(last)
+    && (last.participantId || '') === (participantId || '')) {
     if (text) {
       last.text += text
     }
@@ -3761,6 +3785,15 @@ function blockFromEvent(item: TrialEvent): AssistantBlock | undefined {
       participantName: owner.name || undefined
     }
   }
+  if (item.eventType === 'workspace_conflict') {
+    /*
+     * 平台冲突选项卡的回执：正文是 {logicalPath,signature,action,receipt,renames}。
+     * 解析不出合法结构时整块丢弃——回执不能凭空造，也不能把半截 JSON 当成已处理。
+     * 它不是正文块：text 留空，只供冲突投影锚回作出选择的那一轮。
+     */
+    const view = parseWorkspaceConflictEvent(item.contentText, item.sessionId)
+    return view ? { kind: 'workspace_conflict', text: '', workspaceConflict: view } : undefined
+  }
   if (item.eventType === 'choice') {
     /*
      * 结构化选项：正文是 {"question","options"}（与 SSE 帧同形），摘要是问题句。
@@ -4191,6 +4224,52 @@ export function parseFile(raw: string | undefined, sessionId?: number): TrialFil
  */
 export function buildDownloadUrl(sessionId: number, fileName: string) {
   return `/api/runtime/workspace/download?sessionId=${sessionId}&fileName=${encodeURIComponent(fileName)}`
+}
+
+/**
+ * 解析 WORKSPACE_CONFLICT 事件正文。
+ *
+ * <p>正文是平台冲突回执的 JSON（logicalPath + signature + action + receipt + renames），
+ * 与解除接口返回同一份结构。半截 JSON / 字段不全时返回 undefined：
+ * 回执缺失只能让选项卡回执画不出来，不能让整轮回放失败。
+ *
+ * @param raw       content_text
+ * @param sessionId 会话主键；用于按 entryId 拼改名文件的下载地址
+ * @return 回执视图；解析失败为 undefined
+ */
+export function parseWorkspaceConflictEvent(
+  raw: string | undefined,
+  sessionId?: number
+): TrialWorkspaceConflictView | undefined {
+  const text = (raw || '').trim()
+  if (!text || text[0] !== '{') {
+    return undefined
+  }
+  let data: unknown
+  try {
+    data = JSON.parse(text)
+  } catch {
+    // 快照 / 历史数据可能被截断：不出块，正文照常展示
+    return undefined
+  }
+  const receipt = workspaceConflictReceiptOf(data, sessionId)
+  if (!receipt) {
+    return undefined
+  }
+  return {
+    logicalPath: receipt.logicalPath,
+    signature: receipt.signature,
+    action: receipt.action,
+    receipt: receipt.receipt,
+    renames: receipt.renames.map((rename) => ({
+      fromPath: rename.fromPath,
+      toPath: rename.toPath,
+      entryId: rename.entryId,
+      size: rename.size,
+      displayName: rename.displayName,
+      downloadUrl: rename.downloadUrl
+    }))
+  }
 }
 
 /**

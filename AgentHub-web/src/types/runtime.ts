@@ -87,6 +87,46 @@ export interface TrialPreprocessView {
 }
 
 /** 助手卡片里的一块。没有引擎中间步时不会出现 reasoning。 */
+/**
+ * 平台冲突选项卡「选完之后」的一份改名结果。所属域：runtime（前端）。
+ *
+ * <p>来自会话事件正文（{@code workspace_conflict}）或解除接口的返回值；
+ * 与 `WorkspaceConflictRenameView` 同形，但下载地址由前端按会话主键 + {@code entryId} 现拼。
+ */
+export interface TrialWorkspaceConflictRename {
+  /** 改名前的短逻辑路径（历史产物行上仍显示的名字） */
+  fromPath: string
+  /** 改名后的正式逻辑路径（与磁盘、回执一致） */
+  toPath: string
+  /** 清单主键；下载按它精确取当时这一份 */
+  entryId: number
+  /** 字节数，用于和历史产物行对齐 */
+  size: number
+  /** 成员显示名；可空 */
+  displayName?: string | null
+  /** 下载地址；回放时按会话主键现拼，缺省表示不可下载 */
+  downloadUrl?: string
+}
+
+/**
+ * 平台冲突选项卡的回执（会话事件 {@code workspace_conflict} 的正文）。
+ *
+ * <p>它不是成员选项：不触发停等 / HOLD，也不阻塞结束汇总。回放时按它把回执
+ * 留在作出选择的那一轮，并把当轮改名后的正式名一起画回来。
+ */
+export interface TrialWorkspaceConflictView {
+  /** 冲突组展示路径（历史产物行上的短名） */
+  logicalPath: string
+  /** 冲突组签名：同一路径在新一轮再次冲突时是另一个签名 */
+  signature: string
+  /** 解除方式：ADOPT / KEEP_BOTH */
+  action: string
+  /** 一句给用户看的回执文案 */
+  receipt: string
+  /** 分别改名后的正式文件；采用一份时为空数组 */
+  renames: TrialWorkspaceConflictRename[]
+}
+
 export interface AssistantBlock {
   /**
    * 块级稳定 id（前端态，随会话快照一起持久化）。
@@ -126,6 +166,14 @@ export interface AssistantBlock {
      * 消息流据此把工作流单独成一块（角标「工作流 WF」），不再拆成多个专家块。
      */
     | 'workflow'
+    /**
+     * 平台冲突选项卡的回执块（后端 {@code WORKSPACE_CONFLICT} 事件）。
+     *
+     * <p>不是正文、不是成员选项：`text` 为空，结构化视图在
+     * {@link AssistantBlock.workspaceConflict}。消息流按它把回执留在作出选择的那一轮，
+     * 不用页面内存，也不会把平台处置画成成员停等卡。
+     */
+    | 'workspace_conflict'
     /**
      * 前端态：Router 试跑的编排调度卡。
      * 只存在于本地时间线与刷新快照，禁止当业务消息落库、禁止从 agent_run_event 回放。
@@ -181,6 +229,13 @@ export interface AssistantBlock {
    * 追加会让刷新时看到一串互相矛盾的旧状态。
    */
   workflow?: TrialWorkflowView
+  /**
+   * 平台冲突选项卡的回执（仅 kind='workspace_conflict'）。
+   *
+   * <p>来自会话正本，不是页面快照：回执按它锚回作出选择的那一轮；
+   * 分别改名后的正式名也随之带回来，后续短名重新落盘清空「当前改名」接口也不影响历史轮。
+   */
+  workspaceConflict?: TrialWorkspaceConflictView
   /**
    * 该块属于哪一位参与者（SSE `participant` 身份帧给的 id）。
    *

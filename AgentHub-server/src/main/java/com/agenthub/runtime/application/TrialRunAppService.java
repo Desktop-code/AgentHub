@@ -1828,13 +1828,14 @@ public class TrialRunAppService {
             applyStickyRoute(session, routed);
             // 按子分段落库：决策块 + 每子「路由到」+ 该子 traces，禁止拼成单条时间线
             seq = timeline.appendRouterSegments(session.getId(), seq, routed, written);
-            // 收口排在成员分段之后：文件仍挂在产出者卡上，汇总只引用它们
-            seq = timeline.appendRoundClosings(session.getId(), seq, closings, written);
-            seq = appendNotices(session.getId(), seq, routed.notices(), written);
             /*
              * 各参与者的终稿已经写在自己的分段里。这里只补「方案结论」之后的那一段：
              * 真汇总是汇总模型的正文，多问并行是整轮收口（各方案要点，不是拼接稿）。
              * 它挂在刚落下的结论身份之后，不会再贴回前面的专家卡或最后一个车间。
+             *
+             * 必须排在本轮收口卡之前：收口卡会把当前身份切到 ma-close-，
+             * 若正文落在它后面，前端会把两个 ASSISTANT 事件并按同一参与者拼成一块，
+             * 收口 JSON 尾部被粘上一句正文，JSON.parse 失败，结束汇总整张消失。
              */
             if (TrialTimelineWriter.owesRoundAssistant(routed)) {
                 boolean expanded = routed.segments() != null && !routed.segments().isEmpty();
@@ -1842,6 +1843,9 @@ public class TrialRunAppService {
                 written.add(timeline.assistant(session.getId(), seq, routed.turn(), !expanded));
                 seq++;
             }
+            // 收口排在成员分段与整轮正文之后：文件仍挂在产出者卡上，汇总只引用它们
+            seq = timeline.appendRoundClosings(session.getId(), seq, closings, written);
+            seq = appendNotices(session.getId(), seq, routed.notices(), written);
             // 选项（若本轮收口出了结构）紧跟助手正文落库：chips 在气泡下方，刷新后也按同一顺序回放
             appendChoice(session.getId(), seq, written);
             if (!schemeTurn && agent != null) {

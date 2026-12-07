@@ -28,13 +28,14 @@ import type { AssistantBlock, ChatTurn } from '@/types/runtime'
  *
  * @param local 当前时间线（流式过程中累积的本地态）
  * @param fresh 落库事件回放结果
- * @return 合并后的时间线；结构不一致时就是 {@code fresh} 本身
+ * @return 合并后的时间线；结构不一致时以 {@code fresh} 为准，但本轮流式里已经画出来的产物行会被补回
  */
 export function mergeTurnsAfterRun(local: ChatTurn[], fresh: ChatTurn[]): ChatTurn[] {
   const localShape = turnShape(local)
   // 结构对不上：不做配对，直接以落库结果为准（宁可整表重建，也不能把两轮内容错配）
   if (localShape !== turnShape(fresh)) {
-    return fresh
+    // 唯一例外：产物行已经在直播里画出来了，收尾不能让它凭空消失
+    return keepLocalArtifacts(fresh, local)
   }
   const localUsers = local.filter((turn) => turn.role === 'user')
   const localAssistants = local.filter((turn) => turn.role === 'assistant')
@@ -44,6 +45,74 @@ export function mergeTurnsAfterRun(local: ChatTurn[], fresh: ChatTurn[]): ChatTu
     const previous = turn.role === 'user' ? localUsers[userIndex++] : localAssistants[assistantIndex++]
     return previous ? adoptTurnIdentity(turn, previous) : turn
   })
+}
+
+/**
+ * 收尾保底：结构对不上时，也不许把直播里已经画出来的产物行弄丢。
+ *
+ * <p>为什么单独兜一次：合并主口径是「结构不一致就整表以落库为准」，
+ * 但产物行与正文不同——它已经挂在成员卡片下展示了，若落库这套回放
+ * 少了文件事件（或轮次角色序列因失败占位、事件丢失而错位），整表替换
+ * 就会在收口那一帧把两行产物抹掉，只有整页刷新（走纯回放路径）才回来。
+ * 用户看到的正是「先出、后没、刷新又有」。
+ *
+ * <p>口径：
+ * <ol>
+ *   <li>落库侧有助手轮：把本地有、回放缺的产物块按「短名 + 归属」去重后补进对应助手轮；</li>
+ *   <li>落库侧一个助手轮都没有（落库整体缺失）：把本地的助手轮整体接在后面；</li>
+ *   <li>只补 {@code kind === 'file'} 的块，正文 / 计划 / 路由一律仍以落库为准。</li>
+ * </ol>
+ *
+ * @param fresh 落库事件回放出来的轮次
+ * @param local 本轮流式时间线
+ * @return 保证带上本地产物行的轮次
+ */
+function keepLocalArtifacts(fresh: ChatTurn[], local: ChatTurn[]): ChatTurn[] {
+  const localAssistants = local.filter((turn) => turn.role === 'assistant')
+  // 每轮助手消息里的产物块，顺序与 localAssistants 对齐
+  const localFileGroups = localAssistants.map((turn) =>
+    turn.blocks.filter((block) => block.kind === 'file' && !!block.file)
+  )
+  if (!localFileGroups.some((group) => group.length > 0)) {
+    return fresh
+  }
+  // 先浅拷贝，避免把本地块直接挂到回放对象上（fresh 可能被其它地方复用）
+  const merged = fresh.map((turn) => ({ ...turn, blocks: [...turn.blocks] }))
+  const freshAssistants = merged.filter((turn) => turn.role === 'assistant')
+  if (!freshAssistants.length) {
+    // 回放侧连助手轮都没有：本地已渲染的助手轮原样接回去
+    return [...merged, ...localAssistants.map((turn) => ({ ...turn, blocks: [...turn.blocks] }))]
+  }
+  localFileGroups.forEach((group, index) => {
+    if (!group.length) {
+      return
+    }
+    // 轮次数量不等时按助手序号就近落，多出来的都并到最后一轮，不丢产物
+    const target = freshAssistants[Math.min(index, freshAssistants.length - 1)]
+    group.forEach((block) => {
+      const key = artifactKey(block)
+      const exists = target.blocks.some((item) => item.kind === 'file' && artifactKey(item) === key)
+      if (!exists) {
+        target.blocks.push(block)
+      }
+    })
+  })
+  return merged
+}
+
+/**
+ * 产物块的去重键：短文件名 + 归属（成员 id / 名）。
+ *
+ * <p>同名不同人必须算两份（这正是冲突展示要区分的两行），
+ * 同一个人同一路径重复到达才算一条。
+ *
+ * @param block 产物块
+ * @return 去重键
+ */
+function artifactKey(block: AssistantBlock): string {
+  const name = (block.file?.fileName || '').trim().toLowerCase()
+  const owner = block.participantId || block.participantName || ''
+  return `${name}|${owner}`
 }
 
 /**

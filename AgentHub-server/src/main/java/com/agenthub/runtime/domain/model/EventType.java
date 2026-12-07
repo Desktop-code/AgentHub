@@ -64,6 +64,18 @@ public enum EventType {
      */
     FILE("file"),
     /**
+     * 用户在平台冲突选项卡上作出的选择。正文是 {@code WorkspaceConflictReceiptResp} 的 JSON：
+     * logicalPath + signature + action（ADOPT / KEEP_BOTH）+ receipt + renames[{fromPath,toPath,entryId,size,displayName}]。
+     *
+     * <p>为什么单独成类型而不只放前端内存：冲突选项卡与成员选项卡一样，刷新 / 重新打开会话 /
+     * 回放都必须能画回来。回执要留在作出选择的那一轮，当轮改名后的正式名也要按这一轮的
+     * 正本重建，不能依赖会被后续短名重新落盘清空的「当前改名」接口。
+     *
+     * <p>它不是成员停等卡：不触发 HOLD、不阻塞结束汇总或追问；前端只按它还原平台回执，
+     * 不把它当 NEED_USER 选项。
+     */
+    WORKSPACE_CONFLICT("workspace_conflict"),
+    /**
      * 工作流目标的执行卡片快照。正文是 {@code WorkflowRunView} 的 JSON：
      * name + code + status + answer + nodes[{code,name,type,status,note}]。
      *

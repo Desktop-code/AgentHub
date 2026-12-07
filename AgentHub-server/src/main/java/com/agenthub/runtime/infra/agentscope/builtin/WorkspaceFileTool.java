@@ -159,10 +159,15 @@ public class WorkspaceFileTool {
             WorkspaceWriteResult result = facade.write(sessionId(runtimeContext), fileName, body, mode, MAX_WRITE_BYTES);
 
             String virtualPath = VIRTUAL_PREFIX + result.relativePath();
+            // 已各自更名的旧短名会被改到写手那份正式文件：明确告诉模型这次真正落在哪，
+            // 后续读写继续用这个正式路径，不要以为自己还在操作旧短名
+            boolean relocated = !normalized(fileName).equalsIgnoreCase(result.relativePath());
             // 首句按约定文案原样返回，附注只补「追加还是覆盖」与当前体积，便于模型判断要不要继续写
             String text = "文件已成功写入。你可以通过路径 " + virtualPath + " 在后续任务中引用它。"
                     + "（" + (appending ? "追加" : "覆盖") + "写入 " + result.writtenBytes() + " 字节，当前共 "
-                    + result.totalSize() + " 字节）";
+                    + result.totalSize() + " 字节）"
+                    + (relocated ? "注意：该文件已按此前「分别改名」的选择落到正式文件 " + virtualPath
+                    + "，后续请直接使用这个路径。" : "");
             // 产物标记：运行时会在工具返回给引擎之前物理剔除，模型看不到这段机械字符；
             // 它只是给「SSE / 事件」层识别「本轮生成了哪个文件」用的结构化信号。
             // 体积取写入后的真实字节数，而不是本次写入量：追加写入时前者才是可下载的完整大小。
@@ -217,8 +222,10 @@ public class WorkspaceFileTool {
             String text = new String(bytes, StandardCharsets.UTF_8);
             List<String> lines = text.lines().toList();
 
+            // 回执用实际落到的正式路径：写手仍按旧短名读时，也如实告诉他读的是哪一份文件
+            String actualPath = facade.actualPath(sessionId(runtimeContext), fileName);
             StringBuilder body = new StringBuilder();
-            body.append("文件 ").append(VIRTUAL_PREFIX).append(normalized(fileName)).append(" 的内容（行号 | 正文）：\n");
+            body.append("文件 ").append(VIRTUAL_PREFIX).append(actualPath).append(" 的内容（行号 | 正文）：\n");
 
             int emitted = 0;
             // 字符预算只计文件正文（含换行），行号前缀属于展示格式，不占读取窗口

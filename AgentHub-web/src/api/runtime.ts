@@ -896,3 +896,166 @@ function saveBlob(blob: Blob, fileName: string) {
   // 立即 revoke 会让部分浏览器的下载被取消，留一拍再释放
   window.setTimeout(() => URL.revokeObjectURL(href), 1000)
 }
+
+/** 工作区同名冲突的一个候选。 */
+export interface WorkspaceConflictCandidateView {
+  /** 清单主键，指定正本时回传 */
+  id: number
+  /** 展示用短路径 */
+  fileName: string
+  size: number
+  /** 不含内部编码的中性来源文案；解析不到成员时用它兜底 */
+  sourceLabel: string
+  /** 内容哈希前 8 位 */
+  hashBrief: string
+  /** 成员显示名（例如「家庭类文案写手」）；解析不到时为 null */
+  displayName?: string | null
+  /** 「两份都保留，分别改名」时这一份的目标逻辑路径 */
+  keepBothName?: string | null
+  /** 后端拼好的候选下载地址 */
+  downloadUrl: string
+}
+
+/** 工作区同名冲突组。 */
+export interface WorkspaceConflictGroupView {
+  logicalPath: string
+  candidates: WorkspaceConflictCandidateView[]
+}
+
+/**
+ * 「两份都保留，分别改名」后的一份正式文件映射。
+ *
+ * <p>历史产物行落的是 fromPath（改名前的短名）；展示时应刷新成 toPath，
+ * 下载仍用 entryId 拼出的 downloadUrl，避免两个按钮都命中正式短名上的同一份。
+ */
+export interface WorkspaceConflictRenameView {
+  /** 改名前的短逻辑路径（历史产物行上仍显示的名字） */
+  fromPath: string
+  /** 改名后的正式逻辑路径（与回执、磁盘一致） */
+  toPath: string
+  /** 清单主键 */
+  entryId: number
+  /** 字节数，用于和历史产物行对齐 */
+  size: number
+  /** 成员显示名；可空 */
+  displayName?: string | null
+  /** 已鉴权的清单主键下载地址 */
+  downloadUrl: string
+}
+
+/**
+ * 解除接口返回的「一份改名结果」。所属域：runtime（前端接入层）。
+ *
+ * <p>与 {@link WorkspaceConflictRenameView} 同源，但接口正文不拼下载地址：
+ * 会话主键在调用方手里，由 {@code workspaceConflictReceiptOf} 按 entryId 现拼。
+ */
+export interface WorkspaceConflictReceiptRename {
+  fromPath: string
+  toPath: string
+  entryId: number
+  size: number
+  displayName?: string | null
+}
+
+/**
+ * 「选完之后」的回执：解除接口的返回值，也是 `workspace_conflict` 会话事件的正文。
+ *
+ * <p>前端用 `signature` 把回执与冲突组对上，用 `renames` 刷新作出选择那一轮的
+ * 产物行展示名；刷新 / 回放时从会话正本读同一份结构，不再只靠页面内存。
+ */
+export interface WorkspaceConflictReceiptResp {
+  logicalPath: string
+  signature: string
+  action: string
+  receipt: string
+  renames?: WorkspaceConflictReceiptRename[] | null
+}
+
+/**
+ * 列出某会话当前未解除的冲突。
+ *
+ * <p>冲突列表是产物行上的辅助信息：调用方一律按 `silent` 取，
+ * 失败时只清空列表，不弹全局红条、也不写进页顶错误。
+ *
+ * @param sessionId 工作台会话主键，或画布调试的运行主键；必须是真实会话（&gt; 0）
+ * @param silent    true 表示调用方自行处理失败（默认静默）
+ * @return axios 响应；`data.data` 才是冲突组数组
+ */
+export function listWorkspaceConflicts(sessionId: number, silent = true) {
+  return request.get<Result<WorkspaceConflictGroupView[]>>('/api/runtime/workspace/conflicts', {
+    params: { sessionId },
+    silent
+  })
+}
+
+/**
+ * 列出本会话已按「两份都保留，分别改名」落盘的文件映射。
+ *
+ * <p>与冲突列表同样按静默处理：这是产物行的辅助信息，失败时只让展示名保持原样，
+ * 不弹全局红条，也不阻塞下载。
+ *
+ * @param sessionId 工作台会话主键，或画布调试的运行主键；必须是真实会话（&gt; 0）
+ * @param silent    true 表示调用方自行处理失败（默认静默）
+ * @return axios 响应；`data.data` 才是映射数组
+ */
+export function listWorkspaceRenames(sessionId: number, silent = true) {
+  return request.get<Result<WorkspaceConflictRenameView[]>>('/api/runtime/workspace/renames', {
+    params: { sessionId },
+    silent
+  })
+}
+
+/**
+ * 指定一份冲突候选为正本，解除该路径冲突。
+ *
+ * <p>失败文案由产物卡自己给（带业务原因），这里同样走静默：避免同一句错误
+ * 既弹全局红条又弹卡片提示。
+ *
+ * @param sessionId   会话或调试运行主键
+ * @param logicalPath 冲突组展示路径
+ * @param candidateId 清单主键
+ * @param silent      true 表示调用方自行处理失败（默认静默）
+ */
+export function resolveWorkspaceConflict(
+  sessionId: number,
+  logicalPath: string,
+  candidateId: number,
+  silent = true
+) {
+  return request.post<Result<WorkspaceConflictReceiptResp | null>>(
+    '/api/runtime/workspace/conflicts/resolve',
+    {
+      sessionId,
+      logicalPath,
+      mode: 'ADOPT',
+      candidateId
+    },
+    { silent }
+  )
+}
+
+/**
+ * 两份都保留、分别改名，解除该路径冲突。
+ *
+ * <p>不改存储布局，只把冲突组里每一份搬到父级下的新文件名；新名由后端按成员显示名生成，
+ * 撞名时追加版本号，不覆盖。前端不传文件名，避免把内部路径交给浏览器决定。
+ *
+ * @param sessionId   会话或调试运行主键
+ * @param logicalPath 冲突组展示路径
+ * @param silent      true 表示调用方自行处理失败（默认静默）
+ */
+export function renameWorkspaceConflicts(
+  sessionId: number,
+  logicalPath: string,
+  silent = true
+) {
+  return request.post<Result<WorkspaceConflictReceiptResp | null>>(
+    '/api/runtime/workspace/conflicts/resolve',
+    {
+      sessionId,
+      logicalPath,
+      mode: 'KEEP_BOTH'
+    },
+    { silent }
+  )
+}

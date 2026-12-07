@@ -44,6 +44,7 @@
             :choice-enabled="message.kind === 'member' && choiceEnabled"
             :page-active="pageActive"
             :before-attachments="NO_ATTACHMENTS"
+            :renames="renames"
             @choose="onChoose"
             @other="emit('other')"
           >
@@ -117,6 +118,7 @@
               :key="`${file.participantId}:${file.fileName}`"
               :file="fileCardOf(file)"
               :producer="file.producer"
+              :renames="renames"
             />
           </div>
         </template>
@@ -147,6 +149,7 @@
  */
 import { computed } from 'vue'
 import type { ChatTurn, TrialFileView } from '@/types/runtime'
+import type { WorkspaceConflictRenameView } from '@/api/runtime'
 import type {
   MaRoundArtifact,
   MaRoundConversation,
@@ -168,6 +171,8 @@ const props = withDefaults(
     choiceEnabled?: boolean
     /** 页签是否在前台（失活只停思考秒表） */
     pageActive?: boolean
+    /** 这一轮产物行使用的改名映射；由壳层按轮传入，缺省时 FileCard 退回上下文当前值 */
+    renames?: WorkspaceConflictRenameView[]
   }>(),
   {
     choiceEnabled: false,
