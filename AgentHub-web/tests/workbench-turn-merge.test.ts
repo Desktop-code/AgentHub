@@ -149,6 +149,66 @@ test('收尾合并：结构对不上时整表以回放为准，不做错配', ()
   )
 })
 
+test('收尾合并：结构对不上时，直播里已画出的产物行不能被抹掉', () => {
+  // 直播：一轮问答，两个并行成员各写了一个同名文件（已是两行产物）
+  const local = [
+    userTurn('wb-u-1', '帮我写周末市集方案'),
+    assistantTurn('wb-a-1', [
+      {
+        id: 'wb-a-1#f1',
+        kind: 'file',
+        text: '',
+        participantId: 'p-family',
+        participantName: '家庭类文案写手',
+        file: { fileName: '周末市集方案.md', size: 8300, downloadUrl: '/d1' }
+      },
+      {
+        id: 'wb-a-1#f2',
+        kind: 'file',
+        text: '',
+        participantId: 'p-biz',
+        participantName: '招商类文案写手',
+        file: { fileName: '周末市集方案.md', size: 10300, downloadUrl: '/d2' }
+      }
+    ])
+  ]
+  // 回放：角色序列错位（本地多出占位），且回放里漏了文件事件
+  const fresh = [userTurn('u-10', '帮我写周末市集方案'), assistantTurn('e-11'), assistantTurn('e-12')]
+
+  const merged = mergeTurnsAfterRun(local, fresh)
+  const files = merged.flatMap((turn) => turn.blocks).filter((block) => block.kind === 'file')
+
+  assert.equal(files.length, 2, '收口后两行产物都要在，不能先出后没')
+  assert.deepEqual(
+    files.map((block) => block.participantName).sort(),
+    ['家庭类文案写手', '招商类文案写手'],
+    '同名不同人的两份都要保留'
+  )
+})
+
+test('收尾合并：补产物行按「短名 + 归属」去重，不重复堆行', () => {
+  const fileBlock = {
+    id: 'wb-a-1#f1',
+    kind: 'file' as const,
+    text: '',
+    participantId: 'p-family',
+    participantName: '家庭类文案写手',
+    file: { fileName: '周末市集方案.md', size: 8300, downloadUrl: '/d1' }
+  }
+  const local = [userTurn('wb-u-1', '问题'), assistantTurn('wb-a-1', [fileBlock])]
+  // 回放里已经有同一份（换了 id），行 key 仍按本地复用
+  const fresh = [
+    userTurn('u-10', '问题'),
+    assistantTurn('e-11', [{ ...fileBlock, id: 'e-11#f1' }])
+  ]
+
+  const merged = mergeTurnsAfterRun(local, fresh)
+  const assistant = merged.find((turn) => turn.role === 'assistant')
+  const files = (assistant?.blocks || []).filter((block) => block.kind === 'file')
+
+  assert.equal(files.length, 1, '同一人同一路径只算一份')
+})
+
 test('收尾合并：本地独有语义（入口身份 / 续作 / 待批）不丢', () => {
   const local = [
     assistantTurn('wb-a-1', [], {

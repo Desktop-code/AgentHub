@@ -507,9 +507,35 @@ class WorkspaceLaneIsolationTest {
         }
 
         @Override
+        public List<WorkspaceManifestEntry> currentBySession(String sessionKey) {
+            return rows.getOrDefault(sessionKey, List.of()).stream()
+                    .filter(entry -> entry.getStatus() != WorkspaceManifestEntry.Status.SUPERSEDED)
+                    .toList();
+        }
+
+        @Override
+        public List<WorkspaceManifestEntry> conflictsBySession(String sessionKey) {
+            return rows.getOrDefault(sessionKey, List.of()).stream()
+                    .filter(entry -> entry.getStatus() == WorkspaceManifestEntry.Status.CONFLICT)
+                    .toList();
+        }
+
+        @Override
+        public List<WorkspaceManifestEntry> allBySession(String sessionKey) {
+            return List.copyOf(rows.getOrDefault(sessionKey, List.of()));
+        }
+
+        @Override
         public Optional<WorkspaceManifestEntry> activeByPath(String sessionKey, String logicalPath) {
             return activeBySession(sessionKey).stream()
                     .filter(entry -> logicalPath.equals(entry.getLogicalPath()))
+                    .findFirst();
+        }
+
+        @Override
+        public Optional<WorkspaceManifestEntry> findById(Long id) {
+            return rows.values().stream().flatMap(List::stream)
+                    .filter(entry -> id != null && id.equals(entry.getId()))
                     .findFirst();
         }
 
@@ -524,6 +550,15 @@ class WorkspaceLaneIsolationTest {
         }
 
         @Override
+        public int maxVersion(String sessionKey, String logicalPath) {
+            return rows.getOrDefault(sessionKey, List.of()).stream()
+                    .filter(entry -> logicalPath.equalsIgnoreCase(entry.getLogicalPath()))
+                    .mapToInt(WorkspaceManifestEntry::getVersion)
+                    .max()
+                    .orElse(0);
+        }
+
+        @Override
         public void supersedeActive(String sessionKey, String logicalPath) {
             for (WorkspaceManifestEntry entry : rows.getOrDefault(sessionKey, List.of())) {
                 if (logicalPath.equals(entry.getLogicalPath())
@@ -531,6 +566,37 @@ class WorkspaceLaneIsolationTest {
                     entry.setStatus(WorkspaceManifestEntry.Status.SUPERSEDED);
                 }
             }
+        }
+
+        @Override
+        public void updateStatus(Long id, WorkspaceManifestEntry.Status status) {
+            findById(id).ifPresent(entry -> entry.setStatus(status));
+        }
+
+        @Override
+        public void updateStoragePath(Long id, String storagePath, WorkspaceManifestEntry.Status status) {
+            findById(id).ifPresent(entry -> {
+                entry.setStoragePath(storagePath);
+                entry.setStatus(status);
+            });
+        }
+
+        @Override
+        public void updatePaths(Long id, String logicalPath, String storagePath,
+                                WorkspaceManifestEntry.Status status) {
+            findById(id).ifPresent(entry -> {
+                entry.setLogicalPath(logicalPath);
+                entry.setStoragePath(storagePath);
+                entry.setStatus(status);
+            });
+        }
+
+        @Override
+        public void updateContent(Long id, String contentHash, long sizeBytes) {
+            findById(id).ifPresent(entry -> {
+                entry.setContentHash(contentHash);
+                entry.setSizeBytes(sizeBytes);
+            });
         }
     }
 }

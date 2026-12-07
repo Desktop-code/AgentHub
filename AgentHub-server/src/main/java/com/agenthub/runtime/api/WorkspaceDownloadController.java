@@ -47,16 +47,21 @@ public class WorkspaceDownloadController {
      * 但那时代码已抛异常、响应体尚未写出，不会产生半截文件。
      *
      * @param sessionId 工作台会话主键；画布调试传运行主键（它没有会话，沙箱同样按 run 命名）
-     * @param fileName  相对工作区根的文件名，可带子目录
+     * @param fileName  相对工作区根的文件名，可带子目录；与 entryId 二选一
+     * @param entryId   冲突候选的清单主键；传了它就不再从 query 拼文件名
      * @param response  直接写字节流
      * @throws IOException 写出中断
      */
     @SaCheckPermission(RuntimePermissions.LIST)
     @GetMapping("/download")
     public void download(@RequestParam Long sessionId,
-                         @RequestParam String fileName,
+                         @RequestParam(required = false) String fileName,
+                         @RequestParam(required = false) Long entryId,
                          HttpServletResponse response) throws IOException {
-        WorkspaceDownloadAppService.Downloadable file = downloads.resolve(sessionId, fileName);
+        // 冲突候选按清单主键下载，旁路存储名由服务端解析；普通下载仍用短文件名
+        WorkspaceDownloadAppService.Downloadable file = entryId != null
+                ? downloads.resolveEntry(sessionId, entryId)
+                : downloads.resolve(sessionId, fileName);
         // 二进制流：不声明具体类型，避免浏览器把 .md / .json 当页面渲染
         response.setContentType(MediaType.APPLICATION_OCTET_STREAM_VALUE);
         // attachment 强制下载；filename* 带 UTF-8 编码，中文文件名才不会乱码（RFC 5987）。

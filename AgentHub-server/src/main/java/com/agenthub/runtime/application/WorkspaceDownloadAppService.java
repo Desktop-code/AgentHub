@@ -2,12 +2,15 @@ package com.agenthub.runtime.application;
 
 import com.agenthub.common.error.BizException;
 import com.agenthub.common.error.ErrorCode;
+import com.agenthub.runtime.domain.model.WorkspaceManifestEntry;
+import com.agenthub.runtime.domain.repository.WorkspaceManifestRepository;
 import com.agenthub.runtime.domain.service.WorkspaceAccessException;
 import com.agenthub.runtime.domain.service.sandbox.WorkspaceScope;
 import com.agenthub.runtime.domain.service.sandbox.WorkspaceSandboxFacade;
 import com.agenthub.runtime.infra.agentscope.builtin.WorkspaceFileTool;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
@@ -34,17 +37,35 @@ public class WorkspaceDownloadAppService {
     private final WorkspaceFileTool files;
     private final TrialAccess access;
     private final WorkspaceSandboxFacade facade;
+    private final WorkspaceManifestRepository manifests;
 
     /**
-     * @param files  沙箱解析与文件系统访问
-     * @param access 会话归属校验（只认当前登录用户）
-     * @param facade 当前运行沙箱根解析；运行中文件尚未上交时从这里取
+     * Spring 装配：清单用于按候选主键下载冲突副本。
+     *
+     * @param files     沙箱解析与文件系统访问
+     * @param access    会话归属校验（只认当前登录用户）
+     * @param facade    当前运行沙箱根解析；运行中文件尚未上交时从这里取
+     * @param manifests 会话文件清单
      */
+    @Autowired
     public WorkspaceDownloadAppService(WorkspaceFileTool files, TrialAccess access,
-                                       WorkspaceSandboxFacade facade) {
+                                       WorkspaceSandboxFacade facade, WorkspaceManifestRepository manifests) {
         this.files = files;
         this.access = access;
         this.facade = facade;
+        this.manifests = manifests;
+    }
+
+    /**
+     * 兼容旧装配：只支持按文件名下载，不提供冲突候选下载。
+     *
+     * @param files  沙箱解析与文件系统访问
+     * @param access 会话归属校验
+     * @param facade 当前运行沙箱根解析
+     */
+    public WorkspaceDownloadAppService(WorkspaceFileTool files, TrialAccess access,
+                                       WorkspaceSandboxFacade facade) {
+        this(files, access, facade, null);
     }
 
     /**
@@ -89,6 +110,42 @@ public class WorkspaceDownloadAppService {
             throw new BizException(ErrorCode.INTERNAL, "文件暂时不可读，请稍后重试。");
         }
         return new Downloadable(path, baseName(fileName));
+    }
+
+    /**
+     * 按清单主键下载一份冲突候选。归属先校验，再按清单里的存储位置解析；
+     * 旁路副本名（{@code .ah-conflict/...}）只在服务端出现，不交给前端拼路径。
+     *
+     * @param sessionId 工作台会话主键，或画布调试的运行主键
+     * @param entryId   清单主键
+     * @return 已校验的文件描述
+     * @throws BizException 会话 / 运行不属于当前用户、候选已被替代或文件不存在
+     */
+    public Downloadable resolveEntry(Long sessionId, Long entryId) {
+        if (manifests == null) {
+            throw new BizException(ErrorCode.BAD_REQUEST, "当前环境不支持按候选下载。");
+        }
+        access.requireWorkspace(sessionId);
+        WorkspaceManifestEntry entry = manifests.findById(entryId)
+                .orElseThrow(() -> new BizException(ErrorCode.NOT_FOUND, "文件不存在，可能已被清理。"));
+        // 清单主键不能跨会话使用：必须仍属于本次鉴权的会话长期根
+        String raw = "trial-" + sessionId;
+        if (!raw.equals(entry.getSessionKey())) {
+            throw new BizException(ErrorCode.FORBIDDEN, "不能下载其他会话的产物");
+        }
+        if (entry.getStatus() == WorkspaceManifestEntry.Status.SUPERSEDED) {
+            throw new BizException(ErrorCode.NOT_FOUND, "这份版本已被替代，请刷新后查看最新候选。");
+        }
+        Path path;
+        try {
+            path = facade.resolveStoredPath(raw, entry.getStoragePath());
+        } catch (WorkspaceAccessException ex) {
+            throw new BizException(ErrorCode.BAD_REQUEST, ex.getMessage());
+        }
+        if (!Files.isRegularFile(path) || !Files.isReadable(path)) {
+            throw new BizException(ErrorCode.NOT_FOUND, "文件不存在，可能已被清理或尚未生成。");
+        }
+        return new Downloadable(path, baseName(entry.getLogicalPath()));
     }
 
     /**

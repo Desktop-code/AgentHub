@@ -5,6 +5,7 @@ import com.agenthub.runtime.domain.service.sandbox.SandboxMode;
 import com.agenthub.runtime.domain.service.sandbox.SandboxRuntime;
 import com.agenthub.runtime.domain.service.sandbox.WorkspaceExecResult;
 import com.agenthub.runtime.domain.service.sandbox.WorkspaceFileEntry;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceRenameAliases;
 import com.agenthub.runtime.domain.service.sandbox.WorkspaceRunGuard;
 import com.agenthub.runtime.domain.service.sandbox.WorkspaceSandboxFacade;
 import com.agenthub.runtime.domain.service.sandbox.WorkspaceScope;
@@ -46,6 +47,7 @@ public class DefaultWorkspaceSandboxFacade implements WorkspaceSandboxFacade {
     private final SandboxRuntime runtime;
     private final SandboxProperties properties;
     private final WorkspaceLimitsProperties limits;
+    private final WorkspaceRenameAliases renameAliases;
 
     /**
      * 兼容旧调用（测试与少量手工装配）：配额使用默认值。
@@ -70,16 +72,35 @@ public class DefaultWorkspaceSandboxFacade implements WorkspaceSandboxFacade {
      * @param properties 模式配置
      * @param limits     单文件 / 单沙箱配额
      */
-    @Autowired
     public DefaultWorkspaceSandboxFacade(WorkspaceSandbox sandbox, DirectorySandboxBackend directory,
                                          ContainerSandboxBackend container, SandboxRuntime runtime,
                                          SandboxProperties properties, WorkspaceLimitsProperties limits) {
+        this(sandbox, directory, container, runtime, properties, limits, WorkspaceRenameAliases.NONE);
+    }
+
+    /**
+     * 生产装配：多一个「旧短名落点改写」证据源，工具写入的直接落点与上交一致。
+     *
+     * @param sandbox       现有路径校验与宿主工作区根
+     * @param directory     目录后端
+     * @param container     容器后端；纯目录测试可为空
+     * @param runtime       运行态（当前模式、降级、会话标记）
+     * @param properties    模式配置
+     * @param limits        单文件 / 单沙箱配额
+     * @param renameAliases 已各自更名文件的落点改写；空按不改写处理
+     */
+    @Autowired
+    public DefaultWorkspaceSandboxFacade(WorkspaceSandbox sandbox, DirectorySandboxBackend directory,
+                                         ContainerSandboxBackend container, SandboxRuntime runtime,
+                                         SandboxProperties properties, WorkspaceLimitsProperties limits,
+                                         WorkspaceRenameAliases renameAliases) {
         this.sandbox = sandbox;
         this.directory = directory;
         this.container = container;
         this.runtime = runtime;
         this.properties = properties;
         this.limits = limits == null ? new WorkspaceLimitsProperties() : limits;
+        this.renameAliases = renameAliases == null ? WorkspaceRenameAliases.NONE : renameAliases;
     }
 
     /**
@@ -89,10 +110,22 @@ public class DefaultWorkspaceSandboxFacade implements WorkspaceSandboxFacade {
      * @return 永远走目录后端的门面
      */
     public static WorkspaceSandboxFacade directoryOnly(WorkspaceSandbox sandbox) {
+        return directoryOnly(sandbox, WorkspaceRenameAliases.NONE);
+    }
+
+    /**
+     * 纯目录门面工厂，带旧短名落点改写，供不启动 Spring 的单测覆盖工具侧路径。
+     *
+     * @param sandbox       已配置好的路径校验器
+     * @param renameAliases 落点改写证据源；空按不改写处理
+     * @return 永远走目录后端的门面
+     */
+    public static WorkspaceSandboxFacade directoryOnly(WorkspaceSandbox sandbox,
+                                                       WorkspaceRenameAliases renameAliases) {
         SandboxProperties props = new SandboxProperties();
         props.setMode(SandboxProperties.MODE_DIRECTORY);
         return new DefaultWorkspaceSandboxFacade(sandbox, new DirectorySandboxBackend(), null,
-                SandboxRuntime.directoryOnly(), props);
+                SandboxRuntime.directoryOnly(), props, new WorkspaceLimitsProperties(), renameAliases);
     }
 
     @Override
@@ -137,7 +170,8 @@ public class DefaultWorkspaceSandboxFacade implements WorkspaceSandboxFacade {
     public WorkspaceWriteResult write(String rawSessionId, String fileName, byte[] content,
                                       WorkspaceWriteMode mode, long maxBytes) {
         requireWritable(rawSessionId);
-        Target target = target(rawSessionId, fileName);
+        // 工具写入直接落到正式文件：返回的相对路径也就是模型看到的那份正式名
+        Target target = fileTarget(rawSessionId, fileName, true);
         byte[] body = content == null ? new byte[0] : content;
         // 单文件、单沙箱两道配额都在门面一次做完，工具与播种 / 上传入口不再各自硬编码
         enforceQuota(target, body.length, mode, maxBytes);
@@ -148,7 +182,7 @@ public class DefaultWorkspaceSandboxFacade implements WorkspaceSandboxFacade {
 
     @Override
     public byte[] read(String rawSessionId, String fileName, long maxBytes) {
-        Target target = target(rawSessionId, fileName);
+        Target target = fileTarget(rawSessionId, fileName, true);
         return call(target, "read",
                 backend -> backend.read(target.sessionKey, target.root, target.relative, maxBytes),
                 backend -> backend.read(target.sessionKey, target.root, target.relative, maxBytes));
@@ -156,7 +190,7 @@ public class DefaultWorkspaceSandboxFacade implements WorkspaceSandboxFacade {
 
     @Override
     public boolean exists(String rawSessionId, String fileName) {
-        Target target = target(rawSessionId, fileName);
+        Target target = fileTarget(rawSessionId, fileName, true);
         return call(target, "exists",
                 backend -> backend.exists(target.sessionKey, target.root, target.relative),
                 backend -> backend.exists(target.sessionKey, target.root, target.relative));
@@ -223,7 +257,7 @@ public class DefaultWorkspaceSandboxFacade implements WorkspaceSandboxFacade {
 
     @Override
     public Path resolveHostPath(String rawSessionId, String fileName) {
-        return target(rawSessionId, fileName).hostPath;
+        return fileTarget(rawSessionId, fileName, false).hostPath;
     }
 
     @Override
@@ -241,7 +275,35 @@ public class DefaultWorkspaceSandboxFacade implements WorkspaceSandboxFacade {
 
     @Override
     public Path resolveInsideSandbox(String rawSessionId, String fileName) {
-        return target(rawSessionId, fileName).hostPath;
+        return fileTarget(rawSessionId, fileName, false).hostPath;
+    }
+
+    /**
+     * 本次调用实际落到的相对路径；工具据此如实告诉模型正式文件名。
+     *
+     * <p>只做路径解析与证据查询，不触发配额、不搬文件；解析异常时退回入参，
+     * 由真正的读写调用给出可读失败文案。
+     */
+    @Override
+    public String actualPath(String rawSessionId, String fileName) {
+        if (fileName == null || fileName.isBlank() || !sandbox.available()) {
+            return WorkspaceSandboxFacade.super.actualPath(rawSessionId, fileName);
+        }
+        try {
+            return fileTarget(rawSessionId, fileName, true).relative;
+        } catch (RuntimeException ex) {
+            return WorkspaceSandboxFacade.super.actualPath(rawSessionId, fileName);
+        }
+    }
+
+    @Override
+    public Path resolveStoredPath(String rawSessionId, String storagePath) {
+        if (!sandbox.available()) {
+            throw new WorkspaceAccessException("工作区尚未配置可用目录，无法读写文件。");
+        }
+        // 存储位置只可能落在会话长期根：冲突副本、历史版本都不在运行临时目录里
+        Path root = sandbox.longTermSessionRoot(rawSessionId);
+        return sandbox.resolveStored(root, storagePath);
     }
 
     /**
@@ -421,9 +483,10 @@ public class DefaultWorkspaceSandboxFacade implements WorkspaceSandboxFacade {
      *
      * @param rawSessionId 原始 sessionId
      * @param fileName     相对文件名；空串按非法参数拒绝，避免把目录本身当文件读写
+     * @param applyAliases 是否按「已各自更名」证据改写落点；只对工具读写生效，平台内部解析不动
      * @return 已校验目标
      */
-    private Target target(String rawSessionId, String fileName) {
+    private Target fileTarget(String rawSessionId, String fileName, boolean applyAliases) {
         if (!sandbox.available()) {
             throw new WorkspaceAccessException("工作区尚未配置可用目录，无法读写文件。");
         }
@@ -431,11 +494,48 @@ public class DefaultWorkspaceSandboxFacade implements WorkspaceSandboxFacade {
             throw new WorkspaceAccessException("文件名不能为空。");
         }
         String key = sandbox.sessionKey(rawSessionId);
+        String modeKey = sandbox.baseSessionKey(rawSessionId);
         Path root = sandbox.sessionRoot(rawSessionId);
         Path host = sandbox.resolveInside(root, fileName);
         sandbox.rejectExecutable(host.getFileName().toString());
-        return new Target(key, sandbox.baseSessionKey(rawSessionId), root, host,
-                WorkspaceSandbox.relativeOf(root, host));
+        String relative = WorkspaceSandbox.relativeOf(root, host);
+        if (applyAliases) {
+            // 写手仍写旧短名时改落到他那份正式文件：工具看到的路径、实际写入、后续上交同一口径
+            String actual = aliasOf(rawSessionId, modeKey, relative);
+            if (actual != null && !actual.equals(relative)) {
+                host = sandbox.resolveInside(root, actual);
+                sandbox.rejectExecutable(host.getFileName().toString());
+                relative = WorkspaceSandbox.relativeOf(root, host);
+            }
+        }
+        return new Target(key, modeKey, root, host, relative);
+    }
+
+    /**
+     * 按写手成员键查旧短名的实际落点。
+     *
+     * <p>成员键从作用域编码里取，模型不可见、不可改；本层没有成员键时沿父链向上找
+     * （内层运行沿用所属线路的成员）。对不上成员、或没有更名证据时返回 {@code null}，
+     * 调用方沿用原路径，交给新文件 / 冲突的既有规则。
+     *
+     * @param rawSessionId 原始 sessionId
+     * @param sessionKey   去掉作用域摘要的会话键，与清单同一口径
+     * @param relative     原相对会话根路径
+     * @return 改写后的相对路径；不需要改写时 null
+     */
+    private String aliasOf(String rawSessionId, String sessionKey, String relative) {
+        WorkspaceScopeCodec.Decoded decoded = WorkspaceScopeCodec.decode(rawSessionId);
+        if (decoded.chain().isEmpty()) {
+            return null;
+        }
+        WorkspaceScope scope = new WorkspaceScope(decoded.base(), sessionKey, decoded.chain());
+        WorkspaceScope.Segment writer = scope.writerSegment().orElse(null);
+        if (writer == null) {
+            return null;
+        }
+        WorkspaceRenameAliases.Landing landing =
+                renameAliases.landing(sessionKey, writer.runCode(), writer.memberKey(), relative);
+        return landing == null ? null : landing.path();
     }
 
     /**

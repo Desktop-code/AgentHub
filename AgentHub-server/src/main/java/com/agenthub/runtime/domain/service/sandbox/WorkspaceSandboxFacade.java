@@ -170,4 +170,39 @@ public interface WorkspaceSandboxFacade {
      * @throws WorkspaceAccessException 会话缺失或路径越界
      */
     Path resolveInsideSandbox(String rawSessionId, String fileName);
+
+    /**
+     * 解析平台内部存储位置（含 {@code .ah-conflict} 冲突副本），供冲突裁决与候选下载使用。
+     *
+     * <p>只给已鉴权的平台服务使用，不向模型或前端透出；仍走同一套 {@code ..}、绝对路径
+     * 与 canonicalPath 前缀校验，只是放行平台保留区。
+     *
+     * @param rawSessionId 原始 sessionId（作用域会被忽略，只看会话长期根）
+     * @param storagePath  清单里的相对存储位置
+     * @return 已校验的宿主路径
+     * @throws WorkspaceAccessException 工作区不可用、路径越界
+     */
+    Path resolveStoredPath(String rawSessionId, String storagePath);
+
+    /**
+     * 本次调用真正落到的相对路径。
+     *
+     * <p>用于把「用户已选各自更名、写手仍写旧短名」的写入如实告诉模型：工具返回的路径
+     * 必须是他那份正式文件，而不是他以为的旧短名。默认实现不改写，返回去掉虚拟前缀的入参；
+     * 目录 / 容器门面会按会话与写手成员键再解析一次。
+     *
+     * @param rawSessionId 原始 sessionId（可带作用域编码）
+     * @param fileName     相对文件名，可带 {@code /workspace/} 前缀
+     * @return 相对会话根的实际路径（{@code /} 分隔，不含虚拟前缀）
+     */
+    default String actualPath(String rawSessionId, String fileName) {
+        String value = fileName == null ? "" : fileName.trim().replace('\\', '/');
+        if (value.startsWith("/workspace/")) {
+            return value.substring("/workspace/".length());
+        }
+        if (value.startsWith("workspace/")) {
+            return value.substring("workspace/".length());
+        }
+        return value.startsWith("/") ? value.substring(1) : value;
+    }
 }

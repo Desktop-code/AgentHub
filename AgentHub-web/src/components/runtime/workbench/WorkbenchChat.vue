@@ -267,9 +267,25 @@
  * 右栏无顶栏：方案名 / 线路下拉已收掉；手动指定改走输入框 @（同 PUT 换线语义）。
  * 执行明细仅悬浮；当前线路由输入区徽标承担，聊天流不再重复一行「当前：xxx」。
  */
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, provide, ref, watch } from 'vue'
 import { Expand, Plus, MoreFilled } from '@element-plus/icons-vue'
+import {
+  listWorkspaceConflicts,
+  listWorkspaceRenames,
+  renameWorkspaceConflicts,
+  resolveWorkspaceConflict,
+  type WorkspaceConflictGroupView,
+  type WorkspaceConflictRenameView
+} from '@/api/runtime'
 import ChatPanel from '@/components/runtime/ChatPanel.vue'
+import {
+  WORKSPACE_CONFLICT_KEY,
+  conflictGroupsOf,
+  conflictRenamesOf,
+  conflictSignatureOf,
+  workspaceConflictReceiptOf,
+  type WorkspaceConflictReceipts
+} from '@/components/runtime/workspaceConflictContext'
 import ChatRenderBoundary from '@/components/runtime/workbench/ChatRenderBoundary.vue'
 import RouterExecutionCard from '@/components/runtime/RouterExecutionCard.vue'
 import InspectCompactCard from '@/components/runtime/workbench/InspectCompactCard.vue'
@@ -373,6 +389,185 @@ const {
   sessionSubtitle,
   sessionTooltip
 } = useWorkbenchChat(pageActive)
+
+/** 当前会话未解除的同名冲突组；由产物卡消费，不新开冲突页。 */
+const conflictGroups = ref<WorkspaceConflictGroupView[]>([])
+/** 已「各自更名」的文件映射：产物行据此把旧短名刷新成新正式名。 */
+const conflictRenames = ref<WorkspaceConflictRenameView[]>([])
+/**
+ * 改名映射的按轮快照：作出改名选择的那一轮 → 当时的映射。
+ *
+ * <p>旧短名在后续轮次重新落盘后，接口不再返回旧映射；快照让作出选择的那一轮
+ * 仍显示正式名，而新轮次的产物行不会套用上一轮的改名。
+ */
+const conflictRoundRenames = ref<Record<string, WorkspaceConflictRenameView[]>>({})
+/** 指定正本请求进行中，卡片按钮防连点。 */
+const conflictResolving = ref(false)
+/** 已选结果回执：冲突组签名 → 回执（含作出选择的轮次）；选完后选项卡就地收成这一行。 */
+const conflictReceipts = ref<WorkspaceConflictReceipts>({})
+/** 冲突列表请求令牌：切会话 / 连点刷新时，旧响应不得回写到新会话 */
+let conflictToken = 0
+
+/**
+ * 当前会话是否已经有可查工作区的真实主键。
+ *
+ * <p>草稿只在内存里记 {@link TEMP_SESSION_ID}（-1），首条消息才落库；
+ * 后端 `TrialAccess.requireWorkspace` 对 -1 会回「会话不存在」。
+ * 这类会话按「没有冲突」处理，绝不能拿它去请求工作区接口，
+ * 更不能让那句业务错误写进页顶错误条。
+ *
+ * @return true 表示可以查询工作区冲突
+ */
+function canLoadWorkspaceConflicts(id: number | undefined): id is number {
+  return typeof id === 'number' && Number.isFinite(id) && id > 0 && !isTempSession(session.value)
+}
+
+/**
+ * 拉取当前会话冲突组。
+ *
+ * <p>冲突列表是辅助信息：失败时清空不弹错，不阻塞对话与下载主路径。
+ * 返回值是 axios 响应，真正的冲突组在 `data.data`（后端统一 Result 包）；
+ * 这一层拆不开时按空表处理，绝不让整包 Result 流进产物卡。
+ */
+async function loadWorkspaceConflicts() {
+  const token = ++conflictToken
+  const id = session.value?.id
+  if (!canLoadWorkspaceConflicts(id) || !pageActive.value) {
+    conflictGroups.value = []
+    conflictRenames.value = []
+    return
+  }
+  // 两组辅助信息分开静默取：改名映射失败不能把已经在显示的另一组一起清掉
+  try {
+    const { data } = await listWorkspaceConflicts(id, true)
+    // 期间切了会话或又发了一次刷新：这次响应作废，不能污染当前会话的产物行
+    if (token !== conflictToken) {
+      return
+    }
+    conflictGroups.value = conflictGroupsOf(data?.data)
+  } catch {
+    // 未就绪 / 多实例读不到 / 权限外：产物行照常展示，只是不带冲突标记
+    if (token === conflictToken) {
+      conflictGroups.value = []
+    }
+  }
+  if (token !== conflictToken) {
+    return
+  }
+  try {
+    const { data } = await listWorkspaceRenames(id, true)
+    if (token === conflictToken) {
+      // 历史产物行据此刷新展示名；取不到就保持当时的短名，不影响行本身
+      conflictRenames.value = conflictRenamesOf(data?.data)
+    }
+  } catch {
+    if (token === conflictToken) {
+      conflictRenames.value = []
+    }
+  }
+}
+
+/**
+ * 指定冲突候选为正本，再刷新冲突列表。
+ *
+ * @param group       冲突组（取展示路径与签名）
+ * @param candidateId 候选项清单主键
+ * @param receipt     选完后展示的回执文案
+ * @param turnKey     作出选择的那一轮助手消息 key；回执据此留在原轮
+ */
+async function applyWorkspaceConflict(
+  group: WorkspaceConflictGroupView,
+  candidateId: number,
+  receipt: string,
+  turnKey: string
+) {
+  const id = session.value?.id
+  if (!canLoadWorkspaceConflicts(id) || conflictResolving.value) {
+    return
+  }
+  conflictResolving.value = true
+  try {
+    const { data } = await resolveWorkspaceConflict(id, group.logicalPath, candidateId)
+    // 后端已把同一份回执写进会话正本；这里只用它即时收起选项卡，不再手拼文案
+    const applied = workspaceConflictReceiptOf(data?.data, id)
+    const signature = applied?.signature || conflictSignatureOf(group)
+    conflictReceipts.value = {
+      ...conflictReceipts.value,
+      [signature]: { path: group.logicalPath, text: applied?.receipt || receipt, turnKey }
+    }
+    await loadWorkspaceConflicts()
+  } finally {
+    conflictResolving.value = false
+  }
+}
+
+/**
+ * 两份都保留、分别改名，再刷新冲突列表。
+ *
+ * @param group   冲突组（取展示路径与签名）
+ * @param receipt 选完后展示的回执文案
+ * @param turnKey 作出选择的那一轮助手消息 key；回执与改名快照都锚在这一轮
+ */
+async function applyWorkspaceKeepBoth(
+  group: WorkspaceConflictGroupView,
+  receipt: string,
+  turnKey: string
+) {
+  const id = session.value?.id
+  if (!canLoadWorkspaceConflicts(id) || conflictResolving.value) {
+    return
+  }
+  conflictResolving.value = true
+  try {
+    const { data } = await renameWorkspaceConflicts(id, group.logicalPath)
+    // 真正落盘的新名以接口返回为准：撞名追加版本号时，点击前预演的名字会与磁盘不一致
+    const applied = workspaceConflictReceiptOf(data?.data, id)
+    const signature = applied?.signature || conflictSignatureOf(group)
+    conflictReceipts.value = {
+      ...conflictReceipts.value,
+      [signature]: { path: group.logicalPath, text: applied?.receipt || receipt, turnKey }
+    }
+    /*
+     * 当轮改名快照也以接口返回为准；旧短名在后续轮次重新落盘后「当前改名」接口会清空，
+     * 刷新 / 回放时再由会话正本里的同一份映射接管。
+     */
+    const appliedRenames = applied?.renames || []
+    await loadWorkspaceConflicts()
+    const snapshot = appliedRenames.length ? appliedRenames : conflictRenamesOf(conflictRenames.value)
+    if (snapshot.length) {
+      conflictRoundRenames.value = { ...conflictRoundRenames.value, [turnKey]: snapshot }
+    }
+  } finally {
+    conflictResolving.value = false
+  }
+}
+
+// 会话切换、首屏历史加载完、本轮结束或页签回到前台时刷新；冲突只在收口后才能出现
+watch(
+  [() => session.value?.id, () => threadLoading.value, () => sending.value, pageActive],
+  ([currentId], [previousId]) => {
+    // 换了会话：上一会话的回执、改名映射与按轮快照不能落到新会话
+    if (currentId !== previousId) {
+      conflictReceipts.value = {}
+      conflictRenames.value = []
+      conflictRoundRenames.value = {}
+    }
+    if (!threadLoading.value && !sending.value) {
+      void loadWorkspaceConflicts()
+    }
+  },
+  { immediate: true }
+)
+
+provide(WORKSPACE_CONFLICT_KEY, {
+  groups: conflictGroups,
+  renames: conflictRenames,
+  roundRenames: conflictRoundRenames,
+  resolving: conflictResolving,
+  receipts: conflictReceipts,
+  resolve: applyWorkspaceConflict,
+  keepBoth: applyWorkspaceKeepBoth
+})
 
 const detailOpen = ref(false)
 /**

@@ -11,6 +11,7 @@ import com.agenthub.runtime.domain.service.sandbox.WorkspaceWriteMode;
 import com.agenthub.runtime.infra.agentscope.builtin.WorkspaceSandbox;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
@@ -47,14 +48,49 @@ public class WorkspaceSeedService {
 
     private final WorkspaceSandboxFacade facade;
     private final WorkspaceManifestRepository manifests;
+    private final WorkspaceMemberNames memberNames;
+    private final WorkspaceRenameAliasResolver renameAliases;
 
     /**
-     * @param facade    工作区门面（路径校验、限额、目录/容器后端）
+     * Spring 装配：显示名用于识别「各自更名」后的正式文件，让下一轮仍能被旧短名命中；
+     * 同一份证据还用于按成员身份只把本人那份正式文件交给对应写手。
+     *
+     * @param facade       工作区门面（路径校验、限额、目录/容器后端）
+     * @param manifests    会话文件清单仓储
+     * @param memberNames  成员显示名解析，只用于把新文件名反推回原短名
+     * @param renameAliases 更名证据；按成员键区分两个人各自的正式文件
+     */
+    @Autowired
+    public WorkspaceSeedService(WorkspaceSandboxFacade facade, WorkspaceManifestRepository manifests,
+                                WorkspaceMemberNames memberNames, WorkspaceRenameAliasResolver renameAliases) {
+        this.facade = facade;
+        this.manifests = manifests;
+        this.memberNames = memberNames == null ? WorkspaceMemberNames.NONE : memberNames;
+        this.renameAliases = renameAliases == null
+                ? new WorkspaceRenameAliasResolver(manifests, this.memberNames) : renameAliases;
+    }
+
+    /**
+     * 兼容旧装配：不解析成员显示名，仅按新文件名本身命中。仅供不连数据库的旧单测构造。
+     *
+     * @param facade    工作区门面
      * @param manifests 会话文件清单仓储
      */
     public WorkspaceSeedService(WorkspaceSandboxFacade facade, WorkspaceManifestRepository manifests) {
-        this.facade = facade;
-        this.manifests = manifests;
+        this(facade, manifests, WorkspaceMemberNames.NONE);
+    }
+
+    /**
+     * 兼容旧装配：带显示名，更名证据按同一份清单与显示名自建。
+     *
+     * @param facade      工作区门面
+     * @param manifests   会话文件清单仓储
+     * @param memberNames 成员显示名解析
+     */
+    public WorkspaceSeedService(WorkspaceSandboxFacade facade, WorkspaceManifestRepository manifests,
+                                WorkspaceMemberNames memberNames) {
+        this(facade, manifests, memberNames,
+                new WorkspaceRenameAliasResolver(manifests, memberNames));
     }
 
     /**
@@ -85,6 +121,8 @@ public class WorkspaceSeedService {
 
         Map<String, String> baseline = new LinkedHashMap<>();
         List<WorkspaceManifestEntry> active = manifests.activeBySession(scope.sessionKey());
+        // 冲突路径不得当成唯一正本播种；这里只记日志，真正的过滤在 activeBySession 已排除 CONFLICT
+        warnConflicts(scope.sessionKey(), hints);
         Set<String> selected = selectByHints(active, hints);
         // 以同一次成功产出的文件集为单位：选中一个 html，就把同一来源的配套 css/js/资源一起拷
         Set<String> bundles = new LinkedHashSet<>();
@@ -143,20 +181,23 @@ public class WorkspaceSeedService {
         if (lane == null || lane.chain().isEmpty() || lane.laneIndex() <= 0) {
             return;
         }
+        // 冲突路径在这条线路上也不能冒充唯一正本：清单播种与父级扫描都按它过滤
+        Set<String> conflictKeys = conflictKeys(lane.sessionKey());
+        warnConflicts(lane.sessionKey(), hints);
         try {
-            seedLaneInputs(lane, hints);
+            seedLaneInputs(lane, hints, conflictKeys);
         } catch (RuntimeException ex) {
             // 播种失败不能让运行直接挂掉：成员照常上场，缺少输入时由它显式说明
             log.warn("[Agent][workspace] 线路播种失败 lane={} cause={}",
                     lane.chainKey(), brief(ex.getMessage()));
         }
-        copyUpstream(lane, upstream);
+        copyUpstream(lane, upstream, conflictKeys);
     }
 
     /**
      * 线路输入播种：来源是会话清单（已成功交付的文件）与父级运行已播种的输入。
      */
-    private void seedLaneInputs(WorkspaceScope lane, String hints) {
+    private void seedLaneInputs(WorkspaceScope lane, String hints, Set<String> conflictKeys) {
         if (WorkspaceRunJournal.seeded(lane) || hints == null || hints.isBlank()) {
             return;
         }
@@ -169,12 +210,20 @@ public class WorkspaceSeedService {
         Path longTerm = facade.longTermSessionRoot(raw);
         Map<String, String> baseline = new LinkedHashMap<>();
         List<WorkspaceManifestEntry> active = manifests.activeBySession(lane.sessionKey());
+        // 已各自更名：只把本人那份正式文件交给这位写手，别把另一位写手的正式文件也灌进来
+        Map<String, String> owners = renamedOwners(lane.sessionKey());
+        String writer = lane.memberKey();
         Set<String> selected = selectByHints(active, hints);
         Set<String> bundles = new LinkedHashSet<>();
         for (WorkspaceManifestEntry entry : active) {
-            if (selected.contains(entry.getLogicalPath())) {
-                bundles.add(bundleKey(entry));
+            if (!selected.contains(entry.getLogicalPath())) {
+                continue;
             }
+            // 别人那份正式文件不属于本写手的输入：命中旧短名也不能拷进来
+            if (ownedByOther(owners, writer, entry.getLogicalPath())) {
+                continue;
+            }
+            bundles.add(bundleKey(entry));
         }
         for (WorkspaceManifestEntry entry : active) {
             if (!bundles.contains(bundleKey(entry))) {
@@ -191,7 +240,7 @@ public class WorkspaceSeedService {
                         entry.getLogicalPath(), brief(ex.getMessage()));
             }
         }
-        copyParentInputs(lane, hints, baseline);
+        copyParentInputs(lane, hints, baseline, conflictKeys, owners, writer);
         WorkspaceRunJournal.baseline(lane, baseline);
         WorkspaceRunJournal.markSeeded(lane);
     }
@@ -211,8 +260,12 @@ public class WorkspaceSeedService {
     /**
      * 父级运行在同一轮开始处已播种的输入（用户附件等）里，把线路提示词点名的拷进来。
      * 只扫父级根的第一层文件，不进入 .run 兄弟目录，也不跨线路。
+     *
+     * <p>父级根上可能有两位写手各自的正式文件（已各自更名）；这里按成员键只拷本人那份，
+     * 不能因为提示词还写着旧短名就把别人的正式文件也拷进来。
      */
-    private void copyParentInputs(WorkspaceScope lane, String hints, Map<String, String> baseline) {
+    private void copyParentInputs(WorkspaceScope lane, String hints, Map<String, String> baseline,
+                                  Set<String> conflictKeys, Map<String, String> owners, String writer) {
         Path parent;
         try {
             parent = facade.sandboxRoot(lane.parent().scopedSessionId());
@@ -232,6 +285,15 @@ public class WorkspaceSeedService {
                 String logical = slash(relative);
                 // 提示词没点名的输入不拷；已由清单播种过的同路径也不重复写
                 if (!mentions(hints, logical) || baseline.containsKey(logical)) {
+                    continue;
+                }
+                // 冲突路径在解除前不能从父级物理文件里挑一份当唯一正本
+                if (conflictKeys.contains(nameKey(logical))) {
+                    log.info("[Agent][workspace] 冲突路径不继承未解除的父级副本 path={}", logical);
+                    continue;
+                }
+                // 父级根上另一位写手的正式文件不是本写手的输入
+                if (ownedByOther(owners, writer, logical)) {
                     continue;
                 }
                 try {
@@ -254,7 +316,7 @@ public class WorkspaceSeedService {
      * @param lane     下游线路
      * @param upstream 直接依赖的上游线路；可空
      */
-    private void copyUpstream(WorkspaceScope lane, List<WorkspaceScope> upstream) {
+    private void copyUpstream(WorkspaceScope lane, List<WorkspaceScope> upstream, Set<String> conflictKeys) {
         if (upstream == null || upstream.isEmpty()) {
             return;
         }
@@ -263,14 +325,14 @@ public class WorkspaceSeedService {
                     || source.chainKey().equals(lane.chainKey())) {
                 continue;
             }
-            copyLaneFiles(source, lane);
+            copyLaneFiles(source, lane, conflictKeys);
         }
     }
 
     /**
      * 单向拷贝一个上游线路沙箱里的普通文件；路径已由门面校验，越界与保留区在这里再挡一道。
      */
-    private void copyLaneFiles(WorkspaceScope source, WorkspaceScope target) {
+    private void copyLaneFiles(WorkspaceScope source, WorkspaceScope target, Set<String> conflictKeys) {
         List<WorkspaceFileEntry> entries;
         try {
             entries = facade.list(source.scopedSessionId(), 6, 200);
@@ -281,6 +343,10 @@ public class WorkspaceSeedService {
         for (WorkspaceFileEntry entry : entries) {
             String logical = entry.relativePath();
             if (logical == null || logical.isBlank() || logical.startsWith("/") || logical.contains("..")) {
+                continue;
+            }
+            // 会话里该路径仍冲突：上游这一份也不能被下游当成唯一正本
+            if (conflictKeys.contains(nameKey(logical))) {
                 continue;
             }
             try {
@@ -300,6 +366,76 @@ public class WorkspaceSeedService {
                         logical, brief(ex.getMessage()));
             }
         }
+    }
+
+    /**
+     * 当前处于冲突的逻辑路径集合（大小写不敏感）。播种与上游拷贝都按它拦截。
+     */
+    private Set<String> conflictKeys(String sessionKey) {
+        Set<String> keys = new LinkedHashSet<>();
+        for (WorkspaceManifestEntry entry : manifests.conflictsBySession(sessionKey)) {
+            keys.add(nameKey(entry.getLogicalPath()));
+        }
+        return keys;
+    }
+
+    /**
+     * 本会话「已各自更名」的正式文件归属：正式文件路径 → 该写手的成员键。
+     *
+     * <p>只收能反推出旧短名、且旧短名已被腾空的行（与历史产物行展示名同一份证据）。
+     * 成员键为空的行不进表：对不上写手时按普通输入处理，不能凭空认领。
+     */
+    private Map<String, String> renamedOwners(String sessionKey) {
+        Map<String, String> owners = new LinkedHashMap<>();
+        for (WorkspaceConflictService.ResolvedRename rename : renameAliases.renames(sessionKey)) {
+            String member = rename.memberKey() == null ? "" : rename.memberKey().trim();
+            if (!member.isEmpty() && rename.toPath() != null && !rename.toPath().isBlank()) {
+                owners.put(nameKey(rename.toPath()), member);
+            }
+        }
+        return owners;
+    }
+
+    /**
+     * 这份正式文件是不是另一位写手的：是则本写手不该把它当输入。
+     *
+     * <p>本写手成员键为空（单 Agent / 没有成员身份的运行）时不拦：那些运行没有「各自更名」，
+     * 按原口径把命中的文件都播进去。
+     *
+     * @param owners     正式文件路径 → 归属成员键
+     * @param writer     本线路成员键
+     * @param logicalPath 候选文件逻辑路径
+     * @return true 表示属于别人、应跳过
+     */
+    private static boolean ownedByOther(Map<String, String> owners, String writer, String logicalPath) {
+        String member = writer == null ? "" : writer.trim();
+        if (member.isEmpty() || owners.isEmpty()) {
+            return false;
+        }
+        String owner = owners.get(nameKey(logicalPath));
+        return owner != null && !owner.equals(member);
+    }
+
+    /**
+     * 提示词点名了冲突路径时留一条可排查日志；不把候选内容悄悄塞给模型。
+     */
+    private void warnConflicts(String sessionKey, String hints) {
+        if (hints == null || hints.isBlank()) {
+            return;
+        }
+        for (WorkspaceManifestEntry entry : manifests.conflictsBySession(sessionKey)) {
+            String path = entry.getLogicalPath();
+            if (mentions(hints, path) || mentions(hints, fileNameOf(path))) {
+                log.info("[Agent][workspace] 冲突未解除，跳过该路径播种 path={}", path);
+            }
+        }
+    }
+
+    /**
+     * 逻辑路径大小写归一；与清单库列的 CI 排序保持同一口径。
+     */
+    private static String nameKey(String logicalPath) {
+        return logicalPath == null ? "" : logicalPath.replace('\\', '/').toLowerCase(Locale.ROOT);
     }
 
     /**
@@ -353,18 +489,54 @@ public class WorkspaceSeedService {
 
     /**
      * 只选中提示词里点名的文件；对不上就不拷，避免把无关文件静默灌进每条线。
+     *
+     * <p>「各自更名」之后清单里只剩新文件名，而下一轮的提示词 / 会话前文往往还写着
+     * 原短名。这里按同一套显示名规则把新名反推回原短名，让两个正式文件仍能被命中；
+     * 不会重新播种已腾空的旧短名，因为清单里根本没有那一行。
      */
-    private static Set<String> selectByHints(List<WorkspaceManifestEntry> active, String hints) {
+    private Set<String> selectByHints(List<WorkspaceManifestEntry> active, String hints) {
         Set<String> selected = new LinkedHashSet<>();
         if (hints == null || hints.isBlank()) {
             return selected;
         }
+        // 同一次选择里同一成员只解析一次显示名，避免逐行重复查方案候选
+        Map<String, String> nameCache = new HashMap<>();
         for (WorkspaceManifestEntry entry : active) {
-            if (mentions(hints, entry.getLogicalPath()) || mentions(hints, fileNameOf(entry.getLogicalPath()))) {
+            if (mentionsEntry(entry, hints, nameCache)) {
                 selected.add(entry.getLogicalPath());
             }
         }
         return selected;
+    }
+
+    /**
+     * 逻辑路径、末段文件名或「各自更名」前的原短名被提示词命中。
+     *
+     * @param entry     清单行
+     * @param hints     用户原话 + 成员任务等命中文本
+     * @param nameCache 本次选择内的显示名缓存
+     * @return true 表示这一份与提示词有关
+     */
+    private boolean mentionsEntry(WorkspaceManifestEntry entry, String hints, Map<String, String> nameCache) {
+        String path = entry.getLogicalPath();
+        if (mentions(hints, path) || mentions(hints, fileNameOf(path))) {
+            return true;
+        }
+        String displayName = nameCache.computeIfAbsent(memberKeyOf(entry),
+                key -> memberNames.displayName(entry.getSourceRunKind(), entry.getSourceRunCode(),
+                        entry.getSourceMember()));
+        String original = WorkspaceConflictService.originalLogicalPath(path, displayName);
+        return original != null && mentions(hints, original);
+    }
+
+    /**
+     * 显示名缓存键：运行类型 + 运行编码 + 成员键。
+     *
+     * @param entry 清单行
+     * @return 同一来源成员稳定相同的键
+     */
+    private static String memberKeyOf(WorkspaceManifestEntry entry) {
+        return entry.getSourceRunKind() + "|" + entry.getSourceRunCode() + "|" + entry.getSourceMember();
     }
 
     /**

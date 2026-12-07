@@ -1002,32 +1002,77 @@ function readRoundClosing(block: AssistantBlock): RoundClosing | undefined {
   if (!raw.startsWith('{')) {
     return undefined
   }
-  try {
-    const parsed = JSON.parse(raw) as {
-      roundClosing?: unknown
-      planId?: unknown
-      text?: unknown
-      artifacts?: unknown
-      lanes?: unknown
-    }
-    if (parsed.roundClosing !== true) {
-      return undefined
-    }
-    const planId = typeof parsed.planId === 'string' ? parsed.planId.trim() : ''
-    if (!planId) {
-      return undefined
-    }
-    const text = typeof parsed.text === 'string' ? parsed.text.trim() : ''
-    return {
-      planId,
-      text,
-      participantName: (block.participantName || '').trim(),
-      artifacts: artifactsOf(parsed.artifacts),
-      lanes: closingLanesOf(parsed.lanes)
-    }
-  } catch {
+  const parsed = parseClosingObject(raw)
+  if (!parsed || parsed.roundClosing !== true) {
     return undefined
   }
+  const planId = typeof parsed.planId === 'string' ? parsed.planId.trim() : ''
+  if (!planId) {
+    return undefined
+  }
+  const text = typeof parsed.text === 'string' ? parsed.text.trim() : ''
+  return {
+    planId,
+    text,
+    participantName: (block.participantName || '').trim(),
+    artifacts: artifactsOf(parsed.artifacts),
+    lanes: closingLanesOf(parsed.lanes)
+  }
+}
+
+/**
+ * 解析收口 JSON，容忍尾部被粘上正文的旧数据。
+ *
+ * <p>历史会话里两个同参与者的助手事件曾被拼成一块，收口 JSON 后面跟着一句
+ * 「某某已完成」。直接 {@code JSON.parse} 会整块失败，结束汇总就消失。
+ * 这里在整体解析失败时只取第一个配平的对象再解析，正文仍由调用方决定是否展示。
+ *
+ * @param raw 去空白后的块正文
+ * @return 解析出的对象；不是合法对象时为 undefined
+ */
+function parseClosingObject(raw: string): {
+  roundClosing?: unknown
+  planId?: unknown
+  text?: unknown
+  artifacts?: unknown
+  lanes?: unknown
+} | undefined {
+  try {
+    return JSON.parse(raw) as Record<string, unknown>
+  } catch {
+    // 继续尝试只解析第一个配平对象
+  }
+  let depth = 0
+  let inString = false
+  let escaped = false
+  for (let index = 0; index < raw.length; index++) {
+    const ch = raw[index]
+    if (inString) {
+      if (escaped) {
+        escaped = false
+      } else if (ch === '\\') {
+        escaped = true
+      } else if (ch === '"') {
+        inString = false
+      }
+      continue
+    }
+    if (ch === '"') {
+      inString = true
+    } else if (ch === '{') {
+      depth++
+    } else if (ch === '}') {
+      depth--
+      if (depth === 0) {
+        try {
+          return JSON.parse(raw.slice(0, index + 1)) as Record<string, unknown>
+        } catch {
+          return undefined
+        }
+      }
+    }
+  }
+  return undefined
 }
 
 /**

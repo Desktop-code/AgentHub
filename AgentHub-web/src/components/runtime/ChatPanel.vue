@@ -279,7 +279,12 @@
           </p>
 
           <!-- 5. 产物：Agent 写进工作区的文件。排在终答之后，是「结果」而不是「过程」 -->
-          <FileCard v-for="file in row.flow.files" :key="'f-' + file.fileName" :file="file" />
+          <FileCard
+            v-for="file in row.flow.files"
+            :key="'f-' + file.fileName"
+            :file="file"
+            :renames="renamesOfTurn(row.turn.key)"
+          />
 
           <p v-if="showPlanThinking(row.turn, row.flow)" class="thinking">
             {{ row.turn.planPending ? '计划待批准' : '思考中…' }}
@@ -360,6 +365,7 @@
                   :reception-config-to="receptionConfigHref"
                   :page-active="pageActive"
                   :before-attachments="card.kind === 'gateway' && card.preprocess ? attachmentsBefore(row.turn) : NO_ATTACHMENTS"
+                  :renames="renamesOfTurn(row.turn.key)"
                   @choose="onChoice(row.turn, $event)"
                   @other="onChoiceOther(row.turn)"
                 />
@@ -493,12 +499,36 @@
               >去配置对话路由</router-link>
             </p>
             <!-- 产物卡片：工作台分块时跟在对应专家气泡里，这里只留给非工作台 -->
-            <FileCard v-else-if="block.kind === 'file' && block.file && !participantFeedHasActor(row.turn)" :file="block.file" />
+            <FileCard
+              v-else-if="block.kind === 'file' && block.file && !participantFeedHasActor(row.turn)"
+              :file="block.file"
+              :renames="renamesOfTurn(row.turn.key)"
+            />
           </template>
           <p v-if="showThinking(row.turn)" class="thinking">
             {{ row.turn.planPending ? '计划待批准' : '思考中…' }}
           </p>
         </article>
+        </div>
+        <!--
+          挂在「写出该文件的这一轮」的平台冲突选项卡：不属于任何成员，也不写进结束汇总卡。
+          它不触发停等 / HOLD，不拦汇总与追问；选完就地收成回执并留在本轮回执位，
+          追问产生新轮次后不再跟到新轮末尾。行内的「同名冲突」轻量标记随接口刷新消失。
+        -->
+        <div
+          v-if="conflictChoicesOf(row.turn.key).length"
+          class="ws-conflict-slot"
+        >
+          <WorkspaceConflictChoiceCard
+            v-for="entry in conflictChoicesOf(row.turn.key)"
+            :key="entry.key"
+            :logical-path="entry.path"
+            :signature="entry.signature"
+            :turn-key="row.turn.key"
+            :group="entry.group"
+            :receipt="entry.receipt"
+            :disabled="!conflictActionable(row.turn)"
+          />
         </div>
         </div>
         </template>
@@ -559,7 +589,7 @@
  *
  * 折叠默认展开，仅当用户点过标题才收起；终答出现也不自动收起。
  */
-import { computed, nextTick, onErrorCaptured, onMounted, onUpdated, reactive, ref, watch } from 'vue'
+import { computed, inject, nextTick, onErrorCaptured, onMounted, onUpdated, reactive, ref, watch } from 'vue'
 import type {
   AssistantBlock,
   ChatTurn,
@@ -608,6 +638,16 @@ import {
 } from '@/components/runtime/workbench/workbenchContentBox'
 import RouterTimeline from '@/components/runtime/RouterTimeline.vue'
 import FileCard from '@/components/runtime/FileCard.vue'
+import WorkspaceConflictChoiceCard from '@/components/runtime/WorkspaceConflictChoiceCard.vue'
+import {
+  WORKSPACE_CONFLICT_KEY,
+  buildConflictChoicesByTurn,
+  conflictGroupsOf,
+  conflictTurnsOf,
+  renamesForTurnOf,
+  type WorkspaceConflictChoiceEntry
+} from '@/components/runtime/workspaceConflictContext'
+import type { WorkspaceConflictRenameView } from '@/api/runtime'
 import WorkbenchActorTree from '@/components/runtime/workbench/WorkbenchActorTree.vue'
 import WorkbenchActorCard from '@/components/runtime/workbench/chat/WorkbenchActorCard.vue'
 import UserTurnRow from '@/components/runtime/workbench/chat/UserTurnRow.vue'
@@ -1584,6 +1624,82 @@ const lastAssistantTurnKey = computed(() => {
   }
   return ''
 })
+
+/** 冲突上下文：会话容器 provide，MA 调试页与对话页共用同一份。 */
+const conflictContext = inject(WORKSPACE_CONFLICT_KEY, null)
+
+/**
+ * 当前时间线里每轮产出的文件名，以及从会话正本重建的回执 / 改名映射。
+ *
+ * <p>追问后上一轮的冲突/回执不能跟到新轮末尾；只带轮次 key、文件名与正本数据，不传整轮块。
+ */
+const conflictTurns = computed(() => conflictTurnsOf(props.turns))
+
+/**
+ * 按轮次取正本里的改名映射：与成员选项卡同源，刷新 / 回放都走这一份。
+ *
+ * @param turnKey 助手轮稳定键
+ * @return 该轮正本映射；没有时为空数组
+ */
+function canonicalRenamesOf(turnKey: string): WorkspaceConflictRenameView[] {
+  const view = conflictTurns.value.find((turn) => turn.key === turnKey)
+  return view?.renames || []
+}
+
+/**
+ * 按轮次投影的平台冲突选项卡：未解除的冲突组 + 已选回执。
+ *
+ * <p>待选组挂回最近写出该路径文件的那一轮；回执固定挂在作出选择的那一轮。
+ * 同一路径在新一轮再次冲突时，旧回执留在旧轮、新组出在新轮，互不覆盖。
+ * 不挂在某一位写手名下，也不塞进结束汇总卡；它不拦汇总、不拦追问。
+ */
+const conflictEntriesByTurn = computed(() => buildConflictChoicesByTurn(
+  conflictTurns.value,
+  conflictGroupsOf(conflictContext?.groups.value),
+  conflictContext?.receipts.value || {}
+))
+
+/**
+ * 某一轮要画的冲突条目。
+ *
+ * @param turnKey 助手轮稳定键
+ * @return 该轮的条目；没有冲突时为空数组
+ */
+function conflictChoicesOf(turnKey: string): WorkspaceConflictChoiceEntry[] {
+  return conflictEntriesByTurn.value.get(turnKey) || []
+}
+
+/**
+ * 某一轮产物行使用的改名映射：优先用该轮从会话正本重建的映射，
+ * 再退回刚选完的页面快照，最后才用接口当前值。
+ *
+ * <p>旧短名在后续轮次重新落盘后，接口当前映射会清空；正本回执保证作出选择的那一轮
+ * 仍显示正式名，而新轮次走当前值并显示当时的短名。
+ *
+ * @param turnKey 助手轮稳定键
+ * @return 该轮使用的映射；没有时为空数组
+ */
+function renamesOfTurn(turnKey: string): WorkspaceConflictRenameView[] {
+  return renamesForTurnOf(
+    conflictContext?.roundRenames?.value,
+    turnKey,
+    conflictContext?.renames?.value || [],
+    canonicalRenamesOf(turnKey)
+  )
+}
+
+/**
+ * 冲突选项卡现在能不能点：与成员选项不同，它不绑定「最后一条助手消息」。
+ *
+ * <p>冲突是平台对文件的处置，挂在哪一轮就应能在那一轮处理；
+ * 只在仍有运行、当前不允许发送或该轮还在流式时禁用。
+ *
+ * @param turn 选项卡所在那轮助手消息
+ * @return true 表示按钮可点
+ */
+function conflictActionable(turn: ChatTurn): boolean {
+  return !!turn && !props.sending && props.canSend && turn.status !== 'streaming'
+}
 
 
 /**

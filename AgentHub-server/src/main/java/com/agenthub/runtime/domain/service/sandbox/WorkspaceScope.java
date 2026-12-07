@@ -122,6 +122,25 @@ public record WorkspaceScope(String baseSessionId, String sessionKey, List<Segme
     }
 
     /**
+     * 写入方所属的成员层：从本层沿父链向上找最近的带成员键的一层。
+     *
+     * <p>为什么不能只看本层：内层运行（方案里的目标方案、工作台委托的运行）本身不带成员键，
+     * 但它的沙箱挂在某条线路下，产物最终仍算那条线路的成员。已各自更名的旧短名要按
+     * 写手成员键改写落点，内层运行也得沿父链取到所属成员。
+     *
+     * @return 带成员键的那一层；整条链都没有成员键时为空
+     */
+    public java.util.Optional<Segment> writerSegment() {
+        for (int index = chain.size() - 1; index >= 0; index--) {
+            Segment segment = chain.get(index);
+            if (!segment.memberKey().isBlank()) {
+                return java.util.Optional.of(segment);
+            }
+        }
+        return java.util.Optional.empty();
+    }
+
+    /**
      * @return 父作用域；最外层返回自身
      */
     public WorkspaceScope parent() {

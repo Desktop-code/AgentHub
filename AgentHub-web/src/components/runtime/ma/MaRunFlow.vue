@@ -54,6 +54,7 @@
             :turn="group.assistant!"
             :conversation="schemeRoundOf(group)!"
             :choice-enabled="!choiceDisabled(group)"
+            :renames="renamesOfTurn(conflictKeyOf(group))"
             @choose="onRoundChoose(group, $event)"
             @other="focusComposer"
           />
@@ -160,6 +161,23 @@
         >
           思考中…
         </p>
+
+        <!--
+          挂在「写出该文件的这一轮」的平台冲突选项卡：与对话页共用同一个组件与同一份投影。
+          不挂成员、不进结束汇总，也不触发停等 / HOLD；选完的回执留在本轮，不跟到新轮末尾。
+        -->
+        <div v-if="conflictChoicesOf(conflictKeyOf(group)).length" class="ma-flow__conflict">
+          <WorkspaceConflictChoiceCard
+            v-for="entry in conflictChoicesOf(conflictKeyOf(group))"
+            :key="entry.key"
+            :logical-path="entry.path"
+            :signature="entry.signature"
+            :turn-key="conflictKeyOf(group)"
+            :group="entry.group"
+            :receipt="entry.receipt"
+            :disabled="sending || detached"
+          />
+        </div>
       </section>
     </div>
 
@@ -202,7 +220,7 @@
  * - 新内容到达时只在「用户仍在看最后一轮」的情况下自动滚到底，避免打断回看；
  * - 输入条复用 ChatPanel，不另起第三套待发列表。
  */
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, inject, nextTick, onMounted, ref, watch } from 'vue'
 import type { MaRunGroup } from '@/components/runtime/ma/maRunView'
 import {
   buildMaRoundConversation,
@@ -211,6 +229,19 @@ import {
 import MaRoundTurn from '@/components/runtime/ma/MaRoundTurn.vue'
 import MaRunCard from '@/components/runtime/ma/MaRunCard.vue'
 import ChatPanel from '@/components/runtime/ChatPanel.vue'
+import WorkspaceConflictChoiceCard from '@/components/runtime/WorkspaceConflictChoiceCard.vue'
+import {
+  WORKSPACE_CONFLICT_KEY,
+  buildConflictChoicesByTurn,
+  conflictGroupsOf,
+  conflictTurnsOf,
+  fileNamesOfTurn,
+  renamesForTurnOf,
+  type WorkspaceConflictChoiceEntry,
+  type WorkspaceConflictTurnView
+} from '@/components/runtime/workspaceConflictContext'
+import type { WorkspaceConflictRenameView } from '@/api/runtime'
+import type { ChatTurn } from '@/types/runtime'
 import ChoiceChips from '@/components/runtime/workbench/chat/ChoiceChips.vue'
 import UserAttachmentStrip from '@/components/runtime/UserAttachmentStrip.vue'
 import { type OutgoingFile, type UserAttachmentView } from '@/components/runtime/userMessageImages'
@@ -274,6 +305,89 @@ const FOLLOW_THRESHOLD_PX = 80
 
 /** 最后一轮 key：决定新内容到达时是否自动跟随滚动 */
 const lastKey = computed(() => props.groups[props.groups.length - 1]?.key ?? '')
+
+/** 冲突上下文：由 MA 调试页 / 对话页的会话容器 provide，两边同一份。 */
+const conflictContext = inject(WORKSPACE_CONFLICT_KEY, null)
+
+/**
+ * 冲突投影用的轮次键：与对话页一样用「助手轮」的稳定键。
+ *
+ * <p>MA 运行页的分组键是 `user-<用户轮>` / `assistant-<助手轮>`，而会话正本里的回执
+ * 事件落在助手轮上。若继续用分组键锚定，刷新后回执会找不到自己那一轮；
+ * 统一换成助手轮键，实时与回放才是同一套投影。
+ *
+ * @param group 运行轮次
+ * @return 助手轮键；还没有助手轮时退回分组键
+ */
+function conflictKeyOf(group: MaRunGroup): string {
+  return group.assistant?.key || group.key
+}
+
+/**
+ * 运行轮次视图：冲突选项卡按「哪一轮写出该路径」挂回原轮，并带上正本里的回执 / 改名。
+ *
+ * <p>与 ChatPanel 共用同一份口径；MA 运行页只有助手轮，统一按 assistant 处理。
+ */
+const turnConflictViews = computed(() => {
+  const assistantTurns = props.groups
+    .map((group) => group.assistant)
+    .filter((turn): turn is ChatTurn => !!turn)
+  return new Map(conflictTurnsOf(assistantTurns).map((view) => [view.key, view]))
+})
+
+/**
+ * 每轮的冲突投影输入：键用助手轮键，正本回执与改名随轮带上。
+ */
+const conflictTurns = computed<WorkspaceConflictTurnView[]>(() => props.groups.map((group) => {
+  const key = conflictKeyOf(group)
+  const view = turnConflictViews.value.get(key)
+  return {
+    key,
+    role: 'assistant',
+    fileNames: fileNamesOfTurn(group.assistant),
+    receipts: view?.receipts,
+    renames: view?.renames
+  }
+}))
+
+/**
+ * 按轮次投影的平台冲突选项卡：未解除的冲突组 + 已选回执。
+ *
+ * <p>与 ChatPanel 同一口径：待选组挂回写出该文件的那一轮，回执固定留在作出选择的那一轮；
+ * 同一路径在新一轮再次冲突时，旧回执与旧冲突不会跟着搬到新轮末尾。
+ */
+const conflictEntriesByTurn = computed(() => buildConflictChoicesByTurn(
+  conflictTurns.value,
+  conflictGroupsOf(conflictContext?.groups.value),
+  conflictContext?.receipts.value || {}
+))
+
+/**
+ * 某一轮要画的冲突条目。
+ *
+ * @param turnKey 运行轮次稳定键
+ * @return 该轮的条目；没有冲突时为空数组
+ */
+function conflictChoicesOf(turnKey: string): WorkspaceConflictChoiceEntry[] {
+  return conflictEntriesByTurn.value.get(turnKey) || []
+}
+
+/**
+ * 某一轮产物行使用的改名映射：优先用该轮从会话正本重建的映射，
+ * 再退回刚选完的页面快照，最后才用接口当前值。
+ *
+ * @param turnKey 运行轮次稳定键（助手轮键）
+ * @return 该轮使用的映射；没有时为空数组
+ */
+function renamesOfTurn(turnKey: string): WorkspaceConflictRenameView[] {
+  const view = turnConflictViews.value.get(turnKey)
+  return renamesForTurnOf(
+    conflictContext?.roundRenames?.value,
+    turnKey,
+    conflictContext?.renames?.value || [],
+    view?.renames
+  )
+}
 
 /**
  * 本轮的失败块：与对话页一致，失败正文用红字单独给出，不混进回答。

@@ -189,7 +189,12 @@
           :items="workbenchCitations(card)"
         />
         <div v-if="!card.workflow && card.files.length" class="wb-file-row">
-          <FileCard v-for="file in card.files" :key="file.fileName" :file="file" />
+          <FileCard
+            v-for="file in card.files"
+            :key="file.fileName"
+            :file="file"
+            :renames="renames"
+          />
         </div>
         <!-- 正文和成员文件行之后。方案收口在这里挂超长原因和引用文件卡，不进 card.files。 -->
         <slot name="after-body" />
@@ -221,6 +226,7 @@
  */
 import { computed, onBeforeUnmount, onMounted, onUpdated, reactive, ref, watch } from 'vue'
 import type { ChatTurn } from '@/types/runtime'
+import type { WorkspaceConflictRenameView } from '@/api/runtime'
 import type { UserAttachmentView } from '@/components/runtime/userMessageImages'
 import type {
   ParticipantCard,
@@ -297,6 +303,11 @@ const props = withDefaults(
     pageActive?: boolean
     /** 这条助手轮前面最近的用户附件（壳层回溯好传入）；只用于入口预处理排序 */
     beforeAttachments?: UserAttachmentView[]
+    /**
+     * 这一轮产物行使用的改名映射；由壳层按轮传入。
+     * 缺省时 FileCard 退回上下文当前值，保持旧调用不变。
+     */
+    renames?: WorkspaceConflictRenameView[]
   }>(),
   {
     canConfigModel: false,
