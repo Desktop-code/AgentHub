@@ -30,6 +30,10 @@ import java.util.Optional;
  * <p>降级：模型缺失 / 超时 / 输出不可解析一律按「没有严重偏离」继续按原计划交下一位
  * （有检查角色时仍由它验收；没有检查角色也不补造一次检查）。
  * 判定失败不能打断主链，也不能伪装成打回。
+ *
+ * <p>提示词：平台这份短契约必须经 {@code ReActTrialExecutor#systemPromptWithPrefix}
+ * 补上当前生效 L1 后再出站；少了这一步会被前缀校验在发请求前拒绝，
+ * 看起来像「判过了」，实际模型一次都没调用。
  */
 public final class MaMainCorrection {
 
@@ -109,9 +113,14 @@ public final class MaMainCorrection {
         StringBuilder thinking = new StringBuilder();
         String reply;
         try {
+            /*
+             * 判定提示是平台手拼的固定契约，不走 SystemPromptAssembler：
+             * 出站前必须补上当前生效 L1，否则 Guard 会以「系统提示词未带平台前缀」拒绝，
+             * 模型一次都不会请求，最终只剩一句被降级的「无严重偏离」。
+             */
             reply = react.evaluate(
                     MeterScope.console(rootId, modelInstanceId, sessionId, userId),
-                    MaMainCorrectionTexts.systemPrompt(),
+                    react.systemPromptWithPrefix(MaMainCorrectionTexts.systemPrompt()),
                     MaMainCorrectionTexts.judgeInput(task, label, deliverable),
                     limits, capture(thinking));
         } catch (TrialFailure ex) {

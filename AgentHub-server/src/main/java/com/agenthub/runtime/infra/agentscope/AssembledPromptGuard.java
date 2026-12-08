@@ -44,6 +44,29 @@ public class AssembledPromptGuard {
     }
 
     /**
+     * 给平台内置的固定契约提示补上 L1 平台前缀。
+     *
+     * <p>为什么需要：主及时纠错这类提示是平台自己的短 JSON 契约，不走
+     * {@code SystemPromptAssembler} 的模板装配，但创建 Agent 前仍要过前缀校验。
+     * 这里只在前面补当前生效 L1，正文原样保留；已带前缀（组装链路）的提示不重复拼。
+     * 开关关闭或没有生效 L1 时原样返回，仍由 {@link #require(String)} 做最终拦截。
+     *
+     * @param body 平台内置提示正文
+     * @return 带平台前缀的提示；空 / 空白正文原样返回，不自己造内容
+     */
+    public String prependBase(String body) {
+        String text = body == null ? "" : body;
+        if (text.isBlank() || !prefixes.isEnabled() || prefixes.startsWithBase(text)) {
+            return text;
+        }
+        String base = prefixes.baseText();
+        if (base == null || base.isBlank()) {
+            return text;
+        }
+        return base + "\n\n" + text;
+    }
+
+    /**
      * 只做前缀校验。用于拿不到结构描述的链路（如 Router 父判定/汇总的手拼提示）。
      * <p>
      * 不改写正文。未带前缀时直接失败，不把原文打进日志。

@@ -491,6 +491,21 @@ public class ReActTrialExecutor {
     }
 
     /**
+     * 给平台内置的单轮提示补上 L1 平台前缀。
+     *
+     * <p>仅供不走 {@code SystemPromptAssembler} 的固定契约单轮使用（如主及时纠错的判定器）：
+     * 这类提示是平台手拼的短提示，没有模板装配，若直接交给 {@link #evaluate} 会在
+     * {@link AssembledPromptGuard#require(String)} 处被「系统提示词未带平台前缀」拦下，
+     * 结果是模型一次都没请求就被降级。这里复用同一份 L1 口径补前缀，判定文案本身不改。
+     *
+     * @param body 平台内置提示正文
+     * @return 带平台前缀的提示；开关关闭 / 无生效 L1 时原样返回
+     */
+    public String systemPromptWithPrefix(String body) {
+        return prompts.prependBase(body);
+    }
+
+    /**
      * 判路由（带思考出口）：判定模型的真实推理经 {@code progress} 推出，与子专家同一条 reasoning 协议。
      *
      * <p>为什么不再用「只出最终一句」的黑盒调用：入口块与方案分流块也要「先真思考、再出结果」。

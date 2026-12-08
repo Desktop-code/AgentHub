@@ -41,6 +41,19 @@ export function parseChildTitle(raw: string): { name: string; key: string } | un
 }
 
 /**
+ * 是否是「下一位成员上场」的派工行（固定并行 1/2 · X / 本轮计划 2/5 · X …）。
+ *
+ * <p>这类行只表示成员开始，不是方案主说的话。直播里它偶尔会沿用上一条方案主身份
+ * （scheme-main）到达；调用方据此把它按普通派工处理，不能变成第二条方案主消息。
+ *
+ * @param raw 路由事件正文
+ * @return true 表示成员派工 / 上场行
+ */
+export function isChildDispatchLine(raw: string): boolean {
+  return CHILD_TITLE_PATTERN.test((raw || '').trim())
+}
+
+/**
  * 从一条路由事件正文里取参与者名与 route_key。
  *
  * <p>消息流按名字分块、正文与文件按名字归位都靠它。

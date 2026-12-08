@@ -93,6 +93,8 @@ class MaMainCorrectionSequenceTest {
         when(memory.recallDurable(any(), anyString()))
                 .thenReturn(new TrialMemoryCoordinator.Augmented("", List.of()));
         when(answers.resolveRouterModel(any(), any())).thenReturn(Optional.of(MAIN_MODEL));
+        // 生产链路会给平台手拼的判定提示补 L1；窄测的 executor 是桩，这里按同形返回
+        when(react.systemPromptWithPrefix(anyString())).thenAnswer(inv -> "【平台前缀】\n\n" + inv.getArgument(0));
         when(loader.loadReact(any(), any(), any())).thenAnswer(inv -> planFor(inv.getArgument(0)));
         when(loader.loadReact(any(), any(), any(), org.mockito.ArgumentMatchers.anyBoolean()))
                 .thenAnswer(inv -> planFor(inv.getArgument(0)));

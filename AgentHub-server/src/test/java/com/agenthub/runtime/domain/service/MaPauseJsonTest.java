@@ -151,6 +151,21 @@ class MaPauseJsonTest {
     }
 
     /**
+     * 直接依赖必须活过停等快照：续跑重建计划帧时靠它继续画多路；
+     * 丢了 dependsOn，前端会把两路算成一段主轴，交接句串到另一条线。
+     */
+    @Test
+    void memberRoundTripKeepsDependsOn() {
+        MaPauseMember member = member("game_implement", "游戏实现", false);
+        member.setDependsOn(List.of("game_design"));
+
+        MaPauseMember back = json.readMember(json.writeMember(member));
+
+        assertThat(back).isNotNull();
+        assertThat(back.getDependsOn()).containsExactly("game_design");
+    }
+
+    /**
      * 老快照缺步骤字段：按普通步兼容，不启动报错。
      */
     @Test

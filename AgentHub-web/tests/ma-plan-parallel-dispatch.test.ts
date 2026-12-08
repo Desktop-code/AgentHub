@@ -21,7 +21,7 @@ import { readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { AssistantBlock, ChatTurn, TrialEvent, TrialPlanView } from '../src/types/runtime.ts'
-import { turnsFromEvents } from '../src/components/runtime/trialMessages.ts'
+import { turnsFromEvents, upsertPlan } from '../src/components/runtime/trialMessages.ts'
 import {
   planDisplayState,
   planLanesOf,
@@ -51,6 +51,16 @@ const PLAN_ID = 'ma-9-0-root-parallel'
 /** 构造一条落库事件；只填用例关心的字段。 */
 function event(seq: number, eventType: string, contentText: string, summary = ''): TrialEvent {
   return { id: seq, sessionId: 880, seq, eventType, contentText, summary }
+}
+
+/**
+ * 造一个助手块；只填用例关心的字段。
+ *
+ * @param patch 覆盖项
+ * @return 完整助手块
+ */
+function block(patch: Partial<AssistantBlock>): AssistantBlock {
+  return { kind: 'assistant', text: '', ...patch }
 }
 
 /**
@@ -376,27 +386,246 @@ test('两路都默认展开：一路尚未派出时仍保留空线路块，不�
   assert.deepEqual(membersOf(laneSections[1]), [], '另一路还没派出，块内保持为空')
 })
 
-test('方案主的主及时纠错短交接留在主轴，不塞进成员所在线路', () => {
+test('主纠错判定短句跟交卷成员进对应线路，夹在交卷与下一位之间', () => {
+  /*
+   * 两路并行时，判定短句要是留在主轴，会被排到全部线路块之后，
+   * 看起来就像「短句跑到下一位交卷后面」。它必须跟着被判定的人进同一线路块。
+   */
   const plan = parallelPlan({ draft: 'DONE', copy_review: 'RUNNING', game_design: 'RUNNING' })
   const turn = parallelTurn()
-  turn.blocks.push({
-    kind: 'route',
-    text: '存在严重偏离，交回文稿起草',
-    participantKind: 'scheme-main',
-    participantId: 'ma-main-1',
-    participantName: '测试方案'
-  })
+  turn.blocks.push(
+    { kind: 'route', text: '文稿起草（draft）', participantName: '文稿起草' },
+    block({ kind: 'assistant', text: '初稿正文', participantName: '文稿起草' }),
+    {
+      kind: 'route',
+      text: '无严重偏离，交给文案审核',
+      participantKind: 'scheme-main',
+      participantId: 'ma-main-1',
+      participantName: '测试方案'
+    },
+    {
+      kind: 'reasoning',
+      text: '初稿覆盖了活动主题与日期。',
+      participantKind: 'scheme-main',
+      participantId: 'ma-main-1',
+      participantName: '测试方案'
+    },
+    { kind: 'route', text: '文案审核（copy_review）', participantName: '文案审核' },
+    block({ kind: 'assistant', text: '审核意见正文', participantName: '文案审核' })
+  )
   const round = buildMaRoundConversation({ turn, plan })
   assert.ok(round)
   const note = round.messages.find(
-    (message) => message.kind === 'handoff' && message.card.answer === '存在严重偏离，交回文稿起草'
+    (message) => message.kind === 'handoff' && message.card.answer === '无严重偏离，交给文案审核'
   )
-  assert.ok(note, '主及时纠错短交接仍在投影里')
+  assert.ok(note, '判定短句仍在投影里')
+  assert.ok(note.card.steps.some((step) => step.type === 'reasoning'
+    && step.text.includes('活动主题')), '判定思考挂在这条短句下面')
+
+  const laneSections = (round.sections || []).filter((section) => section.lane)
+  const draftLane = laneSections.find((section) =>
+    section.messages.some((message) => message.kind === 'member' && message.title === '文稿起草'))
+  assert.ok(draftLane, '文稿起草应有自己的线路块')
+  const order = draftLane.messages.map((message) => message.kind === 'member'
+    ? message.title
+    : `交接：${message.card.answer}`)
+  assert.deepEqual(order, [
+    '文稿起草',
+    '交接：无严重偏离，交给文案审核',
+    '文案审核'
+  ], '短句夹在交卷成员与被他带上场的成员之间，思考跟着这条短句')
+  const axisSections = (round.sections || []).filter((section) => !section.lane)
+  assert.ok(axisSections.every((section) => !section.messages.includes(note!)),
+    '已经认得出线路的判定短句不再堆到主轴尾部')
+})
+
+test('真两路 · 开关关着：起点成员不拿另一路上一条伪造机械交接', () => {
+  /*
+   * 对照真两会话 873：文稿起草 → 文案审核先跑完，玩法设计才上场。
+   * 玩法设计的 dependsOn 本来就是空（它是另一条线的起点），旧兜底把「上一条消息」
+   * 当成前任，拼出「文案审核已完成，交给玩法设计」，因为两人不同路又被甩到主轴尾。
+   */
+  const plan = parallelPlan({
+    draft: 'DONE', copy_review: 'DONE', game_design: 'DONE', game_implement: 'DONE'
+  })
+  const turn = turnWithPlan(plan)
+  turn.blocks.push(
+    memberRoute('本轮计划 1/4 · 文稿起草（draft）', '文稿起草', 'p-draft'),
+    block({ kind: 'assistant', text: '文案正文', participantName: '文稿起草', participantId: 'p-draft' }),
+    memberRoute('本轮计划 3/4 · 文案审核（copy_review）', '文案审核', 'p-copy'),
+    block({ kind: 'assistant', text: '审核正文', participantName: '文案审核', participantId: 'p-copy' }),
+    memberRoute('本轮计划 2/4 · 玩法设计（game_design）', '玩法设计', 'p-design'),
+    block({ kind: 'assistant', text: '规则稿正文', participantName: '玩法设计', participantId: 'p-design' }),
+    memberRoute('本轮计划 4/4 · 游戏实现（game_implement）', '游戏实现', 'p-impl'),
+    block({ kind: 'assistant', text: '实现正文', participantName: '游戏实现', participantId: 'p-impl' })
+  )
+  const round = buildMaRoundConversation({ turn, plan })
+  assert.ok(round)
+  const texts = round.messages
+    .filter((message) => message.kind === 'handoff')
+    .map((message) => message.card.answer || '')
+  assert.ok(texts.includes('文稿起草已完成，交给文案审核'), '同路文稿线机械交接仍在')
+  assert.ok(texts.includes('玩法设计已完成，交给游戏实现'), '同路游戏线机械交接仍在')
+  assert.ok(!texts.some((text) => text.includes('文案审核已完成，交给玩法设计')),
+    '文稿审核不是玩法设计的前置，不能伪造跨路交棒')
+  assert.ok(!texts.some((text) => text.includes('文稿起草已完成，交给玩法设计')),
+    '两条线之间不伪造交棒')
+
+  const laneTexts = (label: string) => {
+    const lane = (round.sections || []).find((section) => section.lane?.label === label)
+    assert.ok(lane, `应保留 ${label} 分块`)
+    return lane.messages
+      .filter((message) => message.kind === 'handoff')
+      .map((message) => message.card.answer || '')
+  }
+  assert.deepEqual(laneTexts('线路 1'), ['文稿起草已完成，交给文案审核'], '文稿交接留在文稿线')
+  assert.deepEqual(laneTexts('线路 2'), ['玩法设计已完成，交给游戏实现'], '游戏交接留在游戏线')
+  const axisTexts = (round.sections || [])
+    .filter((section) => !section.lane)
+    .flatMap((section) => section.messages)
+    .filter((message) => message.kind === 'handoff')
+    .map((message) => message.card.answer || '')
+    .filter((text) => text.includes('已完成，交给'))
+  assert.deepEqual(axisTexts, [], '没有机械交接被甩到主轴尾')
+})
+
+test('真两路 · 开关开着：判定短句按同路前置落线，不跟另一路上一条消息跑', () => {
+  /*
+   * 两路交错时，判定短句到达前「上一条消息」常常是另一条线的人。
+   * 旧实现按 lastVisit 找锚，于是「交给文案审核」被画进玩法线、
+   * 「交给游戏实现」被画进文稿线；这里锁住按 dependsOn 找回真正交卷方。
+   */
+  const plan = parallelPlan({
+    draft: 'DONE', copy_review: 'DONE', game_design: 'DONE', game_implement: 'DONE'
+  })
+  const turn = turnWithPlan(plan)
+  turn.blocks.push(
+    memberRoute('本轮计划 1/4 · 文稿起草（draft）', '文稿起草', 'p-draft'),
+    block({ kind: 'assistant', text: '文案正文', participantName: '文稿起草', participantId: 'p-draft' }),
+    // 另一条线先在短句前说话：它不是这次交接的交卷方
+    memberRoute('本轮计划 2/4 · 玩法设计（game_design）', '玩法设计', 'p-design'),
+    block({ kind: 'assistant', text: '规则稿正文', participantName: '玩法设计', participantId: 'p-design' }),
+    {
+      kind: 'route',
+      text: '无严重偏离，交给文案审核',
+      participantKind: 'scheme-main',
+      participantId: 'ma-main-draft-1',
+      participantName: '测试方案'
+    },
+    {
+      kind: 'reasoning',
+      text: '初稿已覆盖活动主题与日期。',
+      participantKind: 'scheme-main',
+      participantId: 'ma-main-draft-1',
+      participantName: '测试方案'
+    },
+    memberRoute('本轮计划 3/4 · 文案审核（copy_review）', '文案审核', 'p-copy'),
+    block({ kind: 'assistant', text: '审核正文', participantName: '文案审核', participantId: 'p-copy' }),
+    {
+      kind: 'route',
+      text: '无严重偏离，交给游戏实现',
+      participantKind: 'scheme-main',
+      participantId: 'ma-main-design-1',
+      participantName: '测试方案'
+    },
+    {
+      kind: 'reasoning',
+      text: '规则稿可直接进入实现。',
+      participantKind: 'scheme-main',
+      participantId: 'ma-main-design-1',
+      participantName: '测试方案'
+    },
+    memberRoute('本轮计划 4/4 · 游戏实现（game_implement）', '游戏实现', 'p-impl'),
+    block({ kind: 'assistant', text: '实现正文', participantName: '游戏实现', participantId: 'p-impl' })
+  )
+  const round = buildMaRoundConversation({ turn, plan })
+  assert.ok(round)
+  const laneOrder = (label: string) => {
+    const lane = (round.sections || []).find((section) => section.lane?.label === label)
+    assert.ok(lane, `应保留 ${label} 分块`)
+    return lane.messages.map((message) => (
+      message.kind === 'member' ? message.title : `交接：${message.card.answer || ''}`
+    ))
+  }
+  assert.deepEqual(laneOrder('线路 1'), [
+    '文稿起草',
+    '交接：无严重偏离，交给文案审核',
+    '文案审核'
+  ], '交给文案审核必须落回文稿线，并在文案审核正文之前')
+  assert.deepEqual(laneOrder('线路 2'), [
+    '玩法设计',
+    '交接：无严重偏离，交给游戏实现',
+    '游戏实现'
+  ], '交给游戏实现必须落回玩法线，并在游戏实现正文之前')
+
+  const notes = round.messages.filter(
+    (message) => message.kind === 'handoff' && (message.card.answer || '').startsWith('无严重偏离')
+  )
+  assert.equal(notes.length, 2, '两条判定短句都在')
+  assert.ok(notes.every((note) => note.card.steps.some((step) => step.type === 'reasoning')),
+    '每条带思考的判定短句都要挂上思考折叠')
+  assert.ok(!round.messages.some(
+    (message) => message.kind === 'handoff' && (message.card.answer || '').includes('已完成，交给')
+  ), '开关开着不得再露机械交接')
+})
+
+test('续跑计划帧把 dependsOn 清空时，同版本计划保留上一版依赖', () => {
+  /*
+   * 停等 / 续跑重放偶尔发一帧 members 仍在、dependsOn 为空的 PLAN。
+   * 前端不能直接覆盖：算路会从两路塌成一段主轴，后续交接按「上一条消息」串台。
+   */
+  const turn: ChatTurn = {
+    key: 'a-resume-plan', role: 'assistant', text: '', blocks: [],
+    phase: 'answering', status: 'streaming', startTime: 0
+  }
+  upsertPlan(turn, parallelPlan())
+  const resumed = parallelPlan()
+  resumed.members = (resumed.members || []).map((member) => ({ ...member, dependsOn: [] }))
+  upsertPlan(turn, resumed)
+  const planBlock = turn.blocks.find((block) => block.kind === 'plan')
+  assert.ok(planBlock?.plan)
+  assert.deepEqual(
+    planBlock.plan.members?.find((member) => member.key === 'copy_review')?.dependsOn,
+    ['draft'],
+    '同版本续跑帧不能清掉已有依赖'
+  )
+  assert.deepEqual(
+    planBlock.plan.members?.find((member) => member.key === 'game_implement')?.dependsOn,
+    ['game_design'],
+    '另一条线的依赖也要保留'
+  )
+})
+
+test('方案主的机械收口留在主轴，不塞进成员所在线路', () => {
+  /*
+   * 用户停下时的机械收口也走 scheme-main，但它不是一次判定，也不是某一路的交接，
+   * 不能因为锚在最后一位成员上就被收进那条线路块。
+   */
+  const plan = parallelPlan({ draft: 'DONE', copy_review: 'RUNNING', game_design: 'RUNNING' })
+  const turn = parallelTurn()
+  turn.blocks.push(
+    { kind: 'route', text: '文稿起草（draft）', participantName: '文稿起草' },
+    block({ kind: 'assistant', text: '初稿正文', participantName: '文稿起草' }),
+    {
+      kind: 'route',
+      text: '已按要求停下本轮',
+      participantKind: 'scheme-main',
+      participantId: 'ma-main-stop-1',
+      participantName: '测试方案'
+    }
+  )
+  const round = buildMaRoundConversation({ turn, plan })
+  assert.ok(round)
+  const note = round.messages.find(
+    (message) => message.kind === 'handoff' && message.card.answer === '已按要求停下本轮'
+  )
+  assert.ok(note, '机械收口仍在投影里')
   const laneSections = (round.sections || []).filter((section) => section.lane)
   assert.ok(laneSections.every((section) => !section.messages.includes(note!)),
-    '即使被交回的人在某一线路，方案主短交接也不进线路块')
+    '机械收口不进线路块')
   const axisSections = (round.sections || []).filter((section) => !section.lane)
-  assert.ok(axisSections.some((section) => section.messages.includes(note!)), '方案主短交接留在主轴')
+  assert.ok(axisSections.some((section) => section.messages.includes(note!)), '机械收口留在主轴')
+  assert.ok(!note.card.steps.some((step) => step.type === 'reasoning'), '机械收口不补判定说明')
 })
 
 test('两路分块在回放里同样成立：刷新不退回交叉时间线', () => {
@@ -1116,3 +1345,81 @@ test('三页共用同一套线路块样式与投影：对话页 / MA 调试页�
   assert.match(flow, /from '@\/components\/runtime\/ma\/MaRoundTurn\.vue'/)
 })
 
+
+test('直播里判定短句晚到：不先出机械交接，短句仍夹在交卷成员与被点名的下一位之间', () => {
+  /*
+   * 手测现象：直播先闪「文稿起草已完成，交给文案审核」，下一位先开跑，
+   * 过一会儿判定短句才顶上来。根因是投影按「块到达时最近有内容的那位」锚短句：
+   * 短句块比下一位的路由行晚到一步，锚点就落到下一位身上，机械交接先被投影出来。
+   * 现在先整体扫判定再逐位渲染，落点按依赖回收到交卷成员；短句晚到也排在下一位之前。
+   */
+  const plan: TrialPlanView = {
+    planId: PLAN_ID,
+    version: 1,
+    state: 'EXECUTING',
+    summary: '本轮计划 · 第 2 轮 · 执行中',
+    dependencyDispatch: true,
+    members: [
+      { key: 'draft', title: '文稿起草', role: 'WORK', task: '写活动宣传文案', dependsOn: [] },
+      { key: 'copy_review', title: '文案审核', role: 'WORK', task: '审核宣传文案', dependsOn: ['draft'] }
+    ],
+    steps: [
+      { seq: 1, title: '文稿起草', detail: '' },
+      { seq: 2, title: '文案审核', detail: '' }
+    ],
+    stepStates: { draft: 'DONE', copy_review: 'RUNNING' },
+    cursor: { stepIndex: 2, currentKey: 'copy_review', round: 1, state: 'EXECUTING' }
+  }
+  const turn: ChatTurn = {
+    key: 'a-late-note',
+    role: 'assistant',
+    text: '',
+    phase: 'answering',
+    status: 'streaming',
+    startTime: 0,
+    blocks: [
+      { kind: 'route', text: '路由到 测试方案', participantKind: 'scheme', participantName: '测试方案' },
+      { kind: 'plan', text: '本轮计划', plan },
+      block({ kind: 'route', text: '本轮计划 1/2 · 文稿起草（draft）', participantName: '文稿起草' }),
+      block({ kind: 'assistant', text: '初稿正文', participantName: '文稿起草' }),
+      // 下一位已经先到（直播帧里比判定短句早一步）
+      block({ kind: 'route', text: '本轮计划 2/2 · 文案审核（copy_review）', participantName: '文案审核' }),
+      block({ kind: 'assistant', text: '审核意见正文', participantName: '文案审核' }),
+      // 判定短句晚到：真实文案不是机械交接
+      {
+        kind: 'route',
+        text: '无严重偏离，交给文案审核',
+        participantKind: 'scheme-main',
+        participantId: 'ma-main-late-1',
+        participantName: '测试方案'
+      },
+      {
+        kind: 'reasoning',
+        text: '初稿覆盖了活动主题与日期。',
+        participantKind: 'scheme-main',
+        participantId: 'ma-main-late-1',
+        participantName: '测试方案'
+      }
+    ]
+  }
+  const round = buildMaRoundConversation({ turn, plan })
+  assert.ok(round)
+  const answers = round.messages.map((message) => `${message.kind}:${message.card.answer || ''}`)
+  assert.ok(!answers.some((text) => text.includes('文稿起草已完成，交给文案审核')),
+    '短句点了名，就不能再先出机械交接：' + answers.join(' | '))
+  const draftAt = round.messages.findIndex((message) => message.kind === 'member'
+    && message.title === '文稿起草')
+  const noteAt = round.messages.findIndex((message) => message.kind === 'handoff'
+    && message.card.answer === '无严重偏离，交给文案审核')
+  const reviewAt = round.messages.findIndex((message) => message.kind === 'member'
+    && message.title === '文案审核')
+  assert.ok(draftAt >= 0 && noteAt >= 0 && reviewAt >= 0)
+  assert.ok(draftAt < noteAt, '短句仍在交卷成员之后')
+  assert.ok(noteAt < reviewAt, '短句晚到也必须排在被点名的下一位之前：' + answers.join(' | '))
+  const note = round.messages[noteAt]
+  assert.ok(note.card.steps.some((step) => step.type === 'reasoning'
+    && step.text.includes('活动主题')), '判定思考仍挂在这条短句下面')
+  // 名单进度不被短句挤掉：过程进度句（直播里那条「本轮计划 N/M · X」）仍走原路，未合并
+  assert.deepEqual(round.progress.map((step) => step.title), ['文稿起草', '文案审核'], '名单进度仍在')
+  assert.deepEqual(plan.steps.map((step) => step.title), ['文稿起草', '文案审核'], '计划步骤未被改写')
+})

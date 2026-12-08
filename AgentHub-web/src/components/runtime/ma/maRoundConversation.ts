@@ -32,7 +32,7 @@ import type { ExpertLookView } from '@/components/runtime/workbench/workbenchThi
 import { resolveFallbackRobotAvatar } from '../../../constants/agentLooks.ts'
 import { planLanesOf } from '../planLanes.ts'
 import { entryIsOwnScheme } from './maEntryIdentity.ts'
-import { isReworkHandoffLine, reworkHandoffTargetOf } from '../workbench/workbenchRouteText.ts'
+import { isChildDispatchLine, isReworkHandoffLine, reworkHandoffTargetOf } from '../workbench/workbenchRouteText.ts'
 
 /**
  * 方案段里的一条线路块。
@@ -1297,6 +1297,134 @@ function handoffMessageOf(
 }
 
 /**
+ * 主纠错短句的三类文案：只有这三句代表方案主真的做过一次判定。
+ *
+ * <p>用户停下的机械收口、跨段说明同样由 {@code scheme-main} 推出，
+ * 但那一刻没有判定，不能被当成「判定思考缺失」或塞进线路块。
+ */
+const MAIN_JUDGMENT_LINE = /^(无严重偏离|存在严重偏离|仍有严重偏离)/
+
+/**
+ * 判断一条方案主短句是不是主及时纠错的判定结论。
+ *
+ * @param text 短句正文
+ * @return true 表示这是一次判定的结果
+ */
+function isMainJudgmentText(text: string | undefined): boolean {
+  return MAIN_JUDGMENT_LINE.test((text || '').trim())
+}
+
+/**
+ * 是不是「交给下一位」的对齐判定短句（无严重偏离，交给 X）。
+ *
+ * <p>与 {@link isMainJudgmentText} 分开：交回 / 再补一轮点名的就是刚交卷的这位，
+ * 后面不会紧接一位新成员，因此只有这一种构成「下一位上场前的交接」。
+ *
+ * @param text 短句正文
+ * @return true 表示这是一次对齐判定，已经把话交给下一位
+ */
+function isAlignedHandoffText(text: string | undefined): boolean {
+  return (text || '').trim().startsWith('无严重偏离')
+}
+
+/**
+ * 从主纠错短句里取出被交接的成员展示名。
+ *
+ * <p>三种文案固定：「无严重偏离，交给 X」「存在严重偏离，交回 X」「仍有严重偏离，请 X 再补一轮」。
+ * 只认本轮计划里真实存在的展示名，对不上就返回 undefined，不拿它当线路 / 交接依据。
+ *
+ * @param text   短句正文
+ * @param titles 本轮计划内的成员展示名
+ * @return 被交接的成员展示名；认不出时 undefined
+ */
+function mainJudgmentTargetOf(text: string | undefined, titles: string[]): string | undefined {
+  const matched = (text || '').trim()
+    .match(/^(?:无严重偏离，交给|存在严重偏离，交回|仍有严重偏离，请)(.+?)(?:再补一轮)?$/)
+  const name = matched?.[1]?.trim()
+  return name && titles.includes(name) ? name : undefined
+}
+
+/**
+ * 一条方案主短句真正该落在哪一位成员之后。
+ *
+ * <p>为什么不能直接用块到达时的 {@code lastVisit}：直播里判定短句与「被它带上场的下一位」
+ * 是两条独立帧，下一位的路由行 / STEP 有可能先到一步；按「最近有内容的那位」锚，
+ * 短句就会被排到下一位交卷之后，机械交接也会先一步投影出来（先闪一句再被短句顶掉）。
+ *
+ * <p>落点口径：交卷成员 → 短句 → 被点名的下一位。这里按「接收方第一次上场的下标」回收，
+ * 不把 {@code dependsOn} 当唯一依据：续跑后的计划帧（停等恢复重放的那一版）会丢 {@code dependsOn}，
+ * 只认依赖时短句会留在接收方一侧，直播中段看着对、整轮结束 / 刷新 / 回放就反成
+ * 「先看到下一位交卷、再看到交给下一位」。
+ *
+ * <p>不认识的短句（用户停下的机械收口等）保持原锚点，不在这里改顺序。
+ *
+ * @param note   短句事件
+ * @param plan   本轮计划；没有时不改
+ * @param visits 已按事件顺序排好的访次
+ * @param titles 本轮计划内的成员展示名
+ * @return 该短句应紧随的访次；null 表示没有可用落点
+ */
+function judgedNoteAnchorOf(
+  note: MainNoteEvent,
+  plan: TrialPlanView,
+  visits: MemberBucket[],
+  titles: string[]
+): MemberBucket | null {
+  const anchor = note.anchor || null
+  const text = (note.text || '').trim()
+  const target = isMainJudgmentText(text) ? mainJudgmentTargetOf(text, titles) : undefined
+  if (!target || !visits.length) {
+    return anchor
+  }
+  const targetAt = visits.findIndex((visit) => visit.title.trim() === target)
+  const anchorAt = anchor ? visits.indexOf(anchor) : -1
+  /*
+   * 「无严重偏离，交给 X」：短句必须在接收方第一次上场之前，且锚在真正的交卷方上。
+   *
+   * <p>不能先认「块到达时的最近一条成员消息」：两路交错时它经常是另一条线的人，
+   * 短句会被画进错误的线路块，读起来就是「实现那条线里冒出一句交给文案审核」。
+   * 本轮计划的直接前置才是同路前后手，先按它回收；只有依赖确实为空（续跑重放丢了
+   * dependsOn）时，才退回原锚点 / 接收方前一位。
+   */
+  if (isAlignedHandoffText(text)) {
+    const deps = dependencyTitlesOf(plan, target)
+    if (targetAt < 0) {
+      // 接收方还没上场：仍按同路交卷方回收；找不到依赖时才保留原锚点
+      for (let i = visits.length - 1; i >= 0; i--) {
+        if (deps.includes(visits[i].title.trim())) {
+          return visits[i]
+        }
+      }
+      return anchor
+    }
+    for (let i = targetAt - 1; i >= 0; i--) {
+      if (deps.includes(visits[i].title.trim())) {
+        return visits[i]
+      }
+    }
+    if (!deps.length && anchor && anchorAt >= 0 && anchorAt < targetAt) {
+      return anchor
+    }
+    // 有依赖但交卷方尚未进场：先不锚，末尾按接收方第一次上场插回，避免落到别的线
+    if (deps.length) {
+      return null
+    }
+    return targetAt > 0 ? visits[targetAt - 1] : null
+  }
+  /*
+   * 「存在严重偏离，交回 X」「仍有严重偏离，请 X 再补一轮」：点名的就是刚交卷的这位，
+   * 落点该在他的这一版之后、返工那一版之前。短句晚到被锚到返工访次（同一成员第 2 版）时
+   * 退回上一版，不能排到返工正文后面。
+   */
+  if (!anchor || anchor.title.trim() !== target) {
+    return anchor
+  }
+  const sameTitle = visits.filter((visit) => visit.title.trim() === target)
+  const at = sameTitle.indexOf(anchor)
+  return at > 0 ? sameTitle[at - 1] : anchor
+}
+
+/**
  * 方案主「主及时纠错」的短交接消息。
  *
  * <p>与机械交接同一套外形（kind=handoff、署名方案主），差别只有两点：
@@ -1316,6 +1444,11 @@ function mainNoteMessageOf(
   index: number,
   lookOf?: (name: string) => ExpertLookView
 ): MaRoundMessage {
+  /*
+   * 判定思考只用后端真实推回来的块：模型没返回思考、或走了失败降级时 blocks 为空，
+   * 这里就是空 steps——页面只留判定短句，不折叠、也不拿平台说明句占这个折叠。
+   */
+  const steps = simpleProcessSteps(note.blocks)
   return {
     key: `ma-main-handoff:${planId}:${index}`,
     kind: 'handoff',
@@ -1327,7 +1460,7 @@ function mainNoteMessageOf(
       title: mainName,
       roleLabel: '方案',
       lines: [],
-      steps: simpleProcessSteps(note.blocks),
+      steps,
       answer: note.text,
       errors: [],
       files: [],
@@ -1516,6 +1649,13 @@ export function buildMaRoundConversation(input: MaRoundConversationInput): MaRou
   const looseErrors: string[] = []
   /** 方案主「主及时纠错」的短交接（按事件顺序） */
   const mainNotes: MainNoteEvent[] = []
+  /**
+   * 已出现的判定短句：参与者 id → 短句。
+   *
+   * <p>判定思考与短句是两条独立帧，并行时中间可能插进另一路的正文 / 路由；
+   * 只靠「紧随其后」认领会把思考丢掉。按 id 回认，短句晚到或中间被别的块打断时仍能挂上。
+   */
+  const mainNoteById = new Map<string, MainNoteEvent>()
   /** 正在接收思考的那条主交接；下一条交接或成员块到达时断开 */
   let pendingMain: MainNoteEvent | undefined
   /** 本轮计划收口；同一轮只留最后一张，且必须对得上当前计划 */
@@ -1663,33 +1803,94 @@ export function buildMaRoundConversation(input: MaRoundConversationInput): MaRou
      * schemeBlocks 分支，不会凭空造成员消息，也不会把整段直播让成空白。
      */
     /*
+     * 直播里下一位成员的派工行（「本轮计划 N/M · X」）偶尔会沿用上一条方案主身份到达。
+     * 它不是方案主的话，而是成员上场行：这里把身份摘掉，让下面的普通路由分支按正文认人，
+     * 避免在判定短句后再多出第二条方案主消息。
+     */
+    const dispatchLine = block.kind === 'route' && isChildDispatchLine(block.text || '')
+    const misattributedDispatch = dispatchLine && (block.participantKind || '') === 'scheme-main'
+    const participantKind = misattributedDispatch ? '' : (block.participantKind || '')
+    const blockParticipantName = misattributedDispatch ? '' : (block.participantName || '').trim()
+    const blockParticipantId = misattributedDispatch ? '' : (block.participantId || '').trim()
+    /*
      * 主及时纠错的短交接：后端用一个独立的参与者类型（scheme-main）推出「短句 + 判定思考」。
      * 它不建成员访次、不改进度行；先按类型拦下，不能让下面按「交回…」认人的分支
      * 把它当成闸门打回而另起访次。思考只收同一 id 的块，前后两条交接不会串。
+     *
+     * <p>直播里这条 route 偶尔会丢身份：begin 帧与短句帧挨得太近、或下一位的派工行
+     * 抢了上一条方案主身份，块上就没有 participantKind。三类判定文案里只有
+     * 「无严重偏离，交给 X」不与成员自己的路由行撞车：成员上场行只会是「路由到 …」
+     * 「本轮计划 N/M · …」，打回 / 复检行是「交回 …」「… 再补一轮」，那两句本身就是
+     * 成员访次的上场行，必须留给下面的机械分支认人。因此只把对齐短句按正文兜一层：
+     * 开关开着时这句判定绝不能因为块上缺身份就退化成机械交接。
      */
-    if ((block.participantKind || '') === 'scheme-main') {
+    const judgmentRoute = block.kind === 'route'
+      && !dispatchLine
+      && isAlignedHandoffText(block.text)
+    /*
+     * 判定思考归口：紧随判定短句到达的过程块，只要没有别人的参与者 id（空 id，或与短句同一个 id），
+     * 就是这条短句的判定思考。直播里短句块偶尔丢身份、思考块却仍带短句的 id：只看块上的 kind
+     * 会把这段思考一起丢掉，直播与回放就不一致了。
+     */
+    if ((block.kind === 'reasoning' || block.kind === 'tool') && blockParticipantId) {
+      /*
+       * 先按参与者 id 回认：并行时另一路的正文 / 路由可能插在短句与思考之间，
+       * 仅靠 pendingMain 的「紧随其后」会在这里断开。id 是后端为每条判定单独生成的，
+       * 对得上就一定是这条短句的思考，不会串到成员或相邻判定。
+       */
+      const ownerNote = mainNoteById.get(blockParticipantId)
+      if (ownerNote) {
+        ownerNote.blocks.push(block)
+        continue
+      }
+    }
+    if (pendingMain && (block.kind === 'reasoning' || block.kind === 'tool')
+      && (!blockParticipantId || blockParticipantId === pendingMain.participantId)) {
+      pendingMain.blocks.push(block)
+      continue
+    }
+    if (participantKind === 'scheme-main' || judgmentRoute) {
       const text = (block.text || '').trim()
       if (block.kind === 'route') {
         if (text) {
+          /*
+           * 落点口径：交回 / 再补一轮点名的就是刚交卷的这位；对齐交接的落点是本轮计划里的
+           * 直接前置。两路交错时「最近一条有内容的消息」可能是另一条线的人，不能直接拿它当锚，
+           * 否则短句会跟错线路块，后面的机械交接抑制也会跟着失效。
+           */
+          const noteTarget = isMainJudgmentText(text) ? mainJudgmentTargetOf(text, titles) : undefined
+          let noteAnchor = lastVisit
+          if (noteTarget && isAlignedHandoffText(text) && plan) {
+            const deps = dependencyTitlesOf(plan, noteTarget)
+            const depVisit = deps.length
+              ? [...visits].reverse().find((visit) => deps.includes(visit.title.trim()))
+              : undefined
+            if (depVisit) {
+              noteAnchor = depVisit
+            }
+          } else if (noteTarget) {
+            // 交回 / 再补：点名的这位刚刚交卷，锚点按他找，不能停在另一条线
+            noteAnchor = lastVisitOf(noteTarget) || lastVisit
+          }
           const note: MainNoteEvent = {
-            anchor: lastVisit,
+            anchor: noteAnchor,
             text,
             blocks: [],
             participantId: (block.participantId || '').trim()
           }
           mainNotes.push(note)
+          if (note.participantId) {
+            mainNoteById.set(note.participantId, note)
+          }
+          /*
+           * 紧随其后的过程块先认领成这条短句的判定思考，真正的归属由上面的归口按参与者 id 核；
+           * 下一位成员的思考带的是他自己的 id，不会被搬到短句下面。
+           */
           pendingMain = note
         }
         continue
       }
-      if (block.kind === 'reasoning' || block.kind === 'tool') {
-        const sameNote = !pendingMain || !block.participantId
-          || block.participantId === pendingMain.participantId
-        if (pendingMain && sameNote) {
-          pendingMain.blocks.push(block)
-        }
-        continue
-      }
+      // 其余过程块已由上面的判定思考归口处理；这里只吞掉不属于任何短句的方案主过程帧
       continue
     }
     pendingMain = undefined
@@ -1697,8 +1898,7 @@ export function buildMaRoundConversation(input: MaRoundConversationInput): MaRou
      * 方案身份行到达即打开方案层：此后无成员归属的思考归方案主。
      * 用 participantKind 判定而不是正文，回放里方案身份帧不带「路由到」也能认出来。
      */
-    const blockParticipantName = (block.participantName || '').trim()
-    if ((block.participantKind || '') === 'scheme' && !memberTitles.has(blockParticipantName)) {
+    if (participantKind === 'scheme' && !memberTitles.has(blockParticipantName)) {
       schemeOpen = true
     }
     if (block.kind === 'route') {
@@ -1723,8 +1923,8 @@ export function buildMaRoundConversation(input: MaRoundConversationInput): MaRou
           visit = ensure(last)
         }
         if (visit) {
-          if (block.participantId && !visit.participantId) {
-            visit.participantId = block.participantId
+          if (blockParticipantId && !visit.participantId) {
+            visit.participantId = blockParticipantId
           }
           if (block.closed) {
             visit.closed = block.closed
@@ -1741,15 +1941,19 @@ export function buildMaRoundConversation(input: MaRoundConversationInput): MaRou
         }
         continue
       }
-      const name = (block.participantName || '').trim() || memberNameOfRoute(routeText)
+      /*
+       * 派工行被误贴方案主身份时，名字已经从块上摘掉，这里只按正文认人；
+       * 正常行仍优先用身份帧带的展示名。
+       */
+      const name = blockParticipantName || memberNameOfRoute(routeText)
       owner = name && memberTitles.has(name) ? name : ''
       const hit = owner ? lastVisitOf(owner) : undefined
       if (hit) {
         hit.started = true
         // 首次上场的访次也要按事件顺序登记：否则补课 / 复检的新访次会排到它前面
         ensure(hit)
-        if (block.participantId) {
-          hit.participantId = block.participantId
+        if (blockParticipantId) {
+          hit.participantId = blockParticipantId
         }
         if (block.closed) {
           hit.closed = block.closed
@@ -1765,13 +1969,13 @@ export function buildMaRoundConversation(input: MaRoundConversationInput): MaRou
       }
       continue
     }
-    const name = (block.participantName || '').trim() || owner
+    const name = blockParticipantName || owner
     /*
      * 归属先按名字，再按参与者 id：打回后的补课 / 复检，后端不会重发 begin 帧，
      * 直播里的过程块可能只带 id、没带展示名。只按名字认人时这类块会被丢给
      * 「上一条路由指向的人」，第二次上场的思考就挂错了地方（或整个没了）。
      */
-    const bucket = (name ? lastVisitOf(name) : undefined) || visitOfParticipantId(block.participantId || '')
+    const bucket = (name ? lastVisitOf(name) : undefined) || visitOfParticipantId(blockParticipantId)
     if (!bucket) {
       /*
        * 方案层过程块：回放里思考事件没有参与者身份，直播里方案主的过程块署名是方案名，
@@ -1803,8 +2007,8 @@ export function buildMaRoundConversation(input: MaRoundConversationInput): MaRou
     schemeOpen = false
     // 第一次真正说话就登记访次：顺序由块到达时间决定，不能只靠计划步骤号补位
     ensure(bucket)
-    if (block.participantId && !bucket.participantId) {
-      bucket.participantId = block.participantId
+    if (blockParticipantId && !bucket.participantId) {
+      bucket.participantId = blockParticipantId
     }
     if (block.kind === 'reasoning' || block.kind === 'tool') {
       bucket.processBlocks.push(block)
@@ -1931,11 +2135,56 @@ export function buildMaRoundConversation(input: MaRoundConversationInput): MaRou
       parallel: false
     }
   }
-  /** 已由主交接署过话的成员访次：这一段不再补机械交接，避免同一处出现两条 */
+  /**
+   * 已由主交接署过话的成员访次：这一段不再补机械交接，避免同一处出现两条。
+   * 落点按判定短句的接收方回收（见 {@link judgedNoteAnchorOf}），不直接用块到达时的锚点。
+   */
   const noteAnchors = new Set<MemberBucket>()
+  /**
+   * 对齐判定短句（「无严重偏离，交给 X」）的落点。
+   *
+   * <p>与 {@link noteAnchors} 分开：这一处已经由判定给出交接，机械交接一律不再补，
+   * 即使后端短句里的接收方与计划展示名没逐字对上（角色名改写 / 名单后缀），
+   * 也不能退回关开关时的「A 已完成，交给 X」。
+   */
+  const alignedNoteAnchors = new Set<MemberBucket>()
+  /**
+   * 对齐判定短句的锚点成员展示名。
+   *
+   * <p>抑制机械交接时用它按「直接前置」核：并行交错时上一条渲染出来的成员可能已经是
+   * 另一条线的人，不能只按「刚渲染过的那一位」判断这一处是否已经署过话。
+   */
+  const alignedAnchorTitles = new Set<string>()
+  /** 每条短句真正渲染在哪一位之后（直播短句晚到时也不会排到下一位后面） */
+  const noteAnchorByNote = new Map<MainNoteEvent, MemberBucket | null>()
+  /** 已经由判定短句「交给 / 交回」点名过的成员：他上场前不再补一条机械交接 */
+  const judgedTargets = new Set<string>()
+  /**
+   * 机械交接的「上一条消息」兜底是否安全。
+   *
+   * <p>只有认不出真两路（`laneMeta` 为空）时才安全：此时整份名单会收成一段主轴，
+   * 上一条成员就是真正的同路前任。一旦按路分块，上一条常常是另一条线的人，
+   * 拿它补「A 已完成，交给 B」会跨路点名、还会被甩到主轴尾。
+   */
+  const canFallbackGenericHandoff = !laneMeta
+  /*
+   * 先整体扫一遍短句、再逐位渲染：机械交接的抑制与顺序都只依赖「有哪些判定」，
+   * 不依赖「短句块比下一位的块早到还是晚到」。晚到时先出机械交接、过一会儿才补短句，
+   * 正是手测看到的「先闪一句再被顶掉」。
+   */
   for (const note of mainNotes) {
-    if (note.anchor) {
-      noteAnchors.add(note.anchor)
+    const target = isMainJudgmentText(note.text) ? mainJudgmentTargetOf(note.text, titles) : undefined
+    if (target) {
+      judgedTargets.add(target)
+    }
+    const anchor = judgedNoteAnchorOf(note, plan, orderedVisits, titles)
+    noteAnchorByNote.set(note, anchor)
+    if (anchor) {
+      noteAnchors.add(anchor)
+      if (isAlignedHandoffText(note.text)) {
+        alignedNoteAnchors.add(anchor)
+        alignedAnchorTitles.add((anchor.title || '').trim())
+      }
     }
   }
   /** 已经渲染过的交接：锚点成员没进事件顺序时，最后再兜底补一次 */
@@ -1965,27 +2214,71 @@ export function buildMaRoundConversation(input: MaRoundConversationInput): MaRou
        * 两路并行时上一条消息可能是另一路的人，不能再拿它当交接对象。
        */
       const deps = dependencyTitlesOf(plan, bucket.title)
-      if (deps.length) {
-        const previousIsDep = previous?.kind === 'member' && deps.includes(previous.title)
-        const suppressed = previousIsDep && !!renderedBucket && noteAnchors.has(renderedBucket)
-        if (!suppressed) {
-          const handoffText = `${deps.join('、')}已完成，交给${bucket.title}`
+      /*
+       * 主及时纠错已经点名把话交给这位时，不再补机械短句：
+       * 判定短句可能锚在上一位成员上、中间又插了另一路的人，不能只看「上一条消息」；
+       * 按「被点名的接收方」判断，同一处才不会既出「无严重偏离，交给 X」又出「A 已完成，交给 X」。
+       * 接收方名字没对上名单时（角色名改写 / 名单后缀变化）按落点再兜一层：
+       * 这一处确实落过对齐判定短句，就只留短句，不退回机械交接。
+       *
+       * 依赖帧丢了 dependsOn 时（续跑 / 停等恢复重放的那一版）没有 deps 可核，
+       * 只按「上一位是不是对齐短句的锚点」兜底判断；开关关着时该集合为空，
+       * 不会误抑制机械棒。这是开关两侧隔离的关键：抑制只认「真的有判定短句」。
+       */
+      const judgedNext = !!renderedBucket
+        && (deps.length === 0 || deps.includes((renderedBucket.title || '').trim()))
+        && alignedNoteAnchors.has(renderedBucket)
+      /*
+       * 并行交错时上一条渲染出来的成员可能是另一条线的人，renderedBucket 靠不住；
+       * 再按「这位成员的直接前置是否已经署过对齐判定」核一次，避免同一处又补机械棒。
+       */
+      const judgedByLaneMate = deps.length > 0
+        && deps.some((dep) => alignedAnchorTitles.has(dep))
+      const noteSigned = judgedTargets.has((bucket.title || '').trim()) || judgedNext || judgedByLaneMate
+      if (!noteSigned) {
+        /*
+         * 依赖帧丢 dependsOn 是续跑重放的真实形态（members 仍在、依赖为空）：
+         * 不能因为「按依赖派工」就把这一处整段吞掉。开关关着没有任何判定短句兜底，
+         * 必须退回「上一条成员消息」补机械棒，否则交卷与下一成员之间会整根消失。
+         * 开关开着时 noteSigned 已按判定接收方 / 对齐落点拦住，不会把判定短句顶掉。
+         *
+         * <p>只有「整份计划都认不出多路」才走这条兜底。真两路里某位起点成员
+         * 的 dependsOn 本来就是空，他不是任何人的同路后手，不能拿上一条（常常是另一路）
+         * 伪造「A 已完成，交给 B」。
+         */
+        const previousTitle = previous && previous.kind === 'member' ? previous.title : ''
+        const depText = deps.length
+          ? `${deps.join('、')}已完成，交给${bucket.title}`
+          : ''
+        const genericText = !depText && canFallbackGenericHandoff && previous && previous.kind === 'member'
+          ? handoffTextOf(previous, message, bucket,
+            gateTitles.has(bucket.visit > 1 && bucket.cameFrom ? bucket.cameFrom : previous.title))
+          : ''
+        const handoffText = depText || genericText
+        if (handoffText) {
           const handoff = handoffMessageOf(
             planId,
             mainName,
-            `dag:${bucket.seq}`,
+            depText ? `dag:${bucket.seq}` : `dag-fallback:${bucket.seq}`,
             handoffText,
             input.lookOf
           )
           /*
            * 交接前后两位在同一路时，把这句机械交接一起放进该线路块；
            * 分属两路则不带 laneIndex，仍留主轴，不能把一路的交接塞进另一路。
+           * 依赖缺失时没有线路元数据可依，按交棒双方兜底；认不出就留主轴。
            */
           const ownLane = laneMeta?.byTitle.get((bucket.title || '').trim())?.index
           const depLanes = deps.map((dep) => laneMeta?.byTitle.get(dep)?.index)
-          if (ownLane !== undefined && depLanes.length
+          if (depText && ownLane !== undefined && depLanes.length
             && depLanes.every((index) => index === ownLane)) {
             handoff.laneIndex = ownLane
+          } else if (!depText) {
+            const laneIndex = sameLaneOfHandoff(laneMeta,
+              bucket.visit > 1 && bucket.cameFrom ? bucket.cameFrom : previousTitle, bucket.title)
+            if (laneIndex !== undefined) {
+              handoff.laneIndex = laneIndex
+            }
           }
           messages.push(handoff)
         }
@@ -2027,23 +2320,77 @@ export function buildMaRoundConversation(input: MaRoundConversationInput): MaRou
     renderedBucket = bucket
     // 主纠错短交接紧跟刚交卷的成员：判定思考挂在这一条下面，正文仍是短句
     for (const note of mainNotes) {
-      if (note.anchor === bucket) {
+      if (noteAnchorByNote.get(note) === bucket) {
         renderedNotes.add(note)
         const noteMessage = mainNoteMessageOf(planId, mainName, note,
           mainNotes.indexOf(note), input.lookOf)
+        /*
+         * 真两路时这句跟着交卷成员进他自己的线路块：留在主轴会被排到全部线路之后，
+         * 读起来就像「短句跑到下一成员交卷后面」。
+         * 只认三类判定短句——用户停下的机械收口仍留在主轴（那是整轮收口，不是某一路的交接）；
+         * 认不出线路（单线 / 脏数据）同样留主轴。
+         */
+        const anchorLane = isMainJudgmentText(note.text)
+          ? laneMeta?.byTitle.get((bucket.title || '').trim())?.index
+          : undefined
+        if (anchorLane !== undefined) {
+          noteMessage.laneIndex = anchorLane
+        }
         messages.push(noteMessage)
       }
     }
   }
   /*
-   * 锚点成员没有进事件顺序（例如它这一访次一个字都没出）时，交接也不能丢：
-   * 追加在最后一位已上场的成员之后，保证刷新后仍看得到这次判定。
+   * 锚点成员没有进事件顺序（例如它这一访次一个字都没出）时，交接也不能丢。
+   * 「交给 X」插回 X 第一次上场之前：直播里短句块晚到时，至少不会跑到他后面。
    */
   for (const note of mainNotes) {
-    if (!renderedNotes.has(note)) {
-      renderedNotes.add(note)
-      const noteMessage = mainNoteMessageOf(planId, mainName, note,
-        mainNotes.indexOf(note), input.lookOf)
+    if (renderedNotes.has(note)) {
+      continue
+    }
+    renderedNotes.add(note)
+    const noteMessage = mainNoteMessageOf(planId, mainName, note,
+      mainNotes.indexOf(note), input.lookOf)
+    /*
+     * 判定短句跟交卷成员一起进线路块：漏了这一步它会落到主轴尾（全部线路之后），
+     * 读起来同样像「短句排到下一成员交卷后面」。
+     * 落线优先认被点名的接收方：那句交接本来就是交给他的，接收方所在线路才是它的线路；
+     * 认不出接收方时才退回锚点成员。
+     */
+    const target = isMainJudgmentText(note.text) ? mainJudgmentTargetOf(note.text, titles) : undefined
+    const resolvedAnchor = noteAnchorByNote.get(note) || note.anchor
+    const fallbackLane = isMainJudgmentText(note.text)
+      ? (target
+          ? laneMeta?.byTitle.get(target)?.index
+          : (resolvedAnchor ? laneMeta?.byTitle.get((resolvedAnchor.title || '').trim())?.index : undefined))
+      : undefined
+    if (fallbackLane !== undefined) {
+      noteMessage.laneIndex = fallbackLane
+    }
+    if (!target) {
+      messages.push(noteMessage)
+      continue
+    }
+    /*
+     * 「交给 X」落在 X 第一次上场之前；「交回 X」点名的就是刚交卷的这位，
+     * 要落在他最近一次交卷之后——插到第一次上场之前会把顺序读成「没交卷就先被判」。
+     */
+    let at = -1
+    if (isAlignedHandoffText(note.text)) {
+      at = messages.findIndex((item) => item.kind === 'member'
+        && (item.title || '').trim() === target)
+    } else {
+      for (let i = messages.length - 1; i >= 0; i--) {
+        const item = messages[i]
+        if (item.kind === 'member' && (item.title || '').trim() === target) {
+          at = i + 1
+          break
+        }
+      }
+    }
+    if (at >= 0) {
+      messages.splice(at, 0, noteMessage)
+    } else {
       messages.push(noteMessage)
     }
   }
