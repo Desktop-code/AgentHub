@@ -67,6 +67,35 @@ class AssembledPromptGuardTest {
         }
     }
 
+    /**
+     * 平台手拼的固定契约提示（主及时纠错）补前缀后必须能出站，且正文不被改写。
+     *
+     * <p>手测现场：判定提示没有走模板装配，原样交给执行器时被前缀校验拒绝，
+     * 模型一次都没请求，页面只剩一句降级的「无严重偏离」。
+     */
+    @Test
+    void prependBaseMakesBuiltinPromptPassPrefixCheck() {
+        String body = com.agenthub.runtime.application.router.MaMainCorrectionTexts.systemPrompt();
+        String prompt = guard.prependBase(body);
+
+        assertTrue(prompt.startsWith(prefixes.baseText()), "补前缀后必须以上线中的 L1 开头");
+        assertTrue(prompt.endsWith(body), "判定正文原样保留，不能被改写");
+        assertEquals(prompt, guard.require(prompt), "补前缀后应通过出站校验");
+    }
+
+    /**
+     * 已带前缀的组装结果不重复拼；开关关闭 / 空正文时原样返回。
+     */
+    @Test
+    void prependBaseIsIdempotentAndKeepsEmptyBody() {
+        String assembled = prefixes.textFor("REACT") + "\n\n业务段";
+        assertEquals(assembled, guard.prependBase(assembled), "已带前缀的提示不能拼第二遍");
+        assertEquals("", guard.prependBase(null));
+        assertEquals("  ", guard.prependBase("  "), "空白正文原样返回，不自己造内容");
+        AssembledPromptGuard loose = new AssembledPromptGuard(PromptTestFixtures.disabledPrefix());
+        assertEquals("内置契约", loose.prependBase("内置契约"), "开关关闭时原样返回");
+    }
+
     @Test
     void disabledPrefixAllowsUserSegment() {
         AssembledPromptGuard loose = new AssembledPromptGuard(PromptTestFixtures.disabledPrefix());

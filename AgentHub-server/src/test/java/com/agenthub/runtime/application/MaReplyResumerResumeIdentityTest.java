@@ -10,6 +10,7 @@ import com.agenthub.runtime.application.router.RoutedIntent;
 import com.agenthub.runtime.domain.model.AgentChoice;
 import com.agenthub.runtime.domain.model.EventType;
 import com.agenthub.runtime.domain.model.GeneratedFile;
+import com.agenthub.runtime.domain.model.MaMainNote;
 import com.agenthub.runtime.domain.model.MaPauseMember;
 import com.agenthub.runtime.domain.model.MaPauseSnapshot;
 import com.agenthub.runtime.domain.model.MaRunSpec;
@@ -277,6 +278,122 @@ class MaReplyResumerResumeIdentityTest {
         boolean blankAssistant = EventType.ASSISTANT.code().equals(last.getEventType())
                 && (last.getSummary() == null || last.getSummary().isBlank());
         assertFalse(blankAssistant, "失败轮不补空正文收口帧，收口交给 ERROR：" + last.getEventType());
+    }
+
+    /**
+     * 续跑的判定短句与判定思考必须随成员段落库，位置在交卷成员之后、下一位身份行之前。
+     *
+     * <p>手测现象：直播里「存在严重偏离，交回游戏玩法设计」下面有判定思考，
+     * 从历史打开 / 回放这一轮时短句与思考都不见了。根因是续跑把成员结果还原成分段时
+     * 漏带 {@code mainNote}：直播由 {@code emitMainNote} 推过，落库只剩成员正文。
+     * 锁：续跑事件里必须有方案主身份行 + 短句 + 判定思考，且排在下一位开始之前。
+     */
+    @Test
+    void resumeWritesMainNoteWithJudgmentThinking() {
+        MaMainNote note = new MaMainNote("p-1-game_team-main-game_play_design-1", "游戏研发团队",
+                "无严重偏离，交给游戏实现", "设计稿针对五子棋，验收项齐全，可以交实现。");
+        ChildOutcome design = ChildOutcome.ok(
+                        intent("game_play_design", "路由后串行 2/4 · 游戏玩法设计（game_play_design）"),
+                        List.of(), turn("玩法设计完成"))
+                .withParticipant(ParticipantView.agent("p-1-game_team-game_play_design",
+                        "游戏玩法设计", "game_play_design", 1))
+                .withMainNote(note);
+        ChildOutcome implement = ChildOutcome.ok(
+                        intent("game_implement", "路由后串行 3/4 · 游戏实现（game_implement）"),
+                        List.of(), turn("实现完成"))
+                .withParticipant(ParticipantView.agent("p-1-game_team-game_implement",
+                        "游戏实现", "game_implement", 1));
+        when(router.resumeSerial(nullable(AgentDef.class), nullable(MaRunSpec.class), any(), anyString(),
+                anyLong(), anyLong(), nullable(TrialProgress.class)))
+                .thenReturn(List.of(design, implement));
+
+        List<RunEvent> written = resumer.resumeWaiting(session, askWaitingState(), "HTML/CSS/JavaScript 单页", null)
+                .orElseThrow()
+                .events();
+
+        int noteAt = indexOf(written, EventType.ROUTE, note.line());
+        assertTrue(noteAt >= 0, "续跑必须把判定短句落库：" + summaries(written));
+        int implementAt = indexOfParticipant(written, "游戏实现");
+        assertTrue(implementAt > noteAt, "短句必须排在下一位开始之前：" + summaries(written));
+        assertTrue(written.stream().anyMatch(item -> EventType.REASONING.code().equals(item.getEventType())
+                        && note.reasoning().equals(item.getSummary())),
+                "判定思考必须跟着短句落库，否则回放只剩短句：" + summaries(written));
+        int speakerAt = noteAt - 1;
+        String speaker = written.get(speakerAt).getContentText() == null ? "" : written.get(speakerAt).getContentText();
+        assertEquals(EventType.PARTICIPANT.code(), written.get(speakerAt).getEventType(),
+                "短句前面必须是一条身份行：" + summaries(written));
+        assertTrue(speaker.contains("\"kind\":\"scheme-main\"") && speaker.contains(note.participantId()),
+                "短句必须署名方案主，思考才挂得上：" + speaker);
+    }
+
+    /**
+     * 停等时补写已跑完成员：判定短句与判定思考同样要进事件。
+     *
+     * <p>停等发生在请求线程里，此时整轮还没落库，已完成成员靠这份快照补写。
+     * 快照里漏存 {@code mainNote} 时，这一步之后停等的轮次在刷新 / 回放里同样丢短句与思考。
+     */
+    @Test
+    void pauseWritesMainNoteForDoneMembers() {
+        MaMainNote note = new MaMainNote("p-1-game_team-main-game_play_design-1", "游戏研发团队",
+                "存在严重偏离，交回游戏玩法设计", "交付物与他人负责的模块重复，需要交回重做。");
+        MaPauseSnapshot state = askWaitingState();
+        // 根层停等：不补入口卡（本用例只关心已完成成员的判定短句是否补写）
+        state.setDepth(0);
+        MaPauseMember done = new MaPauseMember();
+        done.setRouteKey("game_play_design");
+        done.setParticipantId("p-1-game_team-game_play_design");
+        done.setParticipantName("游戏玩法设计");
+        done.setParticipantKind("agent");
+        done.setParticipantDepth(1);
+        done.setRouteLine("路由后串行 2/4 · 游戏玩法设计（game_play_design）");
+        done.setTurn(turn("玩法设计完成"));
+        done.setAnswer("玩法设计完成");
+        done.setMainNote(note);
+        state.getDone().add(done);
+
+        List<RunEvent> written = new java.util.ArrayList<>();
+        resumer.pauseRun(session.getId(), state, 1, written);
+
+        int noteAt = indexOf(written, EventType.ROUTE, note.line());
+        assertTrue(noteAt >= 0, "停等补写必须带上判定短句：" + summaries(written));
+        assertTrue(written.stream().anyMatch(item -> EventType.REASONING.code().equals(item.getEventType())
+                        && note.reasoning().equals(item.getSummary())),
+                "停等补写必须带上判定思考：" + summaries(written));
+    }
+
+    /**
+     * 事件里某条路由行的下标。
+     *
+     * @param events 已写事件
+     * @param type   事件类型
+     * @param text   摘要原文
+     * @return 下标；没有时 -1
+     */
+    private static int indexOf(List<RunEvent> events, EventType type, String text) {
+        for (int i = 0; i < events.size(); i++) {
+            RunEvent event = events.get(i);
+            if (type.code().equals(event.getEventType()) && text.equals(event.getSummary())) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * 某位参与者的开始行下标。
+     *
+     * @param events 已写事件
+     * @param name   参与者展示名
+     * @return 下标；没有时 -1
+     */
+    private static int indexOfParticipant(List<RunEvent> events, String name) {
+        for (int i = 0; i < events.size(); i++) {
+            RunEvent event = events.get(i);
+            if (EventType.PARTICIPANT.code().equals(event.getEventType()) && name.equals(event.getSummary())) {
+                return i;
+            }
+        }
+        return -1;
     }
 
     /** 停在「只负责询问」的成员上，计划里还有实现者：答复后应交接。 */

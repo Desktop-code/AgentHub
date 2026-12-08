@@ -947,7 +947,9 @@ public class MaReplyResumer {
         }
         return new RouterTrialExecutor.RouteSegment(member.getRouteLine(), member.getTurn(), member.getError(),
                 member.getChildren(), member.getReasoning(), member.getWorkflow(),
-                member.getConclusionName(), member.getConclusionReasoning(), participant);
+                member.getConclusionName(), member.getConclusionReasoning(), participant,
+                // 停等时补写已跑完成员：判定短句与思考一起写回，否则刷新 / 回放整段消失
+                member.getMainNote());
     }
 
     /**
@@ -971,7 +973,13 @@ public class MaReplyResumer {
         String line = outcome.intent().routeLine();
         return new RouterTrialExecutor.RouteSegment(line, outcome.turn(), outcome.error(), outcome.children(),
                 outcome.reasoning(), outcome.workflow(), outcome.conclusionName(),
-                outcome.conclusionReasoning(), participant);
+                outcome.conclusionReasoning(), participant,
+                /*
+                 * 续跑（询问选完 / 停等恢复）同样要把判定短句带进落库事件：
+                 * 直播由 emitMainNote 推过一遍，缺了这一项，刷新 / 回放只剩成员正文，
+                 * 「无严重偏离，交给 X」和它的判定思考都会消失。
+                 */
+                outcome.mainNote());
     }
 
     /**

@@ -25,6 +25,7 @@ import { nextBlockId } from './trialTimeline.ts'
 import { readSandboxMarker } from './sandboxMarker.ts'
 import { workspaceConflictReceiptOf } from './workspaceConflictContext.ts'
 import {
+  isChildDispatchLine,
   parseChildTitle as parseFixedChildTitle,
   parseRouteParticipant,
   reworkHandoffTargetOf
@@ -3170,10 +3171,16 @@ export function appendRoute(
    * 方案主的短交接（scheme-main）是例外：那一句是口语交接（「存在严重偏离，交回 X」），
    * 解析不出成员名，但它就是这位参与者唯一的路由行；直接认领后，
    * 判定思考才能按同一个 participantId 挂在这条短句下面（回放也走这份块）。
+   *
+   * 但下一位成员的派工行（「本轮计划 N/M · X」）不是方案主的话：直播里它偶尔仍带着
+   * 上一条方案主身份到达，若被 scheme-main 认领，中栏会在判定短句后多出第二条方案主消息。
+   * 这类行一律按普通派工处理，让投影按正文认出上场的成员。
    */
   const identityKind = (identity?.participantKind || '').trim()
+  const dispatchLine = isChildDispatchLine(text)
   const sameOwner = identityKind === 'scheme-main'
-    || (routeNameOf(text) !== '' && routeNameOf(text) === (participantName || '').trim())
+    ? !dispatchLine
+    : (routeNameOf(text) !== '' && routeNameOf(text) === (participantName || '').trim())
   // 同一位已经有路由行（begin 占位，或回放里身份已经贴上）：原位补全依据，不另起一块
   const placeholder = text.startsWith('路由到')
     ? [...turn.blocks].reverse().find((block) => block.kind === 'route'
@@ -3194,9 +3201,19 @@ export function appendRoute(
     }
     return
   }
-  const active = latestRouteText(turn.blocks)
-  if (active === text) {
-    return
+  const active = latestRouteBlock(turn.blocks)
+  if (active && (active.text || '').trim() === text) {
+    /*
+     * 同文重复帧默认吞掉（重连 / 重复推送）。唯一的例外是「方案主判定短句 → 该成员自己的
+     * 返工上场行」：两句文案本来就一样（后端把交回句同时当返工路由行），但说话人不同。
+     * 吞掉后者会让返工正文并进上一版卡片里，直播看着像「短句落在返工正文之后」，
+     * 回放却有两条访次——两边顺序就不一致了。说话人不同时保留，返工另起一版。
+     */
+    const noteThenMember = (active.participantKind || '') === 'scheme-main'
+      && !!participantId && participantId !== (active.participantId || '')
+    if (!noteThenMember) {
+      return
+    }
   }
   turn.blocks.push({
     id: nextBlockId(turn),
@@ -3264,13 +3281,23 @@ function routeNameOf(raw: string): string {
  * 中间的推理/工具不改变「当前活动子路由」，供 laneBound 重推去重。
  */
 function latestRouteText(blocks: AssistantBlock[]): string {
+  return (latestRouteBlock(blocks)?.text || '').trim()
+}
+
+/**
+ * 最近一条路由块本身（去重要看它的说话人，不能只比正文）。
+ *
+ * @param blocks 本轮块
+ * @return 路由块；没有时 undefined
+ */
+function latestRouteBlock(blocks: AssistantBlock[]): AssistantBlock | undefined {
   for (let i = blocks.length - 1; i >= 0; i -= 1) {
     const block = blocks[i]
     if (block.kind === 'route') {
-      return (block.text || '').trim()
+      return block
     }
   }
-  return ''
+  return undefined
 }
 
 /**
@@ -4411,6 +4438,41 @@ function stepText(step: TrialStepView): string {
 }
 
 /**
+ * 计划状态帧把已知依赖清空时，沿用上一版同 key 成员的 dependsOn。
+ *
+ * <p>续跑 / 停等恢复重放的成员表偶尔不带 dependsOn（members 仍在、依赖为空）。
+ * 直接覆盖会让中栏算路从两路塌成一段主轴，交接句随后按「上一条消息」拼错线路。
+ * 同一 planId、同一版本号的成员键没变时，空依赖只是这帧缺字段，不是计划真的改成无依赖；
+ * 新版本（动态重排）仍以新帧为准，不在这里拦。
+ *
+ * @param next     新帧成员
+ * @param existing 上一版成员
+ * @param sameVersion 新帧与上一版是否同一版本
+ * @return 补齐依赖后的成员；无需补齐时原样返回
+ */
+function mergePlanMemberDeps(
+  next: NonNullable<TrialPlanView['members']>,
+  existing: NonNullable<TrialPlanView['members']> | undefined,
+  sameVersion: boolean
+): NonNullable<TrialPlanView['members']> {
+  if (!sameVersion || !existing?.length) {
+    return next
+  }
+  const byKey = new Map(existing.map((member) => [member.key, member]))
+  let patched = false
+  const merged = next.map((member) => {
+    const previous = byKey.get(member.key)
+    // 只有新帧确实把依赖清空、上一版有依赖时才补；非空依赖 / 新成员保持原样
+    if ((member.dependsOn || []).length || !previous || !(previous.dependsOn || []).length) {
+      return member
+    }
+    patched = true
+    return { ...member, dependsOn: [...(previous.dependsOn || [])] }
+  })
+  return patched ? merged : next
+}
+
+/**
  * 把计划状态推进写到同一张计划卡上：同一 planId 只保留一份，避免时间线堆出多张矛盾的计划。
  * 状态更新事件不带 steps，此时沿用已有步骤。</br>
  *
@@ -4420,6 +4482,7 @@ function stepText(step: TrialStepView): string {
 export function upsertPlan(turn: ChatTurn, next: TrialPlanView) {
   const existing = turn.blocks.find((block) => block.kind === 'plan' && block.plan?.planId === next.planId)
   if (existing && existing.plan) {
+    const sameVersion = next.version === undefined || next.version === existing.plan.version
     existing.plan = {
       planId: next.planId,
       state: next.state,
@@ -4428,7 +4491,11 @@ export function upsertPlan(turn: ChatTurn, next: TrialPlanView) {
       steps: next.steps.length ? next.steps : existing.plan.steps,
       // 计划卡是状态快照：新帧缺字段时沿用上一版，避免光标 / 成员被空值冲掉
       version: next.version ?? existing.plan.version,
-      members: next.members?.length ? next.members : existing.plan.members,
+      // 依赖图在同一版本内不应从有变空：续跑重放帧缺 dependsOn 时保住上一版，
+      // 否则计划卡与中栏会一起塌成单列，后续机械交接按上一条消息串到另一路
+      members: next.members?.length
+        ? mergePlanMemberDeps(next.members, existing.plan.members, sameVersion)
+        : existing.plan.members,
       gates: next.gates?.length ? next.gates : existing.plan.gates,
       join: next.join ?? existing.plan.join,
       // 状态推进事件可能不带这些派生字段，原位更新时不能把它们冲掉；

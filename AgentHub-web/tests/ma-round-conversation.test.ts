@@ -1016,6 +1016,654 @@ test('主及时纠错：判定思考挂在方案主短交接下，不建访次�
   assert.deepEqual(replay.progress, conversation.progress)
 })
 
+test('依赖派工 + 主及时纠错：短句紧跟交卷成员、思考挂在句下，且不再补机械交接', () => {
+  /*
+   * 依赖派工下成员块按 dependsOn 展开，主纠错短句由 scheme-main 单独推出。
+   * 短句必须夹在「交卷成员」与「被他带上场的成员」之间；
+   * 短句出现后上一条消息变成 handoff，不能再当成交卷成员而补一条机械交接。
+   */
+  const plan = threeMemberPlan({
+    dependencyDispatch: true,
+    members: [
+      { key: 'game_play_design', title: '游戏玩法设计', role: 'WORK', dependsOn: [] },
+      { key: 'game_implement', title: '游戏实现', role: 'WORK', dependsOn: ['game_play_design'] }
+    ],
+    steps: [
+      { seq: 1, title: '游戏玩法设计', detail: '输出玩法方案' },
+      { seq: 2, title: '游戏实现', detail: '按所选语言写代码' }
+    ],
+    cursor: { stepIndex: 2, currentKey: 'game_implement', round: 1, state: 'DONE' }
+  })
+  const mainRoute = (text: string, id: string) => block({
+    kind: 'route', text, participantName: '游戏研发团队', participantKind: 'scheme-main', participantId: id
+  })
+  const mainThink = (text: string, id: string) => block({
+    kind: 'reasoning', text, participantName: '游戏研发团队', participantKind: 'scheme-main', participantId: id
+  })
+  const blocks: AssistantBlock[] = [
+    block({ kind: 'route', text: '路由到 游戏研发团队', participantName: '游戏研发团队', participantKind: 'scheme' }),
+    block({ kind: 'route', text: '游戏玩法设计（game_play_design）', participantName: '游戏玩法设计' }),
+    block({ kind: 'assistant', text: '## 验收标准\n\n- 3×3 棋盘', participantName: '游戏玩法设计' }),
+    block({
+      kind: 'file',
+      text: 'design.md',
+      participantName: '游戏玩法设计',
+      file: { fileName: 'design.md', size: 1200, downloadUrl: '/f/2' }
+    }),
+    mainRoute('无严重偏离，交给游戏实现', 'p-0-root-main-game_play_design-1'),
+    mainThink('设计稿针对井字棋，验收项齐全。', 'p-0-root-main-game_play_design-1'),
+    block({ kind: 'route', text: '游戏实现（game_implement）', participantName: '游戏实现' }),
+    block({ kind: 'assistant', text: '已实现井字棋', participantName: '游戏实现' })
+  ]
+  const conversation = buildMaRoundConversation({ turn: assistantTurn(blocks), plan })
+  assert.ok(conversation)
+  const designAt = conversation.messages.findIndex((message) => message.kind === 'member'
+    && message.title === '游戏玩法设计')
+  const noteAt = conversation.messages.findIndex((message) => message.kind === 'handoff'
+    && message.card.answer === '无严重偏离，交给游戏实现')
+  const implementAt = conversation.messages.findIndex((message) => message.kind === 'member'
+    && message.title === '游戏实现')
+  assert.ok(designAt >= 0 && noteAt >= 0 && implementAt >= 0)
+  assert.ok(designAt < noteAt, '短句在交卷成员之后')
+  assert.ok(noteAt < implementAt, '短句在被他带上场的成员之前')
+  const note = conversation.messages[noteAt]
+  assert.equal(note.title, '游戏研发团队', '短句仍署方案主')
+  assert.ok(note.card.steps.some((step) => step.type === 'reasoning'
+    && step.text.includes('验收项齐全')), '判定思考挂在这条短句下面')
+  assert.ok(!conversation.messages.some((message) => message.kind === 'handoff'
+    && (message.card.answer || '').includes('游戏玩法设计已完成')),
+  '主纠错已署过交接的地方不再补机械短句')
+  // 刷新 / 回放：同一份块再投影一次，短句与思考仍在原位，key 与顺序不变
+  const replay = buildMaRoundConversation({ turn: assistantTurn(blocks), plan })
+  assert.ok(replay)
+  assert.deepEqual(replay.messages.map((message) => message.key),
+    conversation.messages.map((message) => message.key))
+  assert.deepEqual(replay.progress, conversation.progress)
+})
+
+test('直播派工行沿用方案主身份时：短句后不再多出「本轮计划 N/M」第二条方案主消息', () => {
+  /*
+   * 手测现象：开关打开后交卷与下一位之间连着两句方案主——先「无严重偏离，交给游戏实现」，
+   * 紧接一句「本轮计划 2/2 · 游戏实现（game_implement）」。
+   * 根因：直播里方案主身份还没结束，下一位的派工 route 帧带着 scheme-main 到达，
+   * appendRoute 把它当成方案主的第二条路由，投影又把它当成交接短句。
+   * 现在派工行不再被方案主认领，投影按正文认出上场的成员，只留判定短句。
+   */
+  const plan = threeMemberPlan({
+    dependencyDispatch: true,
+    members: [
+      { key: 'game_play_design', title: '游戏玩法设计', role: 'WORK', dependsOn: [] },
+      { key: 'game_implement', title: '游戏实现', role: 'WORK', dependsOn: ['game_play_design'] }
+    ],
+    steps: [
+      { seq: 1, title: '游戏玩法设计', detail: '输出玩法方案' },
+      { seq: 2, title: '游戏实现', detail: '按所选语言写代码' }
+    ],
+    cursor: { stepIndex: 2, currentKey: 'game_implement', round: 1, state: 'DONE' }
+  })
+  const live = liveTurn()
+  appendRoute(live, '路由到 游戏研发团队', 'p-scheme', '游戏研发团队', true, {
+    participantKind: 'scheme',
+    participantDepth: 0
+  })
+  // 第一位成员上场时，方案主身份还停留在上一条（直播帧序真实形态）
+  appendRoute(live, '本轮计划 1/2 · 游戏玩法设计（game_play_design）', 'p-main-1', '游戏研发团队', undefined, {
+    participantKind: 'scheme-main'
+  })
+  appendText(live, 'assistant', '## 验收标准\n\n- 3×3 棋盘', 'p-design', '游戏玩法设计')
+  // 交卷后主判定：短句 + 思考，身份仍是方案主
+  appendRoute(live, '无严重偏离，交给游戏实现', 'p-main-2', '游戏研发团队', undefined, {
+    participantKind: 'scheme-main'
+  })
+  appendText(live, 'reasoning', '设计稿针对井字棋，验收项齐全。', 'p-main-2', '游戏研发团队', undefined, {
+    participantKind: 'scheme-main'
+  })
+  // 下一位的派工行也被误贴了方案主身份
+  appendRoute(live, '本轮计划 2/2 · 游戏实现（game_implement）', 'p-main-2', '游戏研发团队', undefined, {
+    participantKind: 'scheme-main'
+  })
+  appendText(live, 'assistant', '已实现井字棋', 'p-impl', '游戏实现')
+
+  const dispatch = live.blocks.find(
+    (item) => item.kind === 'route' && (item.text || '').includes('本轮计划 2/2'))
+  assert.equal(dispatch?.participantKind, undefined, '派工行不能带方案主身份，否则会多出一条方案主消息')
+
+  const conversation = buildMaRoundConversation({ turn: live, plan })
+  assert.ok(conversation)
+  const answers = conversation.messages.map((message) => `${message.kind}:${message.card.answer || ''}`)
+  assert.ok(!answers.some((text) => text.includes('本轮计划 2/2')),
+    '中栏不得再投影「本轮计划 N/M」：' + answers.join(' | '))
+  assert.ok(!JSON.stringify(conversation).includes('本轮计划 2/2'),
+    '投影任何字段（标题 / 步骤 / 正文）都不能漏出派工进度句')
+  const handoffs = conversation.messages.filter((message) => message.kind === 'handoff')
+  assert.deepEqual(handoffs.filter((message) => message.card.answer === '无严重偏离，交给游戏实现').length, 1,
+    '判定短句只出现一条，不能和进度句连成两条方案主消息')
+  const designAt = conversation.messages.findIndex((message) => message.kind === 'member'
+    && message.title === '游戏玩法设计')
+  const noteAt = conversation.messages.findIndex((message) => message.kind === 'handoff'
+    && message.card.answer === '无严重偏离，交给游戏实现')
+  const implementAt = conversation.messages.findIndex((message) => message.kind === 'member'
+    && message.title === '游戏实现')
+  assert.ok(designAt >= 0 && noteAt >= 0 && implementAt >= 0)
+  assert.ok(designAt < noteAt && noteAt < implementAt, '短句仍夹在交卷成员与下一位之间')
+  assert.ok(conversation.messages[noteAt].card.steps.some((step) => step.type === 'reasoning'
+    && step.text.includes('验收项齐全')), '判定思考仍挂在这条短句下面')
+})
+
+test('主及时纠错没有判定思考时只留短句，不出折叠也不塞平台说明句', () => {
+  /*
+   * 判定真跑过但模型没返回思考（或走了失败降级按无偏离继续）：
+   * 短句下面不能出现思考折叠，也不能拿「模型本次未返回判定思考…」这类平台句占位。
+   * 用户停下的机械收口同样由 scheme-main 推出，一样不带过程块。
+   */
+  const plan = threeMemberPlan()
+  const mainRoute = (text: string, id: string) => block({
+    kind: 'route', text, participantName: '游戏研发团队', participantKind: 'scheme-main', participantId: id
+  })
+  const blocks: AssistantBlock[] = [
+    block({ kind: 'route', text: '路由到 游戏研发团队', participantName: '游戏研发团队', participantKind: 'scheme' }),
+    block({ kind: 'route', text: '游戏玩法设计（game_play_design）', participantName: '游戏玩法设计' }),
+    block({ kind: 'assistant', text: '## 验收标准\n\n- 3×3 棋盘', participantName: '游戏玩法设计' }),
+    mainRoute('无严重偏离，交给游戏实现', 'p-0-root-main-game_play_design-1'),
+    block({ kind: 'route', text: '游戏实现（game_implement）', participantName: '游戏实现' }),
+    block({ kind: 'assistant', text: '已实现井字棋', participantName: '游戏实现' }),
+    mainRoute('已按要求停下本轮', 'p-0-root-main-stop-1')
+  ]
+  const conversation = buildMaRoundConversation({ turn: assistantTurn(blocks), plan })
+  assert.ok(conversation)
+  const judged = conversation.messages.find((message) => message.card.answer === '无严重偏离，交给游戏实现')
+  assert.ok(judged)
+  assert.deepEqual(judged.card.steps, [], '没有模型思考就不要出思考折叠')
+  const raw = JSON.stringify(conversation)
+  assert.ok(!raw.includes('模型本次未返回判定思考'), '平台占位句不能出现在短句下面')
+  const closure = conversation.messages.find((message) => message.card.answer === '已按要求停下本轮')
+  assert.ok(closure)
+  assert.ok(!closure.card.steps.some((step) => step.type === 'reasoning'),
+    '机械收口不是判定，不要补判定说明')
+})
+
+/**
+ * 依赖派工的两步计划：游戏玩法设计 → 游戏实现。
+ *
+ * @param implementTitle 游戏实现的展示名（用于角色名与名单名对不上的用例）
+ * @return 计划视图
+ */
+function designThenImplementPlan(implementTitle = '游戏实现'): TrialPlanView {
+  return threeMemberPlan({
+    dependencyDispatch: true,
+    members: [
+      { key: 'game_play_design', title: '游戏玩法设计', role: 'WORK' },
+      { key: 'game_implement', title: implementTitle, role: 'WORK', dependsOn: ['game_play_design'] }
+    ],
+    steps: [
+      { seq: 1, title: '游戏玩法设计', detail: '输出玩法方案' },
+      { seq: 2, title: implementTitle, detail: '按所选语言写代码' }
+    ],
+    cursor: { stepIndex: 2, currentKey: 'game_implement', round: 1, state: 'DONE' }
+  })
+}
+
+/**
+ * 续跑重放出来的两步计划：成员保留，但 {@code dependsOn} 已丢（停等恢复那一版计划帧的形态）。
+ *
+ * @return 计划视图
+ */
+function resumedTwoMemberPlan(): TrialPlanView {
+  const plan = designThenImplementPlan()
+  return {
+    ...plan,
+    members: (plan.members || []).map((member) => ({
+      key: member.key,
+      title: member.title,
+      role: member.role
+    }))
+  }
+}
+
+test('主及时纠错：计划帧丢了 dependsOn 时，晚到的「交给 X」仍排在 X 之前', () => {
+  /*
+   * 手测现象：续跑的那一轮，中栏先看到下一位交卷，再看到「无严重偏离，交给下一位」。
+   * 根因：短句块晚到（落在接收方访次之后），锚点回收只按 dependsOn 找接收方前置；
+   * 续跑重放的计划帧不带 dependsOn，于是放弃纠正，短句留在接收方自己后面。
+   * 锁：没有依赖也要退回接收方前一位，短句不得出现在 X 正文之后，机械交接也不补。
+   */
+  const plan = resumedTwoMemberPlan()
+  const live = liveTurn()
+  appendRoute(live, '路由到 游戏研发团队', 'p-scheme', '游戏研发团队', true, {
+    participantKind: 'scheme',
+    participantDepth: 0
+  })
+  appendRoute(live, '本轮计划 1/2 · 游戏玩法设计（game_play_design）', 'p-design', '游戏玩法设计', true, {
+    participantKind: 'agent'
+  })
+  appendText(live, 'assistant', '## 验收标准\n\n- 15×15 棋盘', 'p-design', '游戏玩法设计')
+  // 下一位的派工行先到：短句晚一拍才发（直播 / 回放重排都可能这样）
+  appendRoute(live, '本轮计划 2/2 · 游戏实现（game_implement）', 'p-impl', '游戏实现', true, {
+    participantKind: 'agent'
+  })
+  appendText(live, 'assistant', '已实现五子棋单页', 'p-impl', '游戏实现')
+  appendRoute(live, '无严重偏离，交给游戏实现', 'p-main-1', '游戏研发团队', undefined, {
+    participantKind: 'scheme-main'
+  })
+  appendText(live, 'reasoning', '规则稿验收项齐全，可以交实现。', 'p-main-1', '游戏研发团队', undefined, {
+    participantKind: 'scheme-main'
+  })
+
+  const conversation = buildMaRoundConversation({ turn: live, plan })
+  assert.ok(conversation)
+  const designAt = conversation.messages.findIndex((message) => message.kind === 'member'
+    && message.title === '游戏玩法设计')
+  const noteAt = conversation.messages.findIndex((message) => message.kind === 'handoff'
+    && message.card.answer === '无严重偏离，交给游戏实现')
+  const implementAt = conversation.messages.findIndex((message) => message.kind === 'member'
+    && message.title === '游戏实现')
+  assert.ok(designAt >= 0 && noteAt >= 0 && implementAt >= 0)
+  assert.ok(noteAt < implementAt, '短句不能落到被点名成员的正文之后：' + JSON.stringify(
+    conversation.messages.map((message) => message.card.answer || message.title)))
+  assert.ok(designAt < noteAt, '短句仍在交卷成员之后')
+  assert.ok(conversation.messages[noteAt].card.steps.some((step) => step.type === 'reasoning'
+    && step.text.includes('验收项齐全')), '判定思考挂在这条短句下面')
+  assert.ok(!conversation.messages.some((message) => message.kind === 'handoff'
+    && (message.card.answer || '').includes('已完成，交给')), '同一处不能再补机械交接')
+})
+
+test('主及时纠错：交回短句与返工上场行同文时，短句仍夹在上一版与返工之间', () => {
+  /*
+   * 后端把「存在严重偏离，交回 X」同时当返工成员自己的路由行：直播里这两帧文案完全一样。
+   * 旧口径按「同文去重」吞掉后者，返工正文就并进上一版卡片，中栏看起来是
+   * 「返工正文在前、交回短句在后」；回放有两条访次，两边顺序不一致。
+   * 锁：说话人不同就保留返工上场行，返工另起一版，短句夹在两版之间且带自己的判定思考。
+   */
+  const plan = resumedTwoMemberPlan()
+  const live = liveTurn()
+  appendRoute(live, '路由到 游戏研发团队', 'p-scheme', '游戏研发团队', true, {
+    participantKind: 'scheme',
+    participantDepth: 0
+  })
+  appendRoute(live, '本轮计划 1/2 · 游戏玩法设计（game_play_design）', 'p-design', '游戏玩法设计', true, {
+    participantKind: 'agent'
+  })
+  appendText(live, 'assistant', '第一版：写了别的模块', 'p-design', '游戏玩法设计')
+  // 判定短句（方案主）先到
+  appendRoute(live, '存在严重偏离，交回游戏玩法设计', 'p-main-1', '游戏研发团队', undefined, {
+    participantKind: 'scheme-main'
+  })
+  appendText(live, 'reasoning', '第一版与分工重复，需要交回重做。', 'p-main-1', '游戏研发团队', undefined, {
+    participantKind: 'scheme-main'
+  })
+  // 返工上场行与短句同文，但说话人是成员自己：不能被去重吞掉
+  appendRoute(live, '存在严重偏离，交回游戏玩法设计', 'p-design', '游戏玩法设计', undefined, {
+    participantKind: 'agent'
+  })
+  appendText(live, 'assistant', '第二版：只补玩法规则', 'p-design', '游戏玩法设计')
+  appendRoute(live, '本轮计划 2/2 · 游戏实现（game_implement）', 'p-impl', '游戏实现', true, {
+    participantKind: 'agent'
+  })
+  appendText(live, 'assistant', '已实现五子棋单页', 'p-impl', '游戏实现')
+
+  const conversation = buildMaRoundConversation({ turn: live, plan })
+  assert.ok(conversation)
+  const members = conversation.messages.filter((message) => message.kind === 'member')
+  assert.deepEqual(members.map((message) => message.title), ['游戏玩法设计', '游戏玩法设计', '游戏实现'],
+    '交回仍是同一成员的两个访次，返工正文不能并进上一版')
+  const noteAt = conversation.messages.findIndex((message) => message.kind === 'handoff'
+    && message.card.answer === '存在严重偏离，交回游戏玩法设计')
+  assert.ok(noteAt >= 0)
+  const firstAt = conversation.messages.findIndex((message) => message.kind === 'member'
+    && message.key === members[0].key)
+  const secondAt = conversation.messages.findIndex((message) => message.kind === 'member'
+    && message.key === members[1].key)
+  assert.ok(firstAt < noteAt && noteAt < secondAt, '短句必须夹在上一版与返工那一版之间')
+  assert.equal(conversation.messages.filter((message) => message.kind === 'handoff'
+    && message.card.answer === '存在严重偏离，交回游戏玩法设计').length, 1, '同一句判定只出一条')
+  assert.ok(conversation.messages[noteAt].card.steps.some((step) => step.type === 'reasoning'
+    && step.text.includes('分工重复')), '判定短句要认领自己的判定思考，不能只剩机械交回句')
+})
+
+test('主及时纠错：交回短句早于成员正文到达时，仍排在该成员交卷之后', () => {
+  /*
+   * 兜底分支：短句块比它挂靠的成员访次还早到，{@code note.anchor} 为空，
+   * 投影只能按「被点名的成员」回落位置。
+   * 「交回 X」点名的就是刚交卷的这位，必须落在 X 的交卷之后；
+   * 落到 X 第一次上场之前会把顺序读成「还没交卷就先被判偏离」。
+   */
+  const plan = designThenImplementPlan()
+  const blocks: AssistantBlock[] = [
+    block({ kind: 'route', text: '路由到 游戏研发团队', participantName: '游戏研发团队', participantKind: 'scheme' }),
+    block({
+      kind: 'route', text: '存在严重偏离，交回游戏玩法设计',
+      participantName: '游戏研发团队', participantKind: 'scheme-main', participantId: 'p-note-1'
+    }),
+    block({
+      kind: 'reasoning', text: '第一版与分工重复，需要交回重做。',
+      participantName: '游戏研发团队', participantKind: 'scheme-main', participantId: 'p-note-1'
+    }),
+    block({ kind: 'route', text: '游戏玩法设计（game_play_design）', participantName: '游戏玩法设计' }),
+    block({ kind: 'assistant', text: '## 验收标准\n\n- 3×3 棋盘', participantName: '游戏玩法设计' })
+  ]
+  const conversation = buildMaRoundConversation({ turn: assistantTurn(blocks), plan })
+  assert.ok(conversation)
+  const designAt = conversation.messages.findIndex((message) => message.kind === 'member'
+    && message.title === '游戏玩法设计')
+  const noteAt = conversation.messages.findIndex((message) => message.kind === 'handoff'
+    && message.card.answer === '存在严重偏离，交回游戏玩法设计')
+  assert.ok(designAt >= 0 && noteAt >= 0, '交卷成员与判定短句都要在')
+  assert.ok(designAt < noteAt, '交回短句落在该成员交卷之后，不能跑到他第一次上场之前')
+  assert.ok(conversation.messages[noteAt].card.steps.some((step) => step.type === 'reasoning'
+    && step.text.includes('分工重复')), '兜底落位也要保住判定思考')
+})
+
+test('主及时纠错：回放事件带判定思考时投影必须挂回短句（无思考则无折叠）', () => {
+  /*
+   * 后端续跑落库补上「身份行 → 短句 → 判定思考」之后，回放必须和直播一致。
+   * 锁两件事：has-thinking 的短句下必须有折叠；没有 reasoning 事件时不出空折叠，
+   * 且两者位置都仍在下一位开始之前。
+   */
+  const plan = resumedTwoMemberPlan()
+  const routeLine = '无严重偏离，交给游戏实现'
+  const thinkLine = '规则稿验收项齐全，可以交实现。'
+  const replay = (thinking: string | null) => {
+    const events = [
+      { id: 1, sessionId: 9, seq: 1, eventType: 'user', contentText: '做个五子棋' },
+      {
+        id: 2, sessionId: 9, seq: 2, eventType: 'participant',
+        contentText: JSON.stringify({ id: 'p-scheme', name: '游戏研发团队', kind: 'scheme', begin: true, depth: 0 })
+      },
+      { id: 3, sessionId: 9, seq: 3, eventType: 'route', contentText: '路由到 游戏研发团队' },
+      {
+        id: 4, sessionId: 9, seq: 4, eventType: 'participant',
+        contentText: JSON.stringify({ id: 'p-design', name: '游戏玩法设计', kind: 'agent', begin: true, depth: 1 })
+      },
+      {
+        id: 5, sessionId: 9, seq: 5, eventType: 'route',
+        contentText: '本轮计划 1/2 · 游戏玩法设计（game_play_design）'
+      },
+      { id: 6, sessionId: 9, seq: 6, eventType: 'assistant', contentText: '## 验收标准\n\n- 15×15 棋盘' },
+      {
+        id: 7, sessionId: 9, seq: 7, eventType: 'participant',
+        contentText: JSON.stringify({ id: 'p-main-1', name: '游戏研发团队', kind: 'scheme-main', begin: true })
+      },
+      { id: 8, sessionId: 9, seq: 8, eventType: 'route', contentText: routeLine },
+      ...(thinking ? [{ id: 9, sessionId: 9, seq: 9, eventType: 'reasoning', contentText: thinking }] : []),
+      {
+        id: 10, sessionId: 9, seq: 10, eventType: 'participant',
+        contentText: JSON.stringify({ id: 'p-impl', name: '游戏实现', kind: 'agent', begin: true, depth: 1 })
+      },
+      {
+        id: 11, sessionId: 9, seq: 11, eventType: 'route',
+        contentText: '本轮计划 2/2 · 游戏实现（game_implement）'
+      },
+      { id: 12, sessionId: 9, seq: 12, eventType: 'assistant', contentText: '已实现五子棋单页' }
+    ]
+    const turns = turnsFromEvents(events)
+    const assistant = turns.find((turn) => turn.role === 'assistant')
+    assert.ok(assistant)
+    const conversation = buildMaRoundConversation({ turn: assistant, plan })
+    assert.ok(conversation)
+    return conversation
+  }
+
+  const withThinking = replay(thinkLine)
+  const noteAt = withThinking.messages.findIndex((message) => message.kind === 'handoff'
+    && message.card.answer === routeLine)
+  const implementAt = withThinking.messages.findIndex((message) => message.kind === 'member'
+    && message.title === '游戏实现')
+  assert.ok(noteAt >= 0 && noteAt < implementAt, '回放里短句仍在下一位之前')
+  assert.ok(withThinking.messages[noteAt].card.steps.some((step) =>
+    step.type === 'reasoning' && step.text === thinkLine), '回放必须挂上判定思考')
+
+  const withoutThinking = replay(null)
+  const plainNote = withoutThinking.messages.find((message) => message.kind === 'handoff'
+    && message.card.answer === routeLine)
+  assert.ok(plainNote)
+  assert.deepEqual(plainNote.card.steps, [], '没有思考就不出空折叠')
+  assert.ok(!JSON.stringify(withoutThinking).includes('模型本次未返回判定思考'), '不塞平台占位句')
+})
+
+test('主及时纠错：直播判定短句丢了身份，也只出判定短句，不走成关开关的机械交接', () => {
+  /*
+   * 手测现象：开关一直开着、重启后新开一轮，中栏只剩「游戏玩法设计已完成，交给游戏实现」。
+   * 判定其实真的发了（落库有 scheme-main 短句），但直播里这条 route 的身份帧偶尔没贴到块上
+   * （begin 帧与短句帧同批到达 / 下一位派工行抢了身份），块上就没有 participantKind。
+   * 锁：缺身份时按正文认得出判定短句，机械交接不再露出来。
+   */
+  const plan = designThenImplementPlan()
+  const live = liveTurn()
+  appendRoute(live, '路由到 游戏研发团队', 'p-scheme', '游戏研发团队', true, {
+    participantKind: 'scheme',
+    participantDepth: 0
+  })
+  appendRoute(live, '本轮计划 1/2 · 游戏玩法设计（game_play_design）', 'p-design', '游戏玩法设计', true, {
+    participantKind: 'agent'
+  })
+  appendText(live, 'assistant', '## 验收标准\n\n- 3×3 棋盘', 'p-design', '游戏玩法设计')
+  // 判定短句：身份帧没贴到块上（无 id / 无 kind）
+  appendRoute(live, '无严重偏离，交给游戏实现', '', '')
+  appendRoute(live, '本轮计划 2/2 · 游戏实现（game_implement）', 'p-impl', '游戏实现', true, {
+    participantKind: 'agent'
+  })
+  appendText(live, 'assistant', '已实现井字棋', 'p-impl', '游戏实现')
+
+  const lost = live.blocks.find((item) => item.kind === 'route' && item.text === '无严重偏离，交给游戏实现')
+  assert.ok(lost)
+  assert.equal(lost?.participantKind, undefined, '用例前提：这条短句块上没有方案主身份')
+
+  const conversation = buildMaRoundConversation({ turn: live, plan })
+  assert.ok(conversation)
+  const raw = JSON.stringify(conversation)
+  assert.ok(!raw.includes('已完成，交给'), '开关开着时不能再出机械交接：' + raw)
+  assert.ok(!raw.includes('本轮计划'), '中栏交接处不投影派工进度句：' + raw)
+  assert.equal(conversation.messages
+    .filter((message) => message.card.answer === '无严重偏离，交给游戏实现').length, 1,
+  '判定短句只出一条')
+
+  const designAt = conversation.messages.findIndex((message) => message.kind === 'member'
+    && message.title === '游戏玩法设计')
+  const noteAt = conversation.messages.findIndex((message) => message.card.answer === '无严重偏离，交给游戏实现')
+  const implementAt = conversation.messages.findIndex((message) => message.kind === 'member'
+    && message.title === '游戏实现')
+  assert.ok(designAt >= 0 && noteAt >= 0 && implementAt >= 0)
+  assert.ok(designAt < noteAt && noteAt < implementAt, '短句仍夹在交卷成员与下一位之间')
+  assert.deepEqual(conversation.messages[noteAt].card.steps, [], '缺身份时短句不认领成员的思考，也不出空折叠')
+})
+
+test('主及时纠错：短句接收方与计划展示名对不上时，也不补机械交接', () => {
+  /*
+   * 后端短句按角色名写，名单展示名可能带后缀（「游戏实现（网页）」）。
+   * 接收方逐字对不上时，旧口径会当成「没有判定」再补一条机械交接；
+   * 锁：只要这一处确实落过「无严重偏离，交给…」的判定，就只留判定短句。
+   */
+  const plan = designThenImplementPlan('游戏实现（网页）')
+  const live = liveTurn()
+  appendRoute(live, '路由到 游戏研发团队', 'p-scheme', '游戏研发团队', true, {
+    participantKind: 'scheme',
+    participantDepth: 0
+  })
+  appendRoute(live, '本轮计划 1/2 · 游戏玩法设计（game_play_design）', 'p-design', '游戏玩法设计', true, {
+    participantKind: 'agent'
+  })
+  appendText(live, 'assistant', '## 验收标准\n\n- 3×3 棋盘', 'p-design', '游戏玩法设计')
+  appendRoute(live, '无严重偏离，交给游戏实现', 'p-main-1', '游戏研发团队', undefined, {
+    participantKind: 'scheme-main'
+  })
+  appendRoute(live, '本轮计划 2/2 · 游戏实现（网页）（game_implement）', 'p-impl', '游戏实现（网页）', true, {
+    participantKind: 'agent'
+  })
+  appendText(live, 'assistant', '已实现井字棋', 'p-impl', '游戏实现（网页）')
+
+  const conversation = buildMaRoundConversation({ turn: live, plan })
+  assert.ok(conversation)
+  const raw = JSON.stringify(conversation)
+  assert.ok(!raw.includes('已完成，交给'), '接收方名字对不上也不能退回机械交接：' + raw)
+  assert.equal(conversation.messages
+    .filter((message) => message.card.answer === '无严重偏离，交给游戏实现').length, 1,
+  '判定短句仍是唯一那句交接')
+
+  /*
+   * 刷新 / 回放：同一份时间线落库后再投影（route 不带身份，身份由前一条 participant 帧带出）。
+   * 顺序与中栏口径必须与直播一致，不能刷新后又多出一条机械交接。
+   */
+  const stored = turnsFromEvents([
+    { id: 1, sessionId: 9, seq: 1, eventType: 'user', contentText: '做一局井字棋' },
+    {
+      id: 2,
+      sessionId: 9,
+      seq: 2,
+      eventType: 'participant',
+      contentText: JSON.stringify({ id: 'p-scheme', name: '游戏研发团队', kind: 'scheme', begin: true, depth: 0 })
+    },
+    { id: 3, sessionId: 9, seq: 3, eventType: 'route', contentText: '路由到 游戏研发团队' },
+    {
+      id: 4,
+      sessionId: 9,
+      seq: 4,
+      eventType: 'participant',
+      contentText: JSON.stringify({ id: 'p-design', name: '游戏玩法设计', kind: 'agent', begin: true })
+    },
+    {
+      id: 5,
+      sessionId: 9,
+      seq: 5,
+      eventType: 'route',
+      contentText: '本轮计划 1/2 · 游戏玩法设计（game_play_design）'
+    },
+    { id: 6, sessionId: 9, seq: 6, eventType: 'assistant', contentText: '## 验收标准\n\n- 3×3 棋盘' },
+    {
+      id: 7,
+      sessionId: 9,
+      seq: 7,
+      eventType: 'participant',
+      contentText: JSON.stringify({ id: 'p-main-1', name: '游戏研发团队', kind: 'scheme-main', begin: true })
+    },
+    { id: 8, sessionId: 9, seq: 8, eventType: 'route', contentText: '无严重偏离，交给游戏实现' },
+    {
+      id: 9,
+      sessionId: 9,
+      seq: 9,
+      eventType: 'participant',
+      contentText: JSON.stringify({ id: 'p-impl', name: '游戏实现（网页）', kind: 'agent', begin: true })
+    },
+    {
+      id: 10,
+      sessionId: 9,
+      seq: 10,
+      eventType: 'route',
+      contentText: '本轮计划 2/2 · 游戏实现（网页）（game_implement）'
+    },
+    { id: 11, sessionId: 9, seq: 11, eventType: 'assistant', contentText: '已实现井字棋' }
+  ])
+  const storedTurn = stored.find((turn) => turn.role === 'assistant')
+  assert.ok(storedTurn)
+  const replay = buildMaRoundConversation({ turn: storedTurn, plan })
+  assert.ok(replay)
+  assert.deepEqual(replay.messages.map((message) => message.key),
+    conversation.messages.map((message) => message.key),
+    '刷新后消息归属与顺序不变')
+  assert.ok(!JSON.stringify(replay).includes('已完成，交给'), '刷新后也不能补出机械交接')
+})
+
+test('主及时纠错关闭：中栏只留机械交接，不出判定短句，也不出派工进度句', () => {
+  /*
+   * 开关关闭时后端根本不判定（没有 scheme-main 短句），中栏只能有机械交接棒。
+   * 锁：不出判定短句、不出「本轮计划 N/M」，交接句仍是「A 已完成，交给 X」。
+   */
+  const plan = designThenImplementPlan()
+  const live = liveTurn()
+  appendRoute(live, '路由到 游戏研发团队', 'p-scheme', '游戏研发团队', true, {
+    participantKind: 'scheme',
+    participantDepth: 0
+  })
+  appendRoute(live, '本轮计划 1/2 · 游戏玩法设计（game_play_design）', 'p-design', '游戏玩法设计', true, {
+    participantKind: 'agent'
+  })
+  appendText(live, 'assistant', '## 验收标准\n\n- 3×3 棋盘', 'p-design', '游戏玩法设计')
+  appendRoute(live, '本轮计划 2/2 · 游戏实现（game_implement）', 'p-impl', '游戏实现', true, {
+    participantKind: 'agent'
+  })
+  appendText(live, 'assistant', '已实现井字棋', 'p-impl', '游戏实现')
+
+  const conversation = buildMaRoundConversation({ turn: live, plan })
+  assert.ok(conversation)
+  const handoffs = conversation.messages
+    .filter((message) => message.kind === 'handoff')
+    .map((message) => message.card.answer)
+  assert.ok(handoffs.includes('游戏玩法设计已完成，交给游戏实现'),
+    '关闭时保留机械交接棒：' + handoffs.join(' | '))
+  const raw = JSON.stringify(conversation)
+  assert.ok(!raw.includes('无严重偏离'), '关闭时不能出现判定短句：' + raw)
+  assert.ok(!raw.includes('本轮计划'), '关闭时也不投影派工进度句：' + raw)
+})
+
+test('主及时纠错开关隔离：续跑计划帧丢了 dependsOn 时，关着补机械棒、开着只留判定短句', () => {
+  /*
+   * 真实续跑 / 停等恢复重放的计划帧：members 仍在，但 dependsOn 被写成空数组。
+   * 旧口径只在 deps 非空时出机械棒，deps 为空就整段吞掉；开关关着没有判定短句兜底，
+   * 交卷与下一成员之间于是整根消失。这里用同一份「丢依赖」计划分别锁开关两侧：
+   * - 关：必须补「A 已完成，交给 X」，且不出判定短句 / 派工进度句；
+   * - 开：同一处只能有判定短句，不能再退回机械棒。
+   */
+  const plan = resumedTwoMemberPlan()
+
+  const offLive = liveTurn()
+  appendRoute(offLive, '路由到 游戏研发团队', 'p-scheme', '游戏研发团队', true, {
+    participantKind: 'scheme',
+    participantDepth: 0
+  })
+  appendRoute(offLive, '本轮计划 1/2 · 游戏玩法设计（game_play_design）', 'p-design', '游戏玩法设计', true, {
+    participantKind: 'agent'
+  })
+  appendText(offLive, 'assistant', '## 验收标准\n\n- 15×15 棋盘', 'p-design', '游戏玩法设计')
+  appendRoute(offLive, '本轮计划 2/2 · 游戏实现（game_implement）', 'p-impl', '游戏实现', true, {
+    participantKind: 'agent'
+  })
+  appendText(offLive, 'assistant', '已实现五子棋单页', 'p-impl', '游戏实现')
+  const off = buildMaRoundConversation({ turn: offLive, plan })
+  assert.ok(off)
+  const offHandoffs = off.messages
+    .filter((message) => message.kind === 'handoff')
+    .map((message) => message.card.answer)
+  assert.ok(offHandoffs.includes('游戏玩法设计已完成，交给游戏实现'),
+    '计划帧丢 dependsOn 也不能吞掉机械交接棒：' + offHandoffs.join(' | '))
+  const offRaw = JSON.stringify(off)
+  assert.ok(!offRaw.includes('无严重偏离'), '关着不能出现判定短句：' + offRaw)
+  assert.ok(!offRaw.includes('本轮计划'), '关着也不能投影派工进度句：' + offRaw)
+
+  const onLive = liveTurn()
+  appendRoute(onLive, '路由到 游戏研发团队', 'p-scheme', '游戏研发团队', true, {
+    participantKind: 'scheme',
+    participantDepth: 0
+  })
+  appendRoute(onLive, '本轮计划 1/2 · 游戏玩法设计（game_play_design）', 'p-design', '游戏玩法设计', true, {
+    participantKind: 'agent'
+  })
+  appendText(onLive, 'assistant', '## 验收标准\n\n- 15×15 棋盘', 'p-design', '游戏玩法设计')
+  appendRoute(onLive, '无严重偏离，交给游戏实现', 'p-main-1', '游戏研发团队', undefined, {
+    participantKind: 'scheme-main'
+  })
+  appendText(onLive, 'reasoning', '规则稿验收项齐全，可以交实现。', 'p-main-1', '游戏研发团队', undefined, {
+    participantKind: 'scheme-main'
+  })
+  appendRoute(onLive, '本轮计划 2/2 · 游戏实现（game_implement）', 'p-impl', '游戏实现', true, {
+    participantKind: 'agent'
+  })
+  appendText(onLive, 'assistant', '已实现五子棋单页', 'p-impl', '游戏实现')
+  const on = buildMaRoundConversation({ turn: onLive, plan })
+  assert.ok(on)
+  const designAt = on.messages.findIndex((message) => message.kind === 'member'
+    && message.title === '游戏玩法设计')
+  const noteAt = on.messages.findIndex((message) => message.card.answer === '无严重偏离，交给游戏实现')
+  const implementAt = on.messages.findIndex((message) => message.kind === 'member'
+    && message.title === '游戏实现')
+  assert.ok(designAt >= 0 && noteAt >= 0 && implementAt >= 0)
+  assert.ok(designAt < noteAt && noteAt < implementAt,
+    '开着时判定短句仍夹在交卷与下一成员之间')
+  assert.ok(!on.messages.some((message) => message.kind === 'handoff'
+    && (message.card.answer || '').includes('已完成，交给')),
+    '开着时不能再退回机械交接：' + JSON.stringify(on.messages.map((message) => message.card.answer)))
+  assert.ok(on.messages[noteAt].card.steps.some((step) => step.type === 'reasoning'
+    && step.text.includes('验收项齐全')), '判定思考仍挂在这条短句下面')
+})
+
 test('主及时纠错：直播与落库回放走同一身份，刷新后判定思考仍挂在同一条短句下', () => {
   /*
    * 直播走 appendRoute / appendText，回放走 turnsFromEvents；两条路都要把
