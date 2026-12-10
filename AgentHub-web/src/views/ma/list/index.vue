@@ -597,6 +597,27 @@
               默认关闭；开着也只在缺人且打回 / 主纠错走不下去时补人，多数轮次仍按开跑计划执行。
             </span>
           </el-form-item>
+          <!--
+            模型综述同样依赖本轮计划成功收口：只有平台汇总真的会出时才显示，
+            避免出现「点开了却永远没有可挂载的收口卡」。与主及时纠错、动态加人彼此独立。
+          -->
+          <el-form-item v-if="isSerialMode && !isEntryScheme && form.config.maRoundPlanEnabled">
+            <template #label>
+              <span class="label-with-tip">
+                模型综述
+                <el-tooltip
+                  placement="top"
+                  content="打开且综述成功时，收口卡依次为模型思考、综述正文、产物，不再展示按环节拼接的平台汇总；模型不可用时降级为平台拼接。只看结构化结论，不喂思考与工具轨迹。"
+                >
+                  <el-icon class="tip-icon"><QuestionFilled /></el-icon>
+                </el-tooltip>
+              </span>
+            </template>
+            <el-switch v-model="form.config.maModelSummaryEnabled" />
+            <span class="field-hint block-hint">
+              默认关闭；关闭时收口只出平台拼接。综述成功时收口卡为模型思考、综述正文、产物；模型不可用时降级为平台拼接，产物仍在，整轮仍算成功收口。
+            </span>
+          </el-form-item>
         </section>
         </el-tab-pane>
         </el-tabs>
@@ -882,7 +903,9 @@ function defaultConfig(): MaRuntimeConfig {
     // 主及时纠错默认关闭：关闭时交接不调模型，偏离仍由检查角色验收
     maTimelyCorrection: false,
     // 动态加人默认关闭：关闭时本轮计划锁名单，与现网逐字一致
-    maDynamicAdd: false
+    maDynamicAdd: false,
+    // 模型综述默认关闭：关闭时收口只出平台汇总，不额外调模型
+    maModelSummaryEnabled: false
   }
 }
 
@@ -1157,7 +1180,9 @@ function editableSnapshot(state: MaFormState = form) {
       // 主及时纠错开关同样进脏检查
       maTimelyCorrection: state.config.maTimelyCorrection === true,
       // 动态加人开关同样进脏检查：只拨开关也算有改动
-      maDynamicAdd: state.config.maDynamicAdd === true
+      maDynamicAdd: state.config.maDynamicAdd === true,
+      // 模型综述开关同样进脏检查：只拨开关也算有改动
+      maModelSummaryEnabled: state.config.maModelSummaryEnabled === true
     },
     candidates: state.candidates.map((item) => ({
       targetType: item.targetType || 'AGENT',

@@ -419,7 +419,159 @@ test('收口分组只改展示：结构、加粗与线路标题都在同一张�
   assert.match(turnView, /\.ma-closing-name\s*\{[^}]*font-weight/)
   // 共享参与者卡只多一个可选的框内正文插槽，默认仍走 Markdown
   assert.match(card, /<slot name="answer-body">/)
-  // 结构字段来自收口 JSON，不是从纯文本里猜
+  // 结构字段来自收口 JSON，不是从纯文本里猜；综述成功时这张卡不再建平台拼接行
   assert.match(conversation, /lanes: closingLanesOf\(parsed\.lanes\)/)
-  assert.match(conversation, /closingLanes: built\.lanes/)
+  assert.match(conversation, /closingLanes: summary \? undefined : built\.lanes/)
+})
+
+test('综述成功时收口卡只留模型思考、综述正文与产物', () => {
+  const withSummary = JSON.stringify({
+    roundClosing: true,
+    planId: 'ma-plan-740',
+    text: '游戏实现：已写好\n代码检查：通过：规则满足',
+    lanes: [
+      {
+        members: [
+          { name: '游戏实现', conclusion: '已写好' },
+          { name: '代码检查', conclusion: '通过：规则满足' }
+        ]
+      }
+    ],
+    artifacts: [{ fileName: 'game.html', size: 40, participantId: 'p-impl', participantName: '游戏实现' }],
+    modelSummary: '本轮已完成实现，检查通过。',
+    modelThinking: '先看结论，再写综述。'
+  })
+  const conversation = buildMaRoundConversation({ turn: closingTurnOf(withSummary), plan: plan() })
+  assert.ok(conversation)
+  const closing = conversation.messages.find((message) => message.key.startsWith('ma-closing:'))
+  assert.ok(closing)
+  // 成功时平台按环节拼接的正文不渲染：不建行、不分组、也不藏进折叠
+  assert.equal(closing.closingLines, undefined)
+  assert.equal(closing.closingLanes, undefined)
+  assert.equal(closing.card.answer, '本轮已完成实现，检查通过。')
+  // 本次综述调用的思考进共享参与者卡的折叠，与成员卡同一套
+  assert.equal(closing.modelThinking, '先看结论，再写综述。')
+  assert.equal(closing.card.steps.length, 1)
+  assert.equal(closing.card.steps[0].type, 'reasoning')
+  assert.equal(closing.card.steps[0].text, '先看结论，再写综述。')
+  // 产物仍挂在这张收口卡下面
+  assert.equal(closing.artifacts?.length, 1)
+  // 同一张卡，不另起成员消息
+  assert.equal(conversation.messages.filter((message) => message.key.startsWith('ma-closing:')).length, 1)
+})
+
+test('直播快照把汇总与综述并成两个 JSON 时，综述与思考仍回读到同一张卡', () => {
+  // 平台汇总先推一条，随后同一参与者补一条带 modelSummary / modelThinking 的完整收口；
+  // 直播镜像会把两段正文并进同一条事件，解析时要从首个配平对象之后找回这两个字段。
+  const base = JSON.stringify({
+    roundClosing: true,
+    planId: 'ma-plan-740',
+    text: '游戏实现：已写好',
+    lanes: [{ members: [{ name: '游戏实现', conclusion: '已写好' }] }],
+    artifacts: []
+  })
+  const patch = JSON.stringify({
+    roundClosing: true,
+    planId: 'ma-plan-740',
+    text: '游戏实现：已写好',
+    lanes: [{ members: [{ name: '游戏实现', conclusion: '已写好' }] }],
+    artifacts: [],
+    modelSummary: '本轮已交付实现。',
+    modelThinking: '先核对结论。'
+  })
+  const conversation = buildMaRoundConversation({
+    turn: closingTurnOf(`${base}${patch}`),
+    plan: plan()
+  })
+  assert.ok(conversation)
+  const closing = conversation.messages.find((message) => message.key.startsWith('ma-closing:'))
+  assert.ok(closing)
+  assert.equal(closing.modelSummary, '本轮已交付实现。')
+  assert.equal(closing.modelThinking, '先核对结论。')
+  assert.equal(closing.card.answer, '本轮已交付实现。')
+  assert.equal(closing.closingLanes, undefined)
+  assert.equal(closing.card.steps[0]?.text, '先核对结论。')
+})
+
+test('本次综述没有思考文本时从综述正文开始，不留空折叠', () => {
+  const withSummary = JSON.stringify({
+    roundClosing: true,
+    planId: 'ma-plan-740',
+    text: '游戏实现：已写好',
+    lanes: [{ members: [{ name: '游戏实现', conclusion: '已写好' }] }],
+    artifacts: [],
+    modelSummary: '本轮已交付实现。'
+  })
+  const conversation = buildMaRoundConversation({ turn: closingTurnOf(withSummary), plan: plan() })
+  assert.ok(conversation)
+  const closing = conversation.messages.find((message) => message.key.startsWith('ma-closing:'))
+  assert.ok(closing)
+  assert.equal(closing.modelSummary, '本轮已交付实现。')
+  assert.equal(closing.modelThinking, undefined)
+  assert.equal(closing.card.steps.length, 0)
+})
+
+test('没开开关 / 综述失败的历史收口保持平台拼接，没有综述与思考', () => {
+  const plain = JSON.stringify({
+    roundClosing: true,
+    planId: 'ma-plan-740',
+    text: '游戏实现：已写好',
+    lanes: [{ members: [{ name: '游戏实现', conclusion: '已写好' }] }],
+    artifacts: [{ fileName: 'game.html', size: 40, participantId: 'p-impl', participantName: '游戏实现' }]
+  })
+  const conversation = buildMaRoundConversation({ turn: closingTurnOf(plain), plan: plan() })
+  assert.ok(conversation)
+  const closing = conversation.messages.find((message) => message.key.startsWith('ma-closing:'))
+  assert.ok(closing)
+  assert.equal(closing.modelSummary, undefined)
+  assert.equal(closing.modelThinking, undefined)
+  assert.equal(closing.card.steps.length, 0)
+  assert.equal(closing.closingLines?.length, 1)
+  assert.equal(closing.card.answer?.includes('已写好'), true)
+  assert.equal(closing.artifacts?.length, 1)
+})
+
+test('渲染层在综述成功时不画平台拼接，但保留思考折叠与产物位', () => {
+  const turnView = readSrc('src/components/runtime/ma/MaRoundTurn.vue')
+  // 平台线路只在没有综述时渲染；综述只出正文一块
+  assert.match(turnView, /v-if="!message\.modelSummary"/)
+  assert.match(turnView, /v-if="message\.modelSummary"/)
+  // 思考走卡片 steps，上方是共享折叠；产物仍在 after-body
+  assert.match(turnView, /#after-body/)
+})
+
+test('综述成功的收口卡不出「综述」小标题，正文仍在且产物仍在正文下面', () => {
+  const turnView = readSrc('src/components/runtime/ma/MaRoundTurn.vue')
+  // 取综述正文那一块单独看：正文段带 modelSummary，上方没有任何小标题
+  const start = turnView.indexOf('class="ma-closing-summary"')
+  assert.ok(start > 0)
+  const end = turnView.indexOf('</section>', start)
+  assert.ok(end > start)
+  const section = turnView.slice(start, end)
+  assert.match(section, /class="ma-closing-summary-text">\{\{ message\.modelSummary \}\}/)
+  // 小标题「综述」已经去掉：不论直播、刷新还是回放都走这同一处模板
+  assert.doesNotMatch(turnView, /ma-round-lane-head">综述/)
+  assert.doesNotMatch(section, />综述</)
+  // 产物仍挂在这张卡正文之后的 after-body 里
+  const afterBody = turnView.indexOf('#after-body')
+  const summary = turnView.indexOf('class="ma-closing-summary"')
+  assert.ok(afterBody > summary)
+  assert.match(turnView.slice(afterBody), /message\.artifacts/)
+})
+
+test('综述成功时思考折叠仍在正文上面，与成员卡同一处；无思考文本不留空折叠', () => {
+  const card = readSrc('src/components/runtime/workbench/chat/WorkbenchActorCard.vue')
+  // 思考折叠就在共享参与者卡里：FoldSection 排在正文插槽 #answer-body 之前，
+  // 所以同一张收口卡从上到下是「思考 → 正文 → （after-body）产物」
+  const fold = card.indexOf('<FoldSection')
+  const answerBody = card.indexOf('<slot name="answer-body">')
+  assert.ok(fold > 0)
+  assert.ok(answerBody > fold)
+  // 标题与成员卡同一套文案，不另造一个「综述」标题
+  assert.match(card, /label="thoughtToggleLabel\(\)"/)
+  assert.match(card, /思考与工具执行过程/)
+  // 折叠只画推理正文；没有思考文本时投影不塞 step，这里也就不会画空折叠
+  assert.match(card, /v-if="actorThinkingText\(card\)"/)
+  assert.match(readSrc('src/components/runtime/ma/maRoundConversation.ts'),
+    /steps: thinking \? \[\{ type: 'reasoning',/)
 })

@@ -5,9 +5,11 @@ import com.agenthub.runtime.application.TurnInterrupt;
 import com.agenthub.runtime.domain.model.EffectiveLimits;
 import com.agenthub.runtime.domain.model.AgentChoice;
 import com.agenthub.runtime.domain.model.ChoiceCapture;
+import com.agenthub.runtime.domain.model.EventType;
 import com.agenthub.runtime.domain.model.MemoryFact;
 import com.agenthub.runtime.domain.model.MeterScope;
 import com.agenthub.runtime.domain.model.TrialPlan;
+import com.agenthub.runtime.domain.model.TrialTrace;
 import com.agenthub.runtime.domain.model.TrialTurn;
 import com.agenthub.runtime.domain.service.CauseDigest;
 import com.agenthub.runtime.domain.service.ChoiceCaptureHolder;
@@ -570,6 +572,27 @@ public class ReActTrialExecutor {
     }
 
     /**
+     * 方案本轮计划的「模型综述」：平台汇总发出后的一次单轮补充，不挂工具、不流进对话。
+     *
+     * <p>与 {@link #evaluate} 同一条单轮出站能力，只换内部用途标记：正文是机器 JSON，
+     * 由调用方解析成一段短综述再挂回同一张收口卡，不能把机器 JSON 当成助手正文推出。
+     * 本次调用自己的思考随返回值交给调用方，与综述一起落进同一张收口卡的 JSON，
+     * 直播、刷新、回放才能读到同一段思考；没有思考块时返回空串，不补假文案。
+     * 失败 / 超时由调用方按「降级为平台拼接」处理，不改变整轮已成功收口的结论。
+     *
+     * @param scope    方案模型 / 会话
+     * @param prompt   综述系统提示（含 JSON 契约，已带平台 L1 前缀）
+     * @param userText 收口 JSON 里的结构化字段（结论、检查句、线路标签、产物指针）
+     * @param limits   本次综述上限（1 次 LLM、不挂工具）
+     * @return 模型原文 + 本次调用的思考；超时或失败时抛 {@link TrialFailure}
+     */
+    public StreamedAnswer evaluateRoundSummary(MeterScope scope, String prompt, String userText,
+                                               EffectiveLimits limits) {
+        return oneShotStreamed(scope, "trial-ma-round-summary", prompt, userText, limits,
+                "方案综述超时", "方案综述失败", null);
+    }
+
+    /**
      * 多子终答汇总：用父 Router 模型做一轮连贯答复。不挂工具。
      * LLM span 挂在调用方当前 bind 的父步骤下（通常是 ROUTE）。
      *
@@ -750,7 +773,8 @@ public class ReActTrialExecutor {
             // 收尾会把「流里没推过的正文 / 思考 / 工具」补齐，因此这里拿到的就是最终正文
             TrialTurn turn = collector.finish();
             String text = turn.getAssistantText() == null ? "" : turn.getAssistantText();
-            return new StreamedAnswer(text, progress != null && !text.isBlank());
+            // 本次调用自己的思考（仅 ThinkingBlock）：调用方按需挂到自己的卡片上，不混进正文
+            return new StreamedAnswer(text, progress != null && !text.isBlank(), reasoningTextOf(turn));
         } catch (TrialFailure ex) {
             logIfCaused(failLabel + "（已映射）", ex);
             throw ex;
@@ -779,6 +803,37 @@ public class ReActTrialExecutor {
     }
 
     /**
+     * 取本轮单轮调用自己的思考正文：只认 REASONING trace，按事件顺序拼接。
+     *
+     * <p>思考可能来自流式 ThinkingBlock，也可能只在最终消息上出现；两种都由
+     * {@link TrialEventCollector#finish()} 收进同一个 traces。没有思考时返回空串，
+     * 调用方据此不画空折叠行，也不补假文案。
+     *
+     * @param turn 本次单轮调用的结果；可空
+     * @return 思考正文；没有时为空串
+     */
+    private static String reasoningTextOf(TrialTurn turn) {
+        if (turn == null || turn.getTraces() == null || turn.getTraces().isEmpty()) {
+            return "";
+        }
+        StringBuilder out = new StringBuilder();
+        for (TrialTrace trace : turn.getTraces()) {
+            if (trace == null || trace.getType() != EventType.REASONING) {
+                continue;
+            }
+            String text = trace.getContent();
+            if (text == null || text.isBlank()) {
+                continue;
+            }
+            if (!out.isEmpty()) {
+                out.append('\n');
+            }
+            out.append(text.trim());
+        }
+        return out.toString();
+    }
+
+    /**
      * 有会话号才登记中断。单测或没有会话的调用不占登记。
      *
      * @param scope 计量范围，可空
@@ -798,8 +853,14 @@ public class ReActTrialExecutor {
      *
      * @param text      正文；空串表示模型没给出可用内容
      * @param delivered 正文是否已经推给 progress（true 时调用方禁止再整段补推，否则页面重影）
+     * @param thinking  本次调用自己的思考（仅 ThinkingBlock）；没有思考块时为空串
      */
-    public record StreamedAnswer(String text, boolean delivered) {
+    public record StreamedAnswer(String text, boolean delivered, String thinking) {
+
+        /** 兼容旧调用：只关心正文与投递状态时，思考按空串处理。 */
+        public StreamedAnswer(String text, boolean delivered) {
+            this(text, delivered, "");
+        }
 
         /**
          * 流里一条事件都没有：既没有正文也没有可投递内容。
@@ -807,7 +868,7 @@ public class ReActTrialExecutor {
          * @return 空结果
          */
         public static StreamedAnswer empty() {
-            return new StreamedAnswer("", false);
+            return new StreamedAnswer("", false, "");
         }
     }
 

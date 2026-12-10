@@ -528,6 +528,10 @@ public class MaDefAppService {
             if (req.getMaDynamicAdd() != null) {
                 config.setMaDynamicAdd(req.getMaDynamicAdd());
             }
+            // 模型综述：同样未带保留原值；与本轮计划 / 主及时纠错彼此独立
+            if (req.getMaModelSummaryEnabled() != null) {
+                config.setMaModelSummaryEnabled(req.getMaModelSummaryEnabled());
+            }
         }
         return config;
     }
@@ -952,6 +956,8 @@ public class MaDefAppService {
         resp.setMaTimelyCorrection(config.maTimelyCorrectionOn());
         // 动态加人同一口径回显；未配置 / 旧方案为 false，页面据此渲染真实开关
         resp.setMaDynamicAdd(config.maDynamicAddOn());
+        // 模型综述：缺省按关闭回显；与主及时纠错 / 动态加人彼此独立
+        resp.setMaModelSummaryEnabled(config.maModelSummaryOn());
         return resp;
     }
 

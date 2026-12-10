@@ -132,6 +132,20 @@ export interface MaRoundMessage {
    */
   closingLanes?: ClosingLaneView[]
   /**
+   * 模型综述成功时的综述正文；只在同一张收口卡上展示，空串 / 缺省不渲染。
+   *
+   * <p>有它时这张卡不再渲染 {@link closingLines} / {@link closingLanes} 的平台拼接，
+   * 顺序固定为「模型思考 → 综述正文 → 产物」；历史轮次、开关关闭或模型不可用时没有这一块。
+   */
+  modelSummary?: string
+  /**
+   * 本次综述调用自己的思考；与 {@link modelSummary} 同生同灭。
+   *
+   * <p>它进共享参与者卡的思考折叠（与成员卡同一套），放在综述正文上面；
+   * 没有思考文本时缺省，不画空折叠。它不是成员的思考，也不曾被喂给综述模型。
+   */
+  modelThinking?: string
+  /**
    * 这条机械交接应落进哪条线路块（仅新两路计划、且交接前后两位在同一路时有值）。
    *
    * <p>有值时进对应线路块，夹在该路成员卡之间；跨路交接、开场、整轮停等 / 失败 / 收口
@@ -979,7 +993,9 @@ function closingDisplayLineOf(line: string, name?: string): ClosingDisplayLine {
   return { text: line, name: line.slice(0, at), rest: line.slice(at) }
 }
 
-/** 从助手块上读出的一份收口；下载地址要等整轮块齐了再对。 */
+/**
+ * 从助手块上读出的一份收口；下载地址要等整轮块齐了再对。
+ */
 interface RoundClosing {
   planId: string
   text: string
@@ -987,6 +1003,14 @@ interface RoundClosing {
   artifacts: MaRoundArtifact[]
   /** 线路结构（各线路与其中成员的名称、结论）；旧扁平 text 没有，为空数组 */
   lanes: ClosingLaneSource[]
+  /**
+   * 模型综述成功时的综述正文；没开开关、模型失败或历史轮次为空串。
+   *
+   * <p>它与平台正文挂在同一张收口卡上，不另起成员卡；非空时平台拼接不再渲染。
+   */
+  modelSummary: string
+  /** 本次综述调用自己的思考；与 {@link modelSummary} 同生同灭，空串表示不画思考折叠 */
+  modelThinking: string
 }
 
 /** 收口 JSON 里的一条线路原样结构 */
@@ -1033,7 +1057,9 @@ function readRoundClosing(block: AssistantBlock): RoundClosing | undefined {
     text,
     participantName: (block.participantName || '').trim(),
     artifacts: artifactsOf(parsed.artifacts),
-    lanes: closingLanesOf(parsed.lanes)
+    lanes: closingLanesOf(parsed.lanes),
+    modelSummary: typeof parsed.modelSummary === 'string' ? parsed.modelSummary.trim() : '',
+    modelThinking: typeof parsed.modelThinking === 'string' ? parsed.modelThinking.trim() : ''
   }
 }
 
@@ -1053,16 +1079,53 @@ function parseClosingObject(raw: string): {
   text?: unknown
   artifacts?: unknown
   lanes?: unknown
+  modelSummary?: unknown
+  modelThinking?: unknown
 } | undefined {
   try {
     return JSON.parse(raw) as Record<string, unknown>
   } catch {
     // 继续尝试只解析第一个配平对象
   }
+  const first = balancedObjectAt(raw, 0)
+  if (!first) {
+    return undefined
+  }
+  /*
+   * 直播快照会把平台汇总与随后补的综述按「同一参与者 + 正文」并成一条，
+   * 变成两个 JSON 对象首尾相接。第一个对象已给出平台正文；若它没有综述 / 思考字段，
+   * 再往后找一个对象补上，刷新时不至于把综述与思考丢掉。
+   */
+  const extra = balancedObjectAt(raw, first.end)
+  if (extra) {
+    for (const key of ['modelSummary', 'modelThinking'] as const) {
+      const found = extra.value[key]
+      if (first.value[key] == null && typeof found === 'string') {
+        first.value[key] = found
+      }
+    }
+  }
+  return first.value
+}
+
+/**
+ * 从 {@code from} 起找第一个配平的花括号对象并解析。
+ *
+ * <p>字符串里的花括号与转义不参与配平；解析失败返回 undefined，由调用方决定是否放弃。
+ *
+ * @param raw  去空白后的块正文
+ * @param from 起始下标
+ * @return 解析出的对象与对象结束后的下标
+ */
+function balancedObjectAt(
+  raw: string,
+  from: number
+): { value: Record<string, unknown>; end: number } | undefined {
   let depth = 0
   let inString = false
   let escaped = false
-  for (let index = 0; index < raw.length; index++) {
+  let start = -1
+  for (let index = Math.max(0, from); index < raw.length; index++) {
     const ch = raw[index]
     if (inString) {
       if (escaped) {
@@ -1077,12 +1140,19 @@ function parseClosingObject(raw: string): {
     if (ch === '"') {
       inString = true
     } else if (ch === '{') {
+      if (depth === 0) {
+        start = index
+      }
       depth++
     } else if (ch === '}') {
       depth--
-      if (depth === 0) {
+      if (depth === 0 && start >= 0) {
         try {
-          return JSON.parse(raw.slice(0, index + 1)) as Record<string, unknown>
+          const value = JSON.parse(raw.slice(start, index + 1)) as Record<string, unknown>
+          if (value && typeof value === 'object') {
+            return { value, end: index + 1 }
+          }
+          return undefined
         } catch {
           return undefined
         }
@@ -1228,8 +1298,13 @@ function closingBodyOf(closing: RoundClosing): {
 /**
  * 方案收口卡。署名用方案真实名称，「方案」只是标签。
  *
- * <p>正文按句放进卡片答案，类型用综答，避免整段被四行「展开全文」收起；
- * 展示时按 {@link ClosingLaneView} 分组、只把成员名加粗，线路标题用中栏同一套轻样式。
+ * <p>两种形态共用同一张卡、同一个顺序：
+ * <ul>
+ *   <li>综述成功：卡片从上到下是「模型思考 → 综述正文 → 产物」，平台按环节拼接的正文
+ *       不渲染（JSON 里仍保留，供降级与旧读取路径使用）；思考进共享参与者卡的折叠区，
+ *       与成员卡同一套；没有思考文本时从综述正文开始，不留空折叠。</li>
+ *   <li>开关关闭 / 模型不可用：仍是原来的平台拼接收口，下面是产物。</li>
+ * </ul>
  * 产物不进 {@code card.files}，只放在 {@code artifacts}，成员卡上的文件还在，
  * 下面用同一套文件卡引用它们。
  *
@@ -1252,17 +1327,24 @@ function closingMessageOf(
     ...item,
     downloadUrl: downloadUrlOf(turn, item.fileName, item.participantId)
   }))
-  // 句与句之间空一行，Markdown 才不会把相邻结论粘成一段；每句都是完整结论，不再拆出后半段
-  const built = closingBodyOf(closing)
-  const visible = built.lines.map((line) => line.text).join('\n\n')
+  const summary = (closing.modelSummary || '').trim()
+  const thinking = summary ? (closing.modelThinking || '').trim() : ''
+  /*
+   * 综述成功时不再建平台拼接行：卡片正文只放模型写的这段，思考挂在卡片 steps 上。
+   * 没有综述时完全沿用原投影，平台拼接与旧扁平 text 的行为不变。
+   */
+  const built = summary ? { lanes: [] as ClosingLaneView[], lines: [] as ClosingDisplayLine[] } : closingBodyOf(closing)
+  const visible = summary || built.lines.map((line) => line.text).join('\n\n')
   return {
     key: `ma-closing:${closing.planId || planId}`,
     kind: 'handoff',
     title,
     streaming: false,
     artifacts,
-    closingLines: built.lines,
-    closingLanes: built.lanes,
+    closingLines: summary ? undefined : built.lines,
+    closingLanes: summary ? undefined : built.lanes,
+    modelSummary: summary || undefined,
+    modelThinking: thinking || undefined,
     card: {
       key: `ma-closing-card:${closing.planId || planId}`,
       // conclusion：正文不进四行「展开全文」。角标仍由 roleLabel「方案」决定
@@ -1270,7 +1352,8 @@ function closingMessageOf(
       title,
       roleLabel: '方案',
       lines: [],
-      steps: [],
+      // 思考折叠与成员卡同一套；没有思考文本时不塞空 step，组件不会画空折叠行
+      steps: thinking ? [{ type: 'reasoning', title: '推理', text: thinking }] : [],
       answer: visible,
       errors: [],
       files: [],

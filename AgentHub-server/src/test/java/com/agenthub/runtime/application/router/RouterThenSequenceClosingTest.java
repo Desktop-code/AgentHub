@@ -2,6 +2,7 @@ package com.agenthub.runtime.application.router;
 
 import com.agenthub.agent.domain.model.AgentDef;
 import com.agenthub.agent.domain.model.AgentRoute;
+import com.agenthub.agent.domain.model.AgentRuntimeConfig;
 import com.agenthub.runtime.domain.model.ParticipantView;
 import com.agenthub.runtime.domain.model.TrialTurn;
 import com.agenthub.runtime.domain.service.TrialProgress;
@@ -10,6 +11,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -98,6 +100,106 @@ class RouterThenSequenceClosingTest {
         assertEquals(1, docs.size());
         assertTrue(docs.get(0).text().contains("游戏实现：已写好"));
         assertFalse(docs.get(0).text().contains("方案主"));
+        // 开关未打开：收口只有平台拼接与产物，没有综述正文，也没有综述思考
+        assertFalse(docs.get(0).bodyJson().contains("modelSummary"), docs.get(0).bodyJson());
+        assertFalse(docs.get(0).bodyJson().contains("modelThinking"), docs.get(0).bodyJson());
+        // 开关未打开：一次综述模型调用都不该发生
+        verify(answers, never()).summarizeRoundClosing(any(), any(), anyString(), anyLong(), anyLong(), anyLong());
+    }
+
+    @Test
+    void modelSummarySwitchOnKeepsClosingAndAppendsSummary() {
+        RoutedIntent impl = intent("game_implement", "游戏实现", "按规则写代码");
+        List<RoutedIntent> roster = List.of(impl);
+        ChildOutcome outcome = done(impl, "已写好");
+        SchemeRoundPlanTracker tracker = SchemeRoundPlanTracker.start(3L, 0, "", "1", roster, progress);
+        tracker.finish(List.of(outcome));
+        when(answers.summarizeRoundClosing(any(), any(), anyString(), anyLong(), anyLong(), anyLong()))
+                .thenReturn(Optional.of(new AnswerAggregator.RoundSummary(
+                        "本轮已完成实现，检查通过。", "先看结论，再写综述。")));
+
+        AgentRuntimeConfig runtime = new AgentRuntimeConfig();
+        runtime.setMaModelSummaryEnabled(true);
+        topology.finishSerial(tracker, "游戏研发团队", roster, List.of(outcome), List.of(outcome),
+                null, null, null, runtime, "问", 1L, 2L, 3L, progress, null, null);
+
+        // 平台汇总先推一次；综述补上后再推同一张收口卡的完整 JSON（含思考）
+        verify(progress, times(2)).assistant(anyString());
+        List<RoundPlanClosing.Document> docs = RoundPlanClosing.drain();
+        assertEquals(1, docs.size());
+        assertTrue(docs.get(0).bodyJson().contains("\"roundClosing\":true"), docs.get(0).bodyJson());
+        assertTrue(docs.get(0).bodyJson().contains("\"modelSummary\":\"本轮已完成实现，检查通过。\""),
+                docs.get(0).bodyJson());
+        assertTrue(docs.get(0).bodyJson().contains("\"modelThinking\":\"先看结论，再写综述。\""),
+                docs.get(0).bodyJson());
+        // 平台拼接仍留在 JSON / text 里：降级与旧读取路径还要用
+        assertTrue(docs.get(0).bodyJson().contains("\"text\""), docs.get(0).bodyJson());
+        assertTrue(docs.get(0).text().contains("游戏实现：已写好"));
+    }
+
+    @Test
+    void modelSummaryWithoutThinkingStillKeepsTheCard() {
+        RoutedIntent impl = intent("game_implement", "游戏实现", "按规则写代码");
+        List<RoutedIntent> roster = List.of(impl);
+        ChildOutcome outcome = done(impl, "已写好");
+        SchemeRoundPlanTracker tracker = SchemeRoundPlanTracker.start(3L, 0, "", "1", roster, progress);
+        tracker.finish(List.of(outcome));
+        // 这次调用没有思考文本：综述照挂，但不写 modelThinking，前端因此不画空折叠
+        when(answers.summarizeRoundClosing(any(), any(), anyString(), anyLong(), anyLong(), anyLong()))
+                .thenReturn(Optional.of(new AnswerAggregator.RoundSummary("本轮已完成实现。", "")));
+
+        AgentRuntimeConfig runtime = new AgentRuntimeConfig();
+        runtime.setMaModelSummaryEnabled(true);
+        topology.finishSerial(tracker, "游戏研发团队", roster, List.of(outcome), List.of(outcome),
+                null, null, null, runtime, "问", 1L, 2L, 3L, progress, null, null);
+
+        List<RoundPlanClosing.Document> docs = RoundPlanClosing.drain();
+        assertEquals(1, docs.size());
+        assertTrue(docs.get(0).bodyJson().contains("\"modelSummary\":\"本轮已完成实现。\""),
+                docs.get(0).bodyJson());
+        assertFalse(docs.get(0).bodyJson().contains("modelThinking"), docs.get(0).bodyJson());
+        assertTrue(docs.get(0).text().contains("游戏实现：已写好"));
+    }
+
+    @Test
+    void modelSummaryFailureStillKeepsPlatformClosing() {
+        RoutedIntent impl = intent("game_implement", "游戏实现", "按规则写代码");
+        List<RoutedIntent> roster = List.of(impl);
+        ChildOutcome outcome = done(impl, "已写好");
+        SchemeRoundPlanTracker tracker = SchemeRoundPlanTracker.start(3L, 0, "", "1", roster, progress);
+        tracker.finish(List.of(outcome));
+        // 综述失败 / 模型空回复：聚合器按降级返回空，整轮仍是成功收口
+        when(answers.summarizeRoundClosing(any(), any(), anyString(), anyLong(), anyLong(), anyLong()))
+                .thenReturn(Optional.empty());
+
+        AgentRuntimeConfig runtime = new AgentRuntimeConfig();
+        runtime.setMaModelSummaryEnabled(true);
+        topology.finishSerial(tracker, "游戏研发团队", roster, List.of(outcome), List.of(outcome),
+                null, null, null, runtime, "问", 1L, 2L, 3L, progress, null, null);
+
+        verify(progress, times(1)).assistant(anyString());
+        List<RoundPlanClosing.Document> docs = RoundPlanClosing.drain();
+        assertEquals(1, docs.size());
+        assertFalse(docs.get(0).bodyJson().contains("modelSummary"), docs.get(0).bodyJson());
+        assertFalse(docs.get(0).bodyJson().contains("modelThinking"), docs.get(0).bodyJson());
+        assertTrue(docs.get(0).text().contains("游戏实现：已写好"));
+    }
+
+    @Test
+    void modelSummaryJsonCarriesThinkingAndKeepsPlatformFields() {
+        String body = "{\"roundClosing\":true,\"planId\":\"p1\",\"text\":\"游戏实现：已写好\","
+                + "\"lanes\":[],\"artifacts\":[]}";
+
+        String withThinking = RoundPlanClosing.withModelSummary(body, "本轮已完成。", "先核对结论。");
+        assertTrue(withThinking.contains("\"modelSummary\":\"本轮已完成。\""), withThinking);
+        assertTrue(withThinking.contains("\"modelThinking\":\"先核对结论。\""), withThinking);
+        // 平台字段与产物仍在：降级与旧读取路径还要用
+        assertTrue(withThinking.contains("\"text\":\"游戏实现：已写好\""), withThinking);
+        assertTrue(withThinking.contains("\"roundClosing\":true"), withThinking);
+
+        // 没有思考文本时不写该字段，前端不会画空折叠
+        String withoutThinking = RoundPlanClosing.withModelSummary(body, "本轮已完成。", "");
+        assertFalse(withoutThinking.contains("modelThinking"), withoutThinking);
     }
 
     private static RoutedIntent intent(String key, String name, String description) {

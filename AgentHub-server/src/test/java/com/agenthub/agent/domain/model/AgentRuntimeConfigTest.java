@@ -338,6 +338,25 @@ class AgentRuntimeConfigTest {
     }
 
     @Test
+    void modelSummaryDefaultsOffAndPersistsExplicitTrue() {
+        // 缺省 / 旧配置：关闭，收口路径不发起综述调用
+        assertFalse(AgentRuntimeConfig.defaultsFor("ROUTER").maModelSummaryOn());
+        assertFalse(AgentRuntimeConfig.parse(null, "ROUTER").maModelSummaryOn());
+        assertFalse(AgentRuntimeConfig.parse("{\"maTemplate\":\"ROUTER_THEN_SEQUENCE\"}", "ROUTER")
+                .maModelSummaryOn());
+        // 显式 true 才打开；与主及时纠错、本轮计划彼此独立
+        AgentRuntimeConfig open = AgentRuntimeConfig.parse(
+                "{\"maTemplate\":\"ROUTER_THEN_SEQUENCE\",\"maRoundPlanEnabled\":true,"
+                        + "\"maModelSummaryEnabled\":true}", "ROUTER");
+        assertTrue(open.maModelSummaryOn());
+        assertTrue(open.maRoundPlanOn());
+        assertFalse(open.maTimelyCorrectionOn());
+        // 落库 JSON 必须带真实布尔位，回显才不会丢开关
+        assertTrue(AgentRuntimeConfig.toStorageJson(open, "ROUTER")
+                .contains("\"maModelSummaryEnabled\":true"));
+    }
+
+    @Test
     void maTemplatesCollapseToTwoModesWithoutTouchingEntry() {
         assertEquals("ROUTER_PARALLEL", AgentRuntimeConfig.canonicalMaTemplate("ROUTER_PARALLEL"));
         assertEquals("ROUTER_PARALLEL", AgentRuntimeConfig.canonicalMaTemplate("FIXED_PARALLEL"));
