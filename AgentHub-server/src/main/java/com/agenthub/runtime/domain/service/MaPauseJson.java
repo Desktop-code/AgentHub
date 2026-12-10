@@ -1,11 +1,14 @@
 package com.agenthub.runtime.domain.service;
 
 import com.agenthub.runtime.domain.model.AgentChoice;
+import com.agenthub.runtime.domain.model.MaDynamicAddPending;
 import com.agenthub.runtime.domain.model.MaPauseMember;
 import com.agenthub.runtime.domain.model.MaPlanGate;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
@@ -38,6 +41,12 @@ public class MaPauseJson {
             };
     private static final TypeReference<List<MaPlanGate>> GATE_LIST = new TypeReference<>() {
     };
+
+    /** 信封里保存原决策块的字段名；与提议字段同层，避免再加一层嵌套。 */
+    private static final String DECISION_BLOCK_FIELD = "maDecisionBlock";
+
+    /** 信封里保存待确认补人提议的字段名。 */
+    private static final String PENDING_ADD_FIELD = "maPendingAdd";
 
     private final ObjectMapper json;
 
@@ -266,6 +275,76 @@ public class MaPauseJson {
             log.warn("方案停等入口身份解析失败 cause={}", ex.getMessage());
             return null;
         }
+    }
+
+    /**
+     * 把「原决策块 + 动态加人待确认提议」写成同一列的信封 JSON。
+     *
+     * <p>为什么复用 {@code decision_block}：本刀不再给等待表加列，而提议必须在刷新 / 回放后
+     * 仍能读到（确认卡不能只活在页面内存）。没有提议时原样返回决策块，旧行读写逐字不变；
+     * 有提议时把决策块作为字符串嵌在信封里，读取方拆封后再交回原字段，展示口径不受影响。
+     *
+     * @param decisionBlock 原多意图决策块机器 JSON；可空
+     * @param pending       待确认补人提议；空表示普通停等
+     * @return 决策块原样，或带 {@code maPendingAdd} 的信封 JSON
+     */
+    public String writeDecisionBlock(String decisionBlock, MaDynamicAddPending pending) {
+        String block = decisionBlock == null ? "" : decisionBlock;
+        if (pending == null) {
+            return block;
+        }
+        try {
+            ObjectNode root = json.createObjectNode();
+            root.put(DECISION_BLOCK_FIELD, block);
+            root.set(PENDING_ADD_FIELD, json.valueToTree(pending));
+            return json.writeValueAsString(root);
+        } catch (RuntimeException | JsonProcessingException ex) {
+            // 信封写失败不能反噬停等主链：最多少一份待确认提议，仍按普通停等落库
+            log.warn("方案停等待确认提议序列化失败 cause={}", ex.getMessage());
+            return block;
+        }
+    }
+
+    /**
+     * 读取决策块与待确认补人提议。
+     *
+     * <p>只认带 {@code maPendingAdd} 的对象信封；普通决策块（包括本身就是 JSON 的）原样返回，
+     * 不会被误当成信封。提议解析失败时保留决策块、丢弃提议，由续跑入口按普通停等处理。
+     *
+     * @param raw 库里的 decision_block；可空
+     * @return 决策块 + 待确认提议（可能为空）
+     */
+    public WaitDecision readDecisionBlock(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return new WaitDecision("", null);
+        }
+        JsonNode root;
+        try {
+            root = json.readTree(raw);
+        } catch (JsonProcessingException ex) {
+            // 历史行里可能是任意文本：读不出就按原决策块交回，不把整行吞掉
+            return new WaitDecision(raw, null);
+        }
+        if (root == null || !root.isObject() || !root.has(PENDING_ADD_FIELD)) {
+            return new WaitDecision(raw, null);
+        }
+        String block = root.path(DECISION_BLOCK_FIELD).asText("");
+        MaDynamicAddPending pending = null;
+        try {
+            pending = json.treeToValue(root.get(PENDING_ADD_FIELD), MaDynamicAddPending.class);
+        } catch (JsonProcessingException | IllegalArgumentException ex) {
+            log.warn("方案停等待确认提议解析失败 cause={}", ex.getMessage());
+        }
+        return new WaitDecision(block, pending);
+    }
+
+    /**
+     * 决策块与待确认提议的拆封结果。
+     *
+     * @param decisionBlock 原决策块（可能为空串）
+     * @param pending       待确认补人提议；普通停等为空
+     */
+    public record WaitDecision(String decisionBlock, MaDynamicAddPending pending) {
     }
 
     /**

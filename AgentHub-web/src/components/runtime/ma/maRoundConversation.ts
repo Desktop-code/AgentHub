@@ -266,6 +266,23 @@ interface MainNoteEvent {
   blocks: AssistantBlock[]
   /** 该条交接的参与者 id：只收同一 id 的思考，避免串到别的交接 */
   participantId: string
+  /**
+   * 这条短句是否真的把这位成员的下一次内容登记成了新访次。
+   *
+   * <p>只有「存在严重偏离，交回 X」「仍有严重偏离，请 X 再补一轮」这一侧会置真：
+   * 它点名的就是刚交卷的这位，交回之后的内容属于同一个人的下一版。
+   * 置真后落点固定在交回前那一版，不能再按「短句晚到、被锚到返工访次」退回更早一版，
+   * 否则短句和它的新卡会一起挪到上一版前面。
+   */
+  splitVisit?: boolean
+  /**
+   * 挂在这条短句下面的平台停等选项卡。
+   *
+   * <p>目前只有「动态补人确认卡」走这里：方案主先说明准备补谁、给出这一版名单，
+   * 紧接着问「补上并继续 / 不补」。它不是成员访次，确认前新人也没上场，
+   * 所以卡片只能跟在这条短句后面，不能塞进上一位交卷成员的卡里。
+   */
+  choice?: TrialChoiceView
 }
 
 /**
@@ -1376,6 +1393,14 @@ function judgedNoteAnchorOf(
   if (!target || !visits.length) {
     return anchor
   }
+  /*
+   * 这条短句自己已经把「交回 / 再补一轮」登记成新访次（见 note.splitVisit）：
+   * 落点就是交回前那一版，不能再按「短句晚到、被锚到返工访次」退回更早一版——
+   * 那样短句与新卡会一起挪到上一版前面，读起来像「还没交回就先返工」。
+   */
+  if (note.splitVisit) {
+    return anchor
+  }
   const targetAt = visits.findIndex((visit) => visit.title.trim() === target)
   const anchorAt = anchor ? visits.indexOf(anchor) : -1
   /*
@@ -1449,6 +1474,8 @@ function mainNoteMessageOf(
    * 这里就是空 steps——页面只留判定短句，不折叠、也不拿平台说明句占这个折叠。
    */
   const steps = simpleProcessSteps(note.blocks)
+  // 这一版名单随短句一起来；已答复时只把「准备补上」改成「已补上 / 未补上」，不改名单本身
+  const answerText = rosterTaggedText(note)
   return {
     key: `ma-main-handoff:${planId}:${index}`,
     kind: 'handoff',
@@ -1461,14 +1488,68 @@ function mainNoteMessageOf(
       roleLabel: '方案',
       lines: [],
       steps,
-      answer: note.text,
+      answer: answerText,
+      // 动态补人的确认卡挂在同一条短句下面：名单先出，卡片紧随其后
+      choice: note.choice,
       errors: [],
       files: [],
       look: lookOf?.(mainName) || fallbackLook(mainName),
       pending: false,
       isFinal: true
-    }
+    },
+    ...(note.choice ? { choice: note.choice } : {})
   }
+}
+
+/**
+ * 这一版名单的答复口径：只改「准备补上」的标签，名单顺序与成员不动。
+ *
+ * <p>确认前保持「准备补上」；用户点了「补上并继续」改成「已补上」，点了「不补」改成
+ * 「未补上」。短句本身是方案主当时的原话，不在这里改写；答复回执由选项卡那一行给出。
+ *
+ * @param note 方案主短句
+ * @return 展示用正文
+ */
+function rosterTaggedText(note: MainNoteEvent): string {
+  const text = note.text || ''
+  const reply = (note.choice?.reply || '').trim()
+  if (!reply || !text.includes('（准备补上）')) {
+    return text
+  }
+  return text.replace(/（准备补上）/g, reply.includes('不补') ? '（未补上）' : '（已补上）')
+}
+
+/**
+ * 把一张选项卡挂到方案主的短句上。
+ *
+ * <p>用来承载「动态补人确认卡」：它问的是要不要补人，不占成员访次，必须跟着
+ * 「准备补谁 + 这一版名单」那条短句一起出现。
+ *
+ * <p>一条短句只保留自己那次询问（含回执）。若短句上已经写着回执、又来了一个未答复的新卡，
+ * 那是用户拒绝补人后重新挂回的到顶询问：它问的是被停住的那位成员，落回上一位交卷成员卡，
+ * 既不顶掉回执，也与现网位置一致。
+ *
+ * @param note      方案主短句；没有时返回 false（调用方按原口径丢弃）
+ * @param choice    待挂选项卡
+ * @param lastVisit 最近一位上场的成员访次（回落用）
+ * @return true 表示已处理（调用方不再走成员归属分支）
+ */
+function attachChoiceToNote(
+  note: MainNoteEvent | undefined,
+  choice: TrialChoiceView,
+  lastVisit: MemberBucket | undefined
+): boolean {
+  if (!note) {
+    return false
+  }
+  const current = note.choice
+  if (current && (current.reply || '').trim() && !(choice.reply || '').trim() && lastVisit) {
+    lastVisit.choice = choice
+    lastVisit.started = true
+    return true
+  }
+  note.choice = choice
+  return true
 }
 
 /**
@@ -1658,6 +1739,84 @@ export function buildMaRoundConversation(input: MaRoundConversationInput): MaRou
   const mainNoteById = new Map<string, MainNoteEvent>()
   /** 正在接收思考的那条主交接；下一条交接或成员块到达时断开 */
   let pendingMain: MainNoteEvent | undefined
+  /**
+   * 动态补人提议短句的键标记。
+   *
+   * <p>后端生成提议短句时固定用它（`…-add-propose-<版本>`），确认卡必须回到这条短句下。
+   * 回放里这张卡可能借到父方案 `p-0-root-…` 的身份，按参与者 id 与参与者类型都认不出它，
+   * 只能认短句自己的键；它不是某一轮的 seq，对每一轮都成立。
+   */
+  const ADD_PROPOSE_KEY = '-add-propose-'
+  /**
+   * 一张选项卡该挂到哪条方案主短句（固定三步顺序，命中即返回）。
+   *
+   * <p>1) 成员访次由调用方的成员分支先命中：成员自己的卡挂成员卡，不在这里往后兜底；
+   * 2) 短句精确身份：直播 / 回放里卡与短句共用身份时直接对上；短句块丢了身份时，
+   *    紧随其后的那条短句（{@link pendingMain}）也算精确认领；
+   * 3) 提议短句兜底：卡借到父方案身份、或整条身份帧都没带上时，回落到
+   *    「读到这张卡为止已经出现、还没有选项的加人提议短句」——父方案归属帧插在
+   *    提议短句与确认卡之间，也必须能挂回这条短句。
+   *
+   * @param block 选项块
+   * @return 命中的短句；三步都不成立时 undefined（调用方按原口径丢弃）
+   */
+  const noteOfChoice = (block: AssistantBlock): MainNoteEvent | undefined => {
+    // 2) 精确身份：同一 id 的短句（903 这种卡借到短句自己身份的形状）
+    const id = (block.participantId || '').trim()
+    const exact = id ? mainNoteById.get(id) : undefined
+    if (exact) {
+      return exact
+    }
+    // 短句块丢了身份、卡紧随其后到达：沿用现有的「紧随其后」认领口径
+    if (pendingMain) {
+      return pendingMain
+    }
+    /*
+     * 3) 只有还在等人选的待选卡才兜底：点选回执（无选项、带答复）不是待选卡，
+     * 既不能另挂一张，也不能把已有回执挪走。
+     */
+    if (!block.choice || block.choice.waiting !== true) {
+      return undefined
+    }
+    /*
+     * 从后往前取最后一条提议短句：mainNotes 只收已经读到的短句，所以「已经出现」按
+     * 读到这张卡为止算，不拿整轮最后一条倒挂。最后一条提议上已经有选项时不再往前找旧提议，
+     * 避免把卡挂到上一版提议上。
+     */
+    for (let i = mainNotes.length - 1; i >= 0; i -= 1) {
+      const note = mainNotes[i]
+      if (!(note.participantId || '').includes(ADD_PROPOSE_KEY)) {
+        continue
+      }
+      return note.choice ? undefined : note
+    }
+    return undefined
+  }
+  /**
+   * 「交回 / 再补一轮」判定之后，等待兑现的新访次：成员展示名 → 登记信息。
+   *
+   * <p>为什么不读到短句就开卡：短句只是判定，这位成员未必再上场（整轮被停下 / 用户取消），
+   * 先开卡会凭空多一张空卡。只有真又收到他自己的内容时才切开。
+   * 也不能靠成员自己的上场行：直播里同一 id 不会再发 begin（出站层按 id 去重），
+   * 重新上场时那条「存在严重偏离，交回 X」路由帧还常与短句同文被去重，访次切不出来。
+   */
+  const pendingReworkVisits = new Map<string, {
+    /** 交回 / 再补一轮的原句，作为新访次的机械交接行 */
+    routeText: string
+    /** 把活交回来的那位（同路最近一次上场），沿用机械交接口径 */
+    cameFrom: string
+    /** 登记时这位成员所在的那一版；中途已有新访次说明机械上场行先切过，不再重复切 */
+    from: MemberBucket
+    /** 这条短句；真正切开时打标，落点固定在交回前那一版 */
+    note: MainNoteEvent
+  }>()
+  /**
+   * 由方案主短句切开的那一版访次。
+   *
+   * <p>这一版前面已经署过「存在严重偏离，交回 X」，不能再补一条同文的机械交接；
+   * 多路交错时上一条渲染出来的可能是另一条线的人，只按「上一条消息」判断会漏掉这层抑制。
+   */
+  const splitVisitBuckets = new Set<MemberBucket>()
   /** 本轮计划收口；同一轮只留最后一张，且必须对得上当前计划 */
   let closing: RoundClosing | undefined
   /**
@@ -1851,6 +2010,14 @@ export function buildMaRoundConversation(input: MaRoundConversationInput): MaRou
     }
     if (participantKind === 'scheme-main' || judgmentRoute) {
       const text = (block.text || '').trim()
+      /*
+       * 动态补人的确认卡与短句同一归属：它就是这条短句下面的一次停等，直接挂回短句，
+       * 不造成员访次。身份可能借到父方案，按 {@link noteOfChoice} 的三步归口认。
+       */
+      if (block.kind === 'choice' && block.choice) {
+        attachChoiceToNote(noteOfChoice(block), block.choice, lastVisit)
+        continue
+      }
       if (block.kind === 'route') {
         if (text) {
           /*
@@ -1881,6 +2048,24 @@ export function buildMaRoundConversation(input: MaRoundConversationInput): MaRou
           mainNotes.push(note)
           if (note.participantId) {
             mainNoteById.set(note.participantId, note)
+          }
+          /*
+           * 交回 / 再补一轮点名的就是刚交卷的这位：他接下来说的话属于同一人的下一版。
+           * 这里只登记，不立刻开卡——短句可能只是判定、这位未必再上场，先开卡会多一张空卡；
+           * 真正切开要等后面确实收到他自己的内容（见循环里的待兑现分支）。
+           * 「无严重偏离，交给 X」是交给下一位，不登记，不能因此把同一位再切一版。
+           * 上一版没有内容时也不登记：他本来就该继续用第一版，不凭空多一张卡。
+           */
+          if (noteTarget && !isAlignedHandoffText(text)) {
+            const from = lastVisitOf(noteTarget)
+            if (from && hasContent(from)) {
+              pendingReworkVisits.set(noteTarget, {
+                routeText: text,
+                cameFrom: (laneMateBeforeOf(noteTarget)?.title || '').trim(),
+                from,
+                note
+              })
+            }
           }
           /*
            * 紧随其后的过程块先认领成这条短句的判定思考，真正的归属由上面的归口按参与者 id 核；
@@ -1971,12 +2156,47 @@ export function buildMaRoundConversation(input: MaRoundConversationInput): MaRou
     }
     const name = blockParticipantName || owner
     /*
+     * 方案主判定「交回 X / 请 X 再补一轮」之后，X 的下一次内容必须另起一张卡。
+     *
+     * <p>为什么在这里切：直播里同一 id 不会再发 begin（出站层按 id 去重），重新上场时那条
+     * 而同文路由帧又常被当成重复帧吞掉，访次切不出来；按这位成员自己的内容到达来切，
+     * 直播、收尾合并、刷新回放读同一份块就得到同一条顺序。
+     * 只在「还停在交回前那一版」时切：中途若机械上场行已经开过新访次，不再切第二刀。
+     * 「无严重偏离，交给 X」不登记，不会走到这里。
+     */
+    const reworkTitle = (name && memberTitles.has(name))
+      ? name
+      : (visitOfParticipantId(blockParticipantId)?.title || '')
+    const pendingRework = reworkTitle ? pendingReworkVisits.get(reworkTitle) : undefined
+    if (pendingRework && reworkTitle) {
+      pendingReworkVisits.delete(reworkTitle)
+      if (lastVisitOf(reworkTitle) === pendingRework.from) {
+        const split = openVisit(reworkTitle, pendingRework.routeText, pendingRework.cameFrom)
+        pendingRework.note.splitVisit = true
+        // 这一版已经由短句署过话：渲染时不再补同文的机械交接
+        splitVisitBuckets.add(split)
+        // 当前这一块就属于新访次：下面的归属解析要落到新卡，不能并回交回前那一版
+        currentVisit = split
+        lastVisit = split
+      }
+    }
+    /*
      * 归属先按名字，再按参与者 id：打回后的补课 / 复检，后端不会重发 begin 帧，
      * 直播里的过程块可能只带 id、没带展示名。只按名字认人时这类块会被丢给
      * 「上一条路由指向的人」，第二次上场的思考就挂错了地方（或整个没了）。
      */
     const bucket = (name ? lastVisitOf(name) : undefined) || visitOfParticipantId(blockParticipantId)
     if (!bucket) {
+      /*
+       * 动态补人的确认卡挂在方案主的提议短句下：它问的是「要不要补人」，不占任何成员访次
+       * （新人确认前还没上场）。身份可能借到父方案（提议短句与卡之间插了一条父方案归属帧），
+       * 按 {@link noteOfChoice} 的三步归口认回来，加人环节才读成
+       * 「准备补谁 → 这一版名单 → 补不补」，而不是飘到上一位交卷成员卡里。
+       */
+      if (block.kind === 'choice' && block.choice
+        && attachChoiceToNote(noteOfChoice(block), block.choice, lastVisit)) {
+        continue
+      }
       /*
        * 方案层过程块：回放里思考事件没有参与者身份，直播里方案主的过程块署名是方案名，
        * 都归不到成员访次。这些是方案主自己的规划 / 判定推理，必须挂回方案头卡；
@@ -2284,6 +2504,7 @@ export function buildMaRoundConversation(input: MaRoundConversationInput): MaRou
         }
       }
     } else if (previous && previous.kind === 'member'
+      && !splitVisitBuckets.has(bucket)
       && !(renderedBucket && noteAnchors.has(renderedBucket))) {
       /*
        * 交棒方：二次上场（打回 / 复检）用这一路里最近上场的那位，其余仍用上一条消息。

@@ -24,6 +24,15 @@ public class WorkbenchChoiceReq {
     private String optionId;
 
     /**
+     * 用户点的那张选项卡对应的 CHOICE 事件主键。
+     *
+     * <p>同一轮可能有多个等待中的选项卡（旧卡保留、新卡另起）；只传 optionId
+     * 无法判断点的是哪一张。带上主键后，后端校验通过才续跑，否则按失效 /
+     * 已答复收口，绝不去续会话里另一条更新的等待。旧前端不传，行为保持兼容。
+     */
+    private Long choiceId;
+
+    /**
      * 用户自填的答复原文；为空表示普通点选。
      *
      * <p>长度上限由服务端按 Unicode 码点校验，与前端自填校验同口径，

@@ -26,6 +26,7 @@ import { readSandboxMarker } from './sandboxMarker.ts'
 import { workspaceConflictReceiptOf } from './workspaceConflictContext.ts'
 import {
   isChildDispatchLine,
+  isReworkHandoffLine,
   parseChildTitle as parseFixedChildTitle,
   parseRouteParticipant,
   reworkHandoffTargetOf
@@ -2165,9 +2166,10 @@ export function appendChoice(
     return
   }
   const text = (choice.question || '').trim()
+  const eventId = typeof choice?.eventId === 'number' ? choice.eventId : undefined
   const view: TrialChoiceView = reply
-    ? { question: text, options: [], reply }
-    : { question: text, options, waiting }
+    ? { question: text, options: [], reply, waiting: false, ...(eventId != null ? { eventId } : {}) }
+    : { question: text, options, waiting, ...(eventId != null ? { eventId } : {}) }
   /*
    * 同一轮里可能有多位专家先后询问（方案续跑复用等待那一轮）：
    * 有身份时只覆盖**同一位**的旧选项块，不能把上一位已答复的「您的选择」抹掉。
@@ -2175,23 +2177,46 @@ export function appendChoice(
    */
   const ownerName = (participantName || '').trim()
   const ownerId = (participantId || '').trim()
-  const existing = turn.blocks.find((block) => {
-    if (block.kind !== 'choice') {
-      return false
-    }
-    if (!ownerName && !ownerId) {
-      return true
-    }
-    return (!!ownerName && (block.participantName || '').trim() === ownerName)
-      || (!!ownerId && (block.participantId || '').trim() === ownerId)
-  })
+  const sameOwner = (block: AssistantBlock) =>
+    (!ownerName && !ownerId)
+      ? true
+      : (!!ownerName && (block.participantName || '').trim() === ownerName)
+        || (!!ownerId && (block.participantId || '').trim() === ownerId)
+  /*
+   * 带落库主键时先按主键找：同一轮可能保留多张旧卡，只按 owner 会改到最早那张。
+   * 找不到主键时才认「同一位 + 尚未绑定主键」的直播块，避免直播等待卡与回执分家。
+   * 已绑定另一条主键的块绝不覆盖——那是另一张卡。
+   */
+  /*
+   * 「已答复」帧兜底：直播里的等待卡还没落库、没有 eventId，先被前端就地改成
+   * 回执后也一样。此时主键对不上，就退到本轮最后一张「没有主键」的选项块
+   * （等待中或刚收口的都要），否则会多长出一张回执，直播与刷新回放不一致。
+   */
+  const liveAnchor = reply
+    ? [...turn.blocks].reverse().find((block) => block.kind === 'choice'
+      && block.choice?.eventId == null && (block.choice?.waiting === true || !!block.choice?.reply))
+    : undefined
+  const existing = turn.blocks.find((block) => block.kind === 'choice'
+    && eventId != null && block.choice?.eventId === eventId)
+    ?? (eventId != null
+      ? (turn.blocks.find((block) => block.kind === 'choice'
+        && block.choice?.eventId == null && sameOwner(block)) ?? liveAnchor)
+      : (turn.blocks.find((block) => block.kind === 'choice'
+        && block.choice?.eventId == null && sameOwner(block))
+        ?? turn.blocks.find((block) => block.kind === 'choice' && sameOwner(block))))
   if (existing) {
     existing.text = text
     existing.choice = view
-    if (ownerId) {
+    /*
+     * 归属只补不改：这张卡原先归谁，回执就留在谁那儿。
+     * 动态补人的确认卡挂在方案主短句下，点选后回执帧带的是「最近一条成员路由」的身份；
+     * 若把卡改挂到成员名下，随后重新挂回的到顶询问（同一成员身份）会原地覆盖掉回执，
+     * 直播看起来像没选过。回放按参与者 id 归属，两边口径必须一致。
+     */
+    if (ownerId && !existing.participantId) {
       existing.participantId = ownerId
     }
-    if (ownerName) {
+    if (ownerName && !existing.participantName) {
       existing.participantName = ownerName
     }
     return
@@ -2204,6 +2229,123 @@ export function appendChoice(
     participantId,
     participantName
   })
+}
+
+/**
+ * 把等待中的选项块收口成「您的选择」：清空选项、写入所选文案、取消 waiting。
+ *
+ * <p>为什么优先按事件主键找：同一轮可能保留多张旧卡（旧卡不挪位），只改第一块会出现
+ * 「点中间那张，最上面的旧卡变了、被点那张仍在等待」。没有主键的旧投影退化为
+ * 「最后一张仍在等待的卡」——当前等待总是最后出现的那条。
+ *
+ * @param turn          助手轮
+ * @param replyText     用户选择 / 输入原文
+ * @param choiceEventId 被点选项卡的落库主键；可空（旧帧 / 单 Agent）
+ * @return true 表示确实改写了一块
+ */
+export function markWaitingChoiceReplied(
+  turn: ChatTurn,
+  replyText: string,
+  choiceEventId?: number
+): boolean {
+  const text = (replyText || '').trim()
+  const blocks = Array.isArray(turn.blocks) ? turn.blocks : []
+  const target = choiceEventId != null
+    ? blocks.find((block) => block.kind === 'choice'
+      && block.choice?.eventId === choiceEventId)
+    : undefined
+  const waitingBlocks = blocks.filter((block) => block.kind === 'choice' && block.choice?.waiting === true)
+  const block = target && target.choice?.waiting === true
+    ? target
+    : (choiceEventId == null ? waitingBlocks[waitingBlocks.length - 1] : undefined)
+  if (!block || !block.choice) {
+    return false
+  }
+  block.choice = {
+    question: block.choice.question || '',
+    options: [],
+    reply: text,
+    waiting: false,
+    ...(block.choice.eventId != null ? { eventId: block.choice.eventId } : {})
+  }
+  // 块被就地改写：已结算轮的签名缓存过，换代次让投影立刻重算
+  turn.revision = (turn.revision ?? 0) + 1
+  return true
+}
+
+/**
+ * 取全轮最后一张仍在等待的选项卡块。
+ *
+ * <p>为什么是「最后一张」：旧卡按发生顺序留在原位，当前等待总是最后出现的
+ * 那一条。点选收口要以它为准，不能用第一块。
+ *
+ * @param turns 助手轮（按时间顺序）
+ * @return 最后一张 waiting 选项卡；没有时 undefined
+ */
+export function choiceBlockByEventId(turns: ChatTurn[], choiceEventId?: number): AssistantBlock | undefined {
+  if (choiceEventId == null) {
+    return undefined
+  }
+  for (const turn of turns) {
+    for (const block of Array.isArray(turn?.blocks) ? turn.blocks : []) {
+      if (block?.kind === 'choice' && block.choice?.eventId === choiceEventId) {
+        return block
+      }
+    }
+  }
+  return undefined
+}
+
+export function latestWaitingChoiceBlock(turns: ChatTurn[]): AssistantBlock | undefined {
+  for (let i = turns.length - 1; i >= 0; i -= 1) {
+    const blocks = Array.isArray(turns[i]?.blocks) ? turns[i].blocks : []
+    for (let j = blocks.length - 1; j >= 0; j -= 1) {
+      const block = blocks[j]
+      if (block?.kind === 'choice' && block.choice?.waiting === true) {
+        return block
+      }
+    }
+  }
+  return undefined
+}
+
+/**
+ * 被点的选项卡是否就是当前等待的那一张。
+ *
+ * <p>没有主键的旧投影无法区分，按当前位置放行（仍走旧行为）；带主键时只认
+ * 最后一张 waiting 卡的主键，旧卡 / 已失效卡不会被误标成「您的选择」。
+ *
+ * @param turns     助手轮
+ * @param choiceEventId 被点选项卡主键；可空
+ * @return true 表示可以按「当前等待」收口
+ */
+export function isCurrentWaitingChoice(turns: ChatTurn[], choiceEventId?: number): boolean {
+  if (choiceEventId == null) {
+    return true
+  }
+  return latestWaitingChoiceBlock(turns)?.choice?.eventId === choiceEventId
+}
+
+/**
+ * 撤回最后一张仍在等待的选项卡（后端动态补人成功时推 `choice_retract`）。
+ *
+ * <p>停等并没有真正发生：那张卡不能留在直播里，否则会出现一张没有等待行、
+ * 夹在中间又点不动的卡。只删等待态，已答复的回执保留。
+ *
+ * @param turn 助手轮
+ * @return true 表示确实撤掉了一块
+ */
+export function retractWaitingChoice(turn: ChatTurn): boolean {
+  const blocks = Array.isArray(turn.blocks) ? turn.blocks : []
+  for (let i = blocks.length - 1; i >= 0; i -= 1) {
+    const block = blocks[i]
+    if (block?.kind === 'choice' && block.choice?.waiting === true) {
+      blocks.splice(i, 1)
+      turn.revision = (turn.revision ?? 0) + 1
+      return true
+    }
+  }
+  return false
 }
 
 /**
@@ -3153,6 +3295,8 @@ function routeLane(raw: string): ProcessLane | undefined {
  * @param participantId   当前归属身份（可空：历史流 / 决策块）
  * @param participantName 当前归属展示名（可空）
  * @param begin           true 表示这是 begin 占位行，稍后的真实路由要原位补全
+ * @param identity        参与者种类 / 层级（可空）
+ * @param sourceEventId   该路由来自哪一条落库事件（仅刷新回放传；直播不传）
  */
 export function appendRoute(
   turn: ChatTurn,
@@ -3160,7 +3304,8 @@ export function appendRoute(
   participantId?: string,
   participantName?: string,
   begin?: boolean,
-  identity?: { participantKind?: string; participantDepth?: number }
+  identity?: { participantKind?: string; participantDepth?: number },
+  sourceEventId?: number
 ) {
   const text = (summary || '').trim()
   if (!text) {
@@ -3196,6 +3341,10 @@ export function appendRoute(
     if (!placeholder.participantName && participantName && sameOwner) {
       placeholder.participantName = participantName
     }
+    // 补全后的块换成本条事件的身份：后续同文去重据此判「是不是同一条事件」
+    if (sourceEventId !== undefined) {
+      placeholder.sourceEventId = sourceEventId
+    }
     if (sameOwner) {
       copyParticipantShape(placeholder, identity)
     }
@@ -3204,14 +3353,28 @@ export function appendRoute(
   const active = latestRouteBlock(turn.blocks)
   if (active && (active.text || '').trim() === text) {
     /*
-     * 同文重复帧默认吞掉（重连 / 重复推送）。唯一的例外是「方案主判定短句 → 该成员自己的
-     * 返工上场行」：两句文案本来就一样（后端把交回句同时当返工路由行），但说话人不同。
-     * 吞掉后者会让返工正文并进上一版卡片里，直播看着像「短句落在返工正文之后」，
-     * 回放却有两条访次——两边顺序就不一致了。说话人不同时保留，返工另起一版。
+     * 同文重复帧默认吞掉（重连 / 重复推送）。例外只有两种：
+     *
+     * 1) 「方案主判定短句 → 该成员自己的返工上场行」：两句文案本来就一样（后端把交回句
+     *    同时当返工路由行），但说话人不同。吞掉后者会让返工正文并进上一版卡片里，
+     *    直播看着像「短句落在返工正文之后」，回放却有两条访次——两边顺序就不一致了。
+     *
+     * 2) 回放里「方案主判定短句之后，又交回一次」的同一句机械交接：两句同文，但来自两条
+     *    不同落库事件。直播能靠「上一条是 scheme-main、这一条带了成员身份」留下后一句；
+     *    回放读不到成员身份，只能按同一结构条件放宽：上一条仍是 scheme-main、这一句是机械
+     *    交接、且两条事件的落库主键不同。吞掉它，检查第 N 次上场就少一条边界，选项卡会挂回
+     *    上一次检查。同一条事件被处理两次（主键相同）仍按重复帧吞掉，其它同文路由继续去重。
+     *    直播不传事件主键，行为完全不变。
      */
     const noteThenMember = (active.participantKind || '') === 'scheme-main'
       && !!participantId && participantId !== (active.participantId || '')
-    if (!noteThenMember) {
+    const laterHandoff = !noteThenMember
+      && (active.participantKind || '') === 'scheme-main'
+      && isReworkHandoffLine(text)
+      && sourceEventId !== undefined
+      && active.sourceEventId !== undefined
+      && active.sourceEventId !== sourceEventId
+    if (!noteThenMember && !laterHandoff) {
       return
     }
   }
@@ -3223,7 +3386,8 @@ export function appendRoute(
     participantName: sameOwner ? participantName : undefined,
     participantKind: sameOwner ? identity?.participantKind : undefined,
     participantDepth: sameOwner ? identity?.participantDepth : undefined,
-    begin: begin === true ? true : undefined
+    begin: begin === true ? true : undefined,
+    sourceEventId
   })
 }
 
@@ -3686,10 +3850,11 @@ function pushBlock(turn: ChatTurn, block: AssistantBlock, sessionId?: number) {
     return
   }
   if (block.kind === 'route') {
+    // 事件主键跟着走：回放里两句话同文但来自不同事件时，不能当成重复帧吞掉
     appendRoute(turn, block.text, block.participantId, block.participantName, block.begin, {
       participantKind: block.participantKind,
       participantDepth: block.participantDepth
-    })
+    }, block.sourceEventId)
     return
   }
   // 计划与步骤也走 upsert：回放的是一串状态事件，必须原位合并而不是堆多张卡/多行
@@ -3771,7 +3936,8 @@ function blockFromEvent(item: TrialEvent): AssistantBlock | undefined {
   }
   if (item.eventType === 'route') {
     const text = displayText(item)
-    return text ? { kind: 'route', text } : undefined
+    // sourceEventId 只在回放侧有：直播的 appendRoute 仍按正文去重，不受这刀影响
+    return text ? { kind: 'route', text, sourceEventId: item.id } : undefined
   }
   if (item.eventType === 'plan') {
     // 正文是结构化 JSON；解析失败时退回摘要，至少让时间线知道这里有一份计划
@@ -3827,7 +3993,21 @@ function blockFromEvent(item: TrialEvent): AssistantBlock | undefined {
      * 解析不出合法结构时整块丢弃——回放也不能凭空造一组按钮。
      */
     const choice = parseChoiceEvent(item.contentText)
-    return choice ? { kind: 'choice', text: choice.question, choice } : undefined
+    if (!choice) {
+      return undefined
+    }
+    /*
+     * 回放里用事件主键作为卡片身份：同一轮有多张选项卡时，前端才能精确收口
+     * 被点的那一张，而不是命中最早一块。正文没带主键（历史帧）时以此为准。
+     *
+     * 已答复帧例外：历史回执行没有主键，若把「回执行自己的 id」当成卡片身份，
+     * 就会和它对应的等待卡分家、多出一张重复卡；保持无主键，按同一位参与者
+     * 合并回原卡（新写的回执行由后端带被答复那张卡的主键）。
+     */
+    if (choice.eventId == null && !choice.reply && typeof item.id === 'number') {
+      choice.eventId = item.id
+    }
+    return { kind: 'choice', text: choice.question, choice }
   }
   if (item.eventType === 'workflow') {
     /*
@@ -4144,9 +4324,11 @@ export function parseChoiceEvent(raw: string | undefined): TrialChoiceView | und
   if (!text) {
     return undefined
   }
-  let data: { question?: unknown; options?: unknown; reply?: unknown; waiting?: unknown }
+  let data: { question?: unknown; options?: unknown; reply?: unknown; waiting?: unknown; eventId?: unknown }
   try {
-    data = JSON.parse(text) as { question?: unknown; options?: unknown; reply?: unknown; waiting?: unknown }
+    data = JSON.parse(text) as {
+      question?: unknown; options?: unknown; reply?: unknown; waiting?: unknown; eventId?: unknown
+    }
   } catch {
     // 半截 JSON（快照写入时被截断）：不出块，正文照常展示
     return undefined
@@ -4157,33 +4339,36 @@ export function parseChoiceEvent(raw: string | undefined): TrialChoiceView | und
   const question = typeof data.question === 'string' ? data.question.trim() : ''
   const reply = typeof data.reply === 'string' ? data.reply.trim() : ''
   const waiting = data.waiting === true
+  // 直播「已答复」帧带落库主键：保留下来供页面精确收口被点的那张卡
+  const eventId = typeof data.eventId === 'number' ? data.eventId : undefined
+  const withId = (view: TrialChoiceView): TrialChoiceView => eventId != null ? { ...view, eventId } : view
   // 回复态允许 options 缺省 / 为空（选项已清掉），但必须有回复文案；普通选项没有 reply
   if (!Array.isArray(data.options)) {
-    return reply ? { question, options: [], reply, waiting: false } : undefined
+    return reply ? withId({ question, options: [], reply, waiting: false }) : undefined
   }
   const options: { id: string; label: string }[] = []
   for (const item of data.options) {
     if (!item || typeof item !== 'object') {
-      return reply ? { question, options: [], reply, waiting: false } : undefined
+      return reply ? withId({ question, options: [], reply, waiting: false }) : undefined
     }
     const one = item as { id?: unknown; label?: unknown }
     const id = typeof one.id === 'string' ? one.id.trim() : ''
     const label = typeof one.label === 'string' ? one.label.trim() : ''
     if (!id || !label) {
-      return reply ? { question, options: [], reply, waiting: false } : undefined
+      return reply ? withId({ question, options: [], reply, waiting: false }) : undefined
     }
     if (options.some((row) => row.id.toLowerCase() === id.toLowerCase())) {
-      return reply ? { question, options: [], reply, waiting: false } : undefined
+      return reply ? withId({ question, options: [], reply, waiting: false }) : undefined
     }
     options.push({ id, label })
   }
   if (options.length === 0) {
-    return reply ? { question, options: [], reply, waiting: false } : undefined
+    return reply ? withId({ question, options: [], reply, waiting: false }) : undefined
   }
   if (options.length < 2 || options.length > 6) {
-    return reply ? { question, options: [], reply, waiting: false } : undefined
+    return reply ? withId({ question, options: [], reply, waiting: false }) : undefined
   }
-  return { question, options, reply: reply || undefined, waiting }
+  return withId({ question, options, reply: reply || undefined, waiting })
 }
 
 /**

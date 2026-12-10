@@ -61,14 +61,18 @@ import {
   appendToolStart,
   appendWorkflow,
   absorbWaitingWorkflowCards,
+  choiceBlockByEventId,
   completeTool,
   appendPreprocess,
   appendVision,
   assistantTurn,
   formatRelativeTime,
   hasOpenTurn,
+  isCurrentWaitingChoice,
   lastAssistantCardRunning,
   markLiveTail,
+  markWaitingChoiceReplied,
+  retractWaitingChoice,
   openTurnStale,
   parseFile,
   parsePlan,
@@ -419,35 +423,6 @@ export function useWorkbenchChat(pageActive: Ref<boolean>) {
         }
         return Array.isArray(block.choice.options) && block.choice.options.length > 0
       })
-    }
-    return false
-  }
-
-  /**
-   * 把等待中的方案选项改成「已答复」：清掉选项、在卡内记下这次选择。
-   *
-   * <p>为什么在发送 / 点选的当下就写：续跑要等后端跑完才会有回放数据，
-   * 这段时间里卡片不能还停在「等你回复」；先写回复行，选项同时消失，
-   * 后续增量直接接在同一张卡上。
-   *
-   * @param turn      等待中的助手轮
-   * @param replyText 用户选择 / 输入原文（与后端 replied 文案同源）
-   * @return true 表示确实改写了一块
-   */
-  function markWaitingChoiceReplied(turn: ChatTurn, replyText: string): boolean {
-    const text = (replyText || '').trim()
-    for (const block of Array.isArray(turn.blocks) ? turn.blocks : []) {
-      if (block?.kind === 'choice' && block.choice?.waiting === true) {
-        block.choice = {
-          question: block.choice.question || '',
-          options: [],
-          reply: text,
-          waiting: false
-        }
-        // 块被就地改写：已结算轮的签名缓存过，换代次让投影立刻重算
-        turn.revision = (turn.revision ?? 0) + 1
-        return true
-      }
     }
     return false
   }
@@ -1504,16 +1479,17 @@ export function useWorkbenchChat(pageActive: Ref<boolean>) {
    *
    * <p>前置条件与发送一致（就绪、会话未取消、不在发送中）；草稿没有可续作的上下文，直接忽略。
    *
-   * @param optionId 被点选项的短标识（后端对照最后一条助手消息上的选项块校验）
-   * @param label    选项展示文案（单专家续作用作本轮用户气泡；工作流续跑由后端投影写进节点）
+   * @param optionId      被点选项的短标识（后端对照最后一条助手消息上的选项块校验）
+   * @param label         选项展示文案（单专家续作用作本轮用户气泡；工作流续跑由后端投影写进节点）
+   * @param choiceEventId 被点选项卡的 CHOICE 事件主键；可空（旧投影）
    */
-  async function chooseOption(optionId: string, label: string) {
+  async function chooseOption(optionId: string, label: string, choiceEventId?: number) {
     const text = (label || '').trim()
     if (!(optionId || '').trim() || !text) {
       return
     }
     // 普通点选不带 text：后端仍按 optionId 命中校验，展示文案以服务端登记为准
-    await continueChoice({ optionId: optionId.trim(), label: text })
+    await continueChoice({ optionId: optionId.trim(), label: text, choiceEventId })
   }
 
   /**
@@ -1545,11 +1521,17 @@ export function useWorkbenchChat(pageActive: Ref<boolean>) {
    * <p>普通点选传 {@code optionId + label}；自填传 {@code text} 与同样的用户气泡文案。
    * 工作流 / 方案停等的回复仍不插用户气泡，由后端投影写进询问节点。
    *
-   * @param payload.optionId 被点选项的短标识；自填时为空串
-   * @param payload.label    用户气泡文案：点选用选项文案，自填用用户原文
-   * @param payload.text     自填答复原文；普通点选不传（传了会绕过后端的选项命中校验）
+   * @param payload.optionId      被点选项的短标识；自填时为空串
+   * @param payload.label         用户气泡文案：点选用选项文案，自填用用户原文
+   * @param payload.text          自填答复原文；普通点选不传（传了会绕过后端的选项命中校验）
+   * @param payload.choiceEventId 被点选项卡的 CHOICE 事件主键；自填 / 旧投影不传
    */
-  async function continueChoice(payload: { optionId: string; label: string; text?: string }) {
+  async function continueChoice(payload: {
+    optionId: string
+    label: string
+    text?: string
+    choiceEventId?: number
+  }) {
     const current = session.value
     const text = (payload.label || '').trim()
     const customAnswer = payload.text != null
@@ -1563,6 +1545,21 @@ export function useWorkbenchChat(pageActive: Ref<boolean>) {
     ) {
       return
     }
+    /*
+     * 旧卡 / 已答复卡：带主键时先按主键确认。
+     * - 已答复：直接返回（卡上已有「您的选择」），不再发请求；
+     * - 已失效：明确提示，不续跑会话里更新的另一条等待，也不假装选上。
+     */
+    if (payload.choiceEventId != null) {
+      const clicked = choiceBlockByEventId(turns.value, payload.choiceEventId)
+      if (clicked?.choice?.reply) {
+        return
+      }
+      if (!isCurrentWaitingChoice(turns.value, payload.choiceEventId)) {
+        ElMessage.warning('这张选项卡已失效，请选择当前等待的选项')
+        return
+      }
+    }
     const sessionId = current.id
     // 方案 / 工作流停等：点选是回复询问，不是新一轮提问，消息流里不插用户气泡
     const replyToWaiting = waitingReply.value
@@ -1572,9 +1569,13 @@ export function useWorkbenchChat(pageActive: Ref<boolean>) {
      * 方案停等更进一步：直接把这次选择写回同一张子专家卡（选项清空、留「您的选择」），
      * 并让后续增量接在这一轮，不另起一张卡。
      */
-    if (waitingTurn) {
-      markWaitingChoiceReplied(waitingTurn, text)
-    } else if (replyToWaiting) {
+    /*
+     * 只有被点的就是当前等待时才当场收口：旧卡 / 失效卡不能因为选项 id 相同
+     * 就被假写成「您的选择」，也不能顺手清掉当前等待的 chips。
+     */
+    if (waitingTurn && isCurrentWaitingChoice(turns.value, payload.choiceEventId)) {
+      markWaitingChoiceReplied(waitingTurn, text, payload.choiceEventId)
+    } else if (replyToWaiting && payload.choiceEventId == null) {
       clearWaitingChoice()
     }
     const runId = ++runSeq
@@ -1620,7 +1621,8 @@ export function useWorkbenchChat(pageActive: Ref<boolean>) {
         (payload.optionId || '').trim(),
         stream.handlers,
         controller.signal,
-        payload.text
+        payload.text,
+        payload.choiceEventId
       )
       // 与发送同口径：收尾已被新一轮接管就不再回写（避免冲掉新气泡）
       const superseded = runId !== runSeq
@@ -1866,11 +1868,17 @@ export function useWorkbenchChat(pageActive: Ref<boolean>) {
             question: choice.question || '',
             options: choice.options || [],
             reply: choice.reply || undefined,
-            waiting: choice.waiting === true
+            waiting: choice.waiting === true,
+            ...(choice.eventId != null ? { eventId: choice.eventId } : {})
           },
           state.activeParticipantId,
           state.activeParticipantName
         )
+        touchSnapshot()
+      },
+      onChoiceRetract: () => {
+        // 动态补人成功：停等没发生，撤回刚推出去的到顶卡
+        retractWaitingChoice(live)
         touchSnapshot()
       },
       onWorkflow: (view) => {

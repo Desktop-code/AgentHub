@@ -120,15 +120,17 @@ export async function streamWorkbenchMessage(
  * @param handlers 增量回调，与普通发送完全一致
  * @param signal   中止信号，可空
  * @param text     自填答复原文；普通点选不传
+ * @param choiceId 被点选项卡的 CHOICE 事件主键；可空（旧投影 / 自填）
  */
 export async function streamWorkbenchChoice(
   id: number,
   optionId: string,
   handlers: TrialStreamHandlers,
   signal?: AbortSignal,
-  text?: string
+  text?: string,
+  choiceId?: number
 ) {
-  return streamSessionChoice(PREFIX, id, optionId, handlers, signal, text)
+  return streamSessionChoice(PREFIX, id, optionId, handlers, signal, text, choiceId)
 }
 
 /**
@@ -139,10 +141,15 @@ export async function streamWorkbenchChoice(
  * @param id       会话主键
  * @param optionId 被点选项的短标识；自填时为空串
  * @param text     自填答复原文；普通点选不传
+ * @param choiceId 被点选项卡的 CHOICE 事件主键；可空
  * @return 续作后的会话
  */
-export function submitWorkbenchChoice(id: number, optionId: string, text?: string) {
-  const payload = text ? { optionId, text } : { optionId }
+export function submitWorkbenchChoice(id: number, optionId: string, text?: string, choiceId?: number) {
+  const payload = {
+    optionId,
+    ...(text ? { text } : {}),
+    ...(choiceId != null ? { choiceId } : {})
+  }
   return request.post<Result<TrialSession>>(`${PREFIX}/sessions/${id}/choice`, payload)
 }
 

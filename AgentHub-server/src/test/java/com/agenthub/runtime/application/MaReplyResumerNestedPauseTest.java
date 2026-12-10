@@ -8,6 +8,7 @@ import com.agenthub.runtime.domain.model.AgentChoice;
 import com.agenthub.runtime.domain.model.EventType;
 import com.agenthub.runtime.domain.model.MaPauseMember;
 import com.agenthub.runtime.domain.model.MaPauseSnapshot;
+import com.agenthub.runtime.domain.model.ParticipantView;
 import com.agenthub.runtime.domain.model.RunEvent;
 import com.agenthub.runtime.domain.model.TrialTurn;
 import com.agenthub.runtime.domain.repository.MaRunWaitRepository;
@@ -45,16 +46,7 @@ class MaReplyResumerNestedPauseTest {
 
     @BeforeEach
     void setUp() {
-        TrialEventWriter writer = mock(TrialEventWriter.class);
-        // 落库入口按调用参数回填类型与序号：断言只关心「写了哪些帧、先后如何」
-        when(writer.append(anyLong(), anyInt(), any(), anyString(), nullable(String.class),
-                nullable(Integer.class), nullable(Integer.class)))
-                .thenAnswer(invocation -> event(invocation.getArgument(1), invocation.getArgument(2),
-                        invocation.getArgument(3)));
-        when(writer.append(anyLong(), anyInt(), any(), anyString(),
-                nullable(Integer.class), nullable(Integer.class)))
-                .thenAnswer(invocation -> event(invocation.getArgument(1), invocation.getArgument(2),
-                        invocation.getArgument(3)));
+        TrialEventWriter writer = writerStub();
 
         ReceptionSchemeResolver reception = mock(ReceptionSchemeResolver.class);
         when(reception.snapshot()).thenReturn(new ReceptionSchemeResolver.Snapshot(entry(), List.of(), true,
@@ -63,6 +55,24 @@ class MaReplyResumerNestedPauseTest {
         resumer = new MaReplyResumer(mock(MaRunWaitRepository.class), writer, mock(RunEventRepository.class),
                 mock(RouterTrialExecutor.class), mock(MaTrialSpecLoader.class), mock(AgentDefRepository.class),
                 reception, mock(MaWaitStopJudge.class));
+    }
+
+    /**
+     * 落库入口桩：按调用参数回填序号 / 类型 / 摘要，断言只看「写了哪些帧、先后如何」。
+     *
+     * @return 已接好两条重载的写入器
+     */
+    private static TrialEventWriter writerStub() {
+        TrialEventWriter writer = mock(TrialEventWriter.class);
+        when(writer.append(anyLong(), anyInt(), any(), anyString(), nullable(String.class),
+                nullable(Integer.class), nullable(Integer.class)))
+                .thenAnswer(invocation -> event(invocation.getArgument(1), invocation.getArgument(2),
+                        invocation.getArgument(3)));
+        when(writer.append(anyLong(), anyInt(), any(), anyString(),
+                nullable(Integer.class), nullable(Integer.class)))
+                .thenAnswer(invocation -> event(invocation.getArgument(1), invocation.getArgument(2),
+                        invocation.getArgument(3)));
+        return writer;
     }
 
     /**
@@ -152,6 +162,92 @@ class MaReplyResumerNestedPauseTest {
                 "重检的检查卡必须重新写身份行：" + written);
         assertTrue(indexOfType(written, EventType.ROUTE, "重新检查 · 体验检查") >= 0,
                 "重检必须写新的机械路由行：" + written);
+    }
+
+    /**
+     * 调用方已按直播顺序补写整轮过程：停等落库只补等待行、等待态选项与收口。
+     *
+     * <p>若这里再把成员段写一遍，同一位成员会出现两张卡（刷新后正文也重复）。
+     */
+    @Test
+    void pauseRunSkipsMemberSegmentsWhenTimelineAlreadyWritten() {
+        List<RunEvent> written = new ArrayList<>();
+
+        resumer.pauseRun(51L, nestedState(), 30, written, true);
+
+        assertEquals(-1, indexOfType(written, EventType.PARTICIPANT, "智能网关"),
+                "入口卡已由过程补写落库，不能写第二遍：" + written);
+        assertEquals(-1, indexOfType(written, EventType.PARTICIPANT, "游戏语言确认"),
+                "成员段已由过程补写落库，不能写第二遍：" + written);
+        assertTrue(indexOfType(written, EventType.CHOICE, null) >= 0,
+                "等待态选项仍必须由停等落库写：" + written);
+        assertEquals(EventType.ASSISTANT.code(), written.get(written.size() - 1).getEventType(),
+                "收尾必须落一条空正文助手事件，回放才知道这一轮写完了");
+    }
+
+    /**
+     * 先按直播顺序补写整轮过程，再停等落库：两次访次各只出现一次。
+     *
+     * <p>锁住「补写 + 停等」两步拼起来的真实调用顺序（首跑与续跑两处停等都这么调）。
+     * 少补一半，刷新回放只剩停等那一步；多补一半，同一位成员会出现两张卡、正文写两遍。
+     */
+    @Test
+    void timelinePersistThenPauseKeepsEveryVisitExactlyOnce() {
+        TrialEventWriter writer = writerStub();
+        RunEventRepository events = mock(RunEventRepository.class);
+        java.util.concurrent.atomic.AtomicInteger nextSeq = new java.util.concurrent.atomic.AtomicInteger(10);
+        when(events.nextSeq(anyLong())).thenAnswer(invocation -> nextSeq.getAndIncrement());
+        TrialLiveBuffer live = new TrialLiveBuffer();
+        MaReplyResumer liveResumer = new MaReplyResumer(mock(MaRunWaitRepository.class), writer, events,
+                mock(RouterTrialExecutor.class), mock(MaTrialSpecLoader.class), mock(AgentDefRepository.class),
+                mock(ReceptionSchemeResolver.class), mock(MaWaitStopJudge.class), null, live);
+
+        live.begin(51L, 1, "只要游戏玩法设计写一段井字棋规则");
+        TrialLiveBuffer.Recorder recorder = live.recorder(51L);
+        ParticipantView design = ParticipantView.agent(
+                "p-1-game_team-game_play_design", "游戏玩法设计", "game_play_design", 1);
+        ParticipantView check = ParticipantView.agent(
+                "p-1-game_team-game_experience_check", "游戏体验检查", "game_experience_check", 1);
+        // 首次上场：规则稿
+        recorder.beginParticipant(design);
+        recorder.route("本轮计划 1/2 · 游戏玩法设计（game_play_design）");
+        recorder.assistant("第一版规则稿");
+        recorder.endParticipant(design, "done", "");
+        // 检查不通过，交回后第二次上场
+        recorder.beginParticipant(check);
+        recorder.assistant("不通过：缺终局重开路径");
+        recorder.endParticipant(check, "done", "");
+        recorder.beginParticipant(design);
+        recorder.route("未通过检查，交回游戏玩法设计");
+        recorder.assistant("补齐缺口后的规则稿");
+        recorder.endParticipant(design, "done", "");
+        recorder.choice(AgentChoice.of("检查仍未通过，是否交回玩法设计继续修？", List.of(
+                new AgentChoice.Option("fix", "交回玩法设计继续修"),
+                new AgentChoice.Option("hold", "先停在这里"))).awaiting());
+
+        List<RunEvent> written = new ArrayList<>();
+        int seq = new TrialFailureRecorder(live, events, writer).persistBeforePause(51L, written);
+        int designRows = countOf(written, EventType.PARTICIPANT, "游戏玩法设计");
+        assertTrue(designRows >= 2, "两次访次的身份行都要落库：" + written);
+
+        liveResumer.pauseRun(51L, nestedState(), seq, written, true);
+
+        assertEquals(designRows, countOf(written, EventType.PARTICIPANT, "游戏玩法设计"),
+                "停等落库不能再补一遍成员身份行，否则同一张卡出现两遍");
+        assertEquals(1, countOf(written, EventType.ASSISTANT, "第一版规则稿"), "首次上场的正文只写一次");
+        assertEquals(1, countOf(written, EventType.ASSISTANT, "补齐缺口后的规则稿"), "交回后再上场的正文只写一次");
+        assertEquals(1, written.stream().filter(row -> EventType.CHOICE.code().equals(row.getEventType())).count(),
+                "等待态选项只由停等落库写一张（补写阶段已跳过直播副本）");
+        assertEquals(EventType.ASSISTANT.code(), written.get(written.size() - 1).getEventType(),
+                "末尾必须是空正文收口，回放才知道这一轮写完了");
+    }
+
+    /** @return 指定类型与摘要（子串）在已写事件里的条数 */
+    private static int countOf(List<RunEvent> rows, EventType type, String summary) {
+        return (int) rows.stream()
+                .filter(row -> type.code().equals(row.getEventType()))
+                .filter(row -> row.getSummary() != null && row.getSummary().contains(summary))
+                .count();
     }
 
     /** 默认接待方案：id=3 名称即入口卡展示名。 */

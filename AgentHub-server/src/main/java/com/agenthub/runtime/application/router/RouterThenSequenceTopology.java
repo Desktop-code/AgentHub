@@ -6,7 +6,12 @@ import com.agenthub.obs.domain.ObsTraceHolder;
 import com.agenthub.obs.domain.ObsTraceScope;
 import com.agenthub.runtime.application.RouterTrialExecutor.RouteSegment;
 import com.agenthub.runtime.application.RouterTrialExecutor.RoutedTurn;
+import com.agenthub.runtime.domain.model.AgentChoice;
 import com.agenthub.runtime.domain.model.EffectiveLimits;
+import com.agenthub.runtime.domain.model.MaDynamicAddPending;
+import com.agenthub.runtime.domain.model.MaMainNote;
+import com.agenthub.runtime.domain.model.MaPauseMember;
+import com.agenthub.runtime.domain.model.MaPauseSnapshot;
 import com.agenthub.runtime.domain.model.MaPlanGate;
 import com.agenthub.runtime.domain.model.MaPlanMember;
 import com.agenthub.runtime.domain.model.MaRunSpec;
@@ -22,8 +27,11 @@ import org.slf4j.LoggerFactory;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
@@ -82,6 +90,8 @@ public final class RouterThenSequenceTopology {
     private final OrderedChooser chooser;
     /** 方案主本轮计划生成；未装配 / 非计划层为空，走旧判路由 + 代码组名单兜底（非计划层） */
     private final SchemePlanCoordinator schemePlanCoordinator;
+    /** 动态加人：落定点让方案主从启用候选追加成员；未装配方案主规划器时为空 */
+    private final MaDynamicAdd dynamicAdd;
 
     /**
      * 严格版判路由回调：把 {@link RouterJudge#chooseOrdered} 接到拓扑里，签名与拆前逐字一致。
@@ -153,6 +163,8 @@ public final class RouterThenSequenceTopology {
         this.pauseAllowed = pauseAllowed;
         this.chooser = chooser;
         this.schemePlanCoordinator = schemePlanCoordinator;
+        // 补人复用方案主规划的同一份模型出口 / 提示装配 / 校验 / Skill；没有规划器就没有补人
+        this.dynamicAdd = schemePlanCoordinator == null ? null : schemePlanCoordinator.dynamicAddAdvisor(answers);
     }
 
     /**
@@ -306,13 +318,27 @@ public final class RouterThenSequenceTopology {
             GateReworkPolicy gatePolicy = roundPlan == null ? null
                     : (planLayer ? GateReworkPolicy.ofLocked(plannedGates, intents)
                     : GateReworkPolicy.of(intents));
-            List<ChildOutcome> outcomes = planLayer && !plannedMembers.isEmpty()
-                    ? children.runPlanSteps(parent, modelUser, userText, userId, sessionId, deadlineNanos,
-                    childProgress, trace, ChildRunner.childAgentParent(trace, route.id()), intents,
-                    plannedMembers, runtime, pauseScope, serialLeafChoice, gatePolicy, spec)
-                    : children.runFixedSequence(parent, modelUser, userText, userId, sessionId,
-                    deadlineNanos, childProgress, trace, ChildRunner.childAgentParent(trace, route.id()), intents,
-                    runtime, pauseScope, List.of(), null, serialLeafChoice, gatePolicy, spec);
+            /*
+             * 执行本轮计划。动态加人只在这一层接：停等信号带「缺人走不下去」的触发标记、
+             * 且开跑时开关打开时，才在落定点出补人确认卡；确认卡本身就是一次停等，
+             * 名单与版本要等用户点「补上并继续」后的续跑才改，这里不会直接补人。
+             */
+            List<ChildOutcome> outcomes;
+            try {
+                outcomes = planLayer && !plannedMembers.isEmpty()
+                        ? children.runPlanSteps(parent, modelUser, userText, userId, sessionId, deadlineNanos,
+                        childProgress, trace, ChildRunner.childAgentParent(trace, route.id()), intents,
+                        plannedMembers, runtime, pauseScope, serialLeafChoice, gatePolicy, spec, null)
+                        : children.runFixedSequence(parent, modelUser, userText, userId, sessionId,
+                        deadlineNanos, childProgress, trace, ChildRunner.childAgentParent(trace, route.id()),
+                        intents, runtime, pauseScope, List.of(), null, serialLeafChoice, gatePolicy, spec);
+            } catch (MaPauseSignal pause) {
+                // 触发成立时这里不再返回：提议 + 这一版名单 + 确认卡已经推出去，控制流按停等上抛
+                attemptDynamicAdd(pause, roundPlan, planLayer, candidates, cap, spec, runtime, parent,
+                        intents, plannedMembers, userText, modelUser, userId, sessionId, deadlineNanos,
+                        progress, pauseScope);
+                throw pause;
+            }
             // 计划收口：任一成员无结论记 FAILED，全部完成记 DONE；不把失败成员伪装成通过
             if (roundPlan != null) {
                 roundPlan.finish(outcomes);
@@ -486,8 +512,293 @@ public final class RouterThenSequenceTopology {
                 MaRoundPlanTurn.current(), plannedMembers, plannedGates, progress)
                 : SchemeRoundPlanTracker.start(spec.maId(), depth, MaNestedContext.parentKey(),
                 MaRoundPlanTurn.current(), intents, SchemePlanRoster.gatesOf(intents), progress);
-        // 主及时纠错在本轮计划生成时锁定：运行中途改方案配置不影响这一轮
-        return tracker == null ? null : tracker.mainCorrection(runtime.maTimelyCorrectionOn());
+        // 主及时纠错 / 动态加人都在本轮计划生成时锁定：运行中途改方案配置不影响这一轮
+        return tracker == null ? null : tracker.mainCorrection(runtime.maTimelyCorrectionOn())
+                .dynamicAdd(runtime.maDynamicAddOn());
+    }
+
+    /**
+     * 落定点尝试动态加人：成立时只出「提议 + 这一版名单 + 确认卡」并停等。
+     *
+     * <p>只在本轮计划层、开跑时开关打开、且停等带「缺人走不下去」触发标记时进入。
+     * 补人通过平台校验后**不改名单**：先撤回刚推出去的到顶卡，署一句方案主提议、
+     * 显示这一版准备采用的名单，再挂确认卡真正停等。名单 / 版本 / 顶部计划条都要等用户确认。
+     *
+     * <p>任何一步不满足（包括补不出合法提议）都直接返回，调用方把原停等信号原样上抛，
+     * 行为与开关关闭时一致；成立时不返回，控制流已经按停等上抛。
+     *
+     * @param pause      停等信号
+     * @param roundPlan  本轮计划跟踪器；可空
+     * @param planLayer  本轮是否处在计划层
+     * @param candidates 本轮已启用候选
+     * @param cap        平台人数上限
+     * @param spec       方案执行来源
+     * @param runtime    本轮运行配置
+     * @param parent     编排根
+     * @param intents    当前名单执行意图
+     * @param members    当前计划成员
+     * @param userText   本轮用户原文
+     * @param modelUser  已注入记忆 / 近轮的上下文
+     * @param userId     平台用户
+     * @param sessionId  会话主键
+     * @param deadlineNanos 父墙钟截止
+     * @param progress   直播出口；可空
+     * @param pauseScope 当前停等边界；可空
+     * @throws MaPauseSignal 提议成立时：确认卡就是一次真的平台停等
+     */
+    private void attemptDynamicAdd(MaPauseSignal pause, SchemeRoundPlanTracker roundPlan,
+                                   boolean planLayer, List<Candidate> candidates, int cap,
+                                   MaRunSpec spec, AgentRuntimeConfig runtime, AgentDef parent,
+                                   List<RoutedIntent> intents, List<MaPlanMember> members,
+                                   String userText, String modelUser, long userId, long sessionId,
+                                   long deadlineNanos, TrialProgress progress,
+                                   MaPauseScope pauseScope) {
+        if (dynamicAdd == null || !planLayer || roundPlan == null || !roundPlan.maDynamicAddOn()) {
+            return;
+        }
+        MaPauseSnapshot snapshot = pause == null ? null : pause.state();
+        if (snapshot == null || members.isEmpty()) {
+            return;
+        }
+        // 平台只校验 / 不改名单：补不出合法结果就直接返回，由调用方按现网停等路径收口
+        Optional<MaDynamicAdd.Revision> revision = dynamicAdd.attempt(snapshot, roundPlan, spec, runtime, parent,
+                candidates, intents, userText, modelUser, userId, sessionId, deadlineNanos, progress, cap);
+        if (revision.isEmpty()) {
+            return;
+        }
+        MaDynamicAdd.Revision rev = revision.get();
+        String trigger = snapshot.getMaDynamicAddTrigger() == null
+                ? "" : snapshot.getMaDynamicAddTrigger().trim();
+        /*
+         * 方案主给出的只是「提议」，不是已生效的名单：
+         * 这里只出「准备补谁 + 这一版名单」并挂确认卡真正停等，名单 / 版本 / 顶部计划条都不动。
+         * 确认后的落地在续跑入口（{@link #applyConfirmedAdd}），首跑与续跑两条链都先问再补。
+         */
+        proposeAndPause(progress, roundPlan, snapshot, rev, trigger, pauseScope);
+    }
+
+    /**
+     * 把一次补人提议推给直播并真正停等：提议短句 + 这一版名单 + 确认卡。
+     *
+     * <p>确认前纪律（硬性）：不 revise 计划、不升版本、不把新人写进计划、不派新人上场；
+     * 顶部计划条仍是第一轮定好的那一版。到顶卡先撤回——本次停等不是到顶询问，而是「要不要补人」。
+     *
+     * <p>停等快照复用本次到顶停等的全部坐标（done / remaining / 闸门计数 / 计划版本），
+     * 只把 choice 换成确认卡、把提议挂进 {@code maDynamicAddPending}：续跑时两者一起读，
+     * 刷新与回放停在同一位置，用户的选择回执也照原有 CHOICE 事件口径落库。
+     *
+     * @param progress   直播出口；可空
+     * @param roundPlan  本轮计划跟踪器
+     * @param snapshot   本次到顶停等的快照（原地改写后上抛）
+     * @param rev        方案主提议（整份新版本成员 + 追加键）
+     * @param trigger    触发类型
+     * @param pauseScope 停等边界；用于方案主署名
+     * @throws MaPauseSignal 一定抛出：确认卡就是一次真的平台停等
+     */
+    private void proposeAndPause(TrialProgress progress, SchemeRoundPlanTracker roundPlan,
+                                 MaPauseSnapshot snapshot, MaDynamicAdd.Revision rev, String trigger,
+                                 MaPauseScope pauseScope) {
+        // 到顶卡只为停等推过一次，本次停等换成确认卡：先撤回，避免直播里留一张点不动的旧卡
+        if (progress != null) {
+            progress.choiceRetract();
+        }
+        List<String> addedTitles = rev.addedTitles();
+        int nextVersion = Math.max(2, roundPlan.version() + 1);
+        String schemeName = pauseScope == null || pauseScope.schemeName() == null ? "" : pauseScope.schemeName();
+        /*
+         * 方案主提议短句 + 这一版完整名单：只写「准备补上」与「确认后升到第几版」，
+         * 不写成已经补上、已经升版。名单随短句一起出来，加人环节才看得出这一版是谁。
+         */
+        String text = MaDynamicAddTexts.proposalText(rev.noteLine(), rev.members(), rev.addedKeys(),
+                doneKeysOf(snapshot, trigger), nextVersion);
+        ChildRunner.emitMainNote(progress, new MaMainNote(roundPlan.planId() + "-add-propose-" + nextVersion,
+                schemeName, text, rev.reasoning()));
+        AgentChoice confirm = MaDynamicAddTexts.confirmChoice(addedTitles);
+        // 原到顶询问随提议一起挂起：用户选「不补」时原样交回，不偷偷补人、也不改写成补人卡
+        AgentChoice origin = snapshot.getChoice();
+        snapshot.setChoice(confirm);
+        snapshot.setMaDynamicAddPending(new MaDynamicAddPending(trigger, nextVersion, rev.members(),
+                rev.gates(), rev.addedKeys(), origin));
+        if (progress != null) {
+            progress.choice(confirm.awaiting());
+        }
+        log.info("方案动态加人待确认 planId={} version={} added={} trigger={}",
+                roundPlan.planId(), nextVersion, rev.addedKeys(), trigger);
+        throw new MaPauseSignal(snapshot);
+    }
+
+    /**
+     * 用户在确认卡上点了「补上并继续」：把挂起的提议落到本轮计划上。
+     *
+     * <p>这是**唯一**改名单的地方：同一 planId 版本 +1，成员前缀原样保留、追加成员在末尾，
+     * 闸门触发时顺带给这一处闸门一轮新的复检预算（否则补完第一次复检就又是到顶）。
+     * 计划卡由 {@link SchemeRoundPlanTracker#revise} 原位升版，顶部计划条此时才加上新人。
+     *
+     * <p>只做「计划侧」：续跑队列怎么排由调用方按触发类型决定（闸门先跑新人再复检；
+     * 主纠错由新人接替刚被交回的那位），本方法不派工、不跑模型、不写成员卡。
+     *
+     * @param state     本次续跑读出的等待快照（含挂起提议）
+     * @param roundPlan 本轮计划跟踪器
+     * @param candidates 当前已启用候选（追加成员必须仍在这里）
+     * @param userText  本轮用户原文（追加成员没有子任务时兜底）
+     * @return 已落地的追加信息；没有挂起提议时为空
+     * @throws TrialFailure 提议在但追加成员已停用 / 被移出方案，无法落地
+     */
+    public Optional<ConfirmedAdd> applyConfirmedAdd(MaPauseSnapshot state, SchemeRoundPlanTracker roundPlan,
+                                                    List<Candidate> candidates, String userText) {
+        if (state == null || roundPlan == null) {
+            return Optional.empty();
+        }
+        MaDynamicAddPending pending = state.getMaDynamicAddPending();
+        if (pending == null || !pending.usable()) {
+            return Optional.empty();
+        }
+        List<RoutedIntent> addedIntents = new ArrayList<>(pending.addedKeys().size());
+        for (String key : pending.addedKeys()) {
+            Candidate candidate = candidateOf(candidates, key);
+            if (candidate == null) {
+                // 确认了却补不进人：明确失败，不能静默按原名单续跑把这次确认吞掉
+                throw new TrialFailure("补人已确认，但新增成员「" + pending.titleOf(key)
+                        + "」已停用或被移出方案，无法继续这条运行");
+            }
+            String task = pending.taskOf(key);
+            addedIntents.add(new RoutedIntent(candidate, task.isBlank() ? userText : task,
+                    "方案主动态补人", RouterTexts.serialRouteLine("动态补人 ", candidate,
+                    roundPlan.plan().size() + addedIntents.size() + 1,
+                    roundPlan.plan().size() + pending.addedKeys().size())));
+        }
+        // 同一 planId 版本 +1：计划卡原位升版，历史那版不被改写
+        int version = roundPlan.revise(pending.members(), pending.gates());
+        boolean gateTrigger = MaDynamicAddTexts.TRIGGER_GATE_EXHAUSTED.equals(pending.trigger());
+        if (gateTrigger) {
+            roundPlan.resetRework(state.pausedKey());
+        }
+        // 提议已落地：清掉挂起项，后续若再停等不会重复应用同一份提议
+        state.setMaDynamicAddPending(null);
+        log.info("方案动态加人已确认 planId={} version={} added={} trigger={}",
+                roundPlan.planId(), version, pending.addedKeys(), pending.trigger());
+        return Optional.of(new ConfirmedAdd(addedIntents, pending.addedKeys(), gateTrigger, version));
+    }
+
+    /**
+     * 这次回复是不是在动态加人确认卡上点了「补上并继续」。
+     *
+     * <p>续跑入口用它分流：确认才真正改名单；其它回复（含「不补」与含糊自填）一律按不补处理，
+     * 回到原来的到顶路径——确认前不补人是硬边界，宁可多问一次，也不偷偷加人。
+     *
+     * @param state 等待快照
+     * @param reply 用户回复文案
+     * @return true 表示可以补人
+     */
+    public static boolean dynamicAddConfirmed(MaPauseSnapshot state, String reply) {
+        if (state == null || state.getMaDynamicAddPending() == null) {
+            return false;
+        }
+        return MaDynamicAddTexts.confirmedAdd(state.getChoice(), reply);
+    }
+
+    /**
+     * 在不越过停等的前提下找回提议的候选。
+     *
+     * @param candidates 本轮候选
+     * @param key        追加成员路由键
+     * @return 候选；不在本轮候选内时为空
+     */
+    private static Candidate candidateOf(List<Candidate> candidates, String key) {
+        if (candidates == null || key == null || key.isBlank()) {
+            return null;
+        }
+        for (Candidate candidate : candidates) {
+            String routeKey = candidate == null || candidate.route() == null
+                    ? "" : candidate.route().getRouteKey();
+            if (routeKey != null && key.trim().equalsIgnoreCase(routeKey.trim())) {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 补人判定用的「已交卷」成员键：快照 done + 主纠错触发时刚被交回的那位。
+     *
+     * @param pause   停等快照
+     * @param trigger 触发类型
+     * @return 小写无关的成员键集合
+     */
+    private static Set<String> doneKeysOf(MaPauseSnapshot pause, String trigger) {
+        Set<String> keys = new LinkedHashSet<>();
+        for (MaPauseMember member : pause.getDone() == null ? List.<MaPauseMember>of() : pause.getDone()) {
+            if (member != null && member.getRouteKey() != null && !member.getRouteKey().isBlank()) {
+                keys.add(member.getRouteKey().trim().toLowerCase(java.util.Locale.ROOT));
+            }
+        }
+        if (MaDynamicAddTexts.TRIGGER_MAIN_EXHAUSTED.equals(trigger) && !pause.pausedKey().isEmpty()) {
+            keys.add(pause.pausedKey().toLowerCase(java.util.Locale.ROOT));
+        }
+        return keys;
+    }
+
+    /**
+     * 一次已确认（已落地）的动态加人。
+     *
+     * @param addedIntents 本次追加成员的执行意图（顺序与追加键一致）
+     * @param addedKeys    本次追加成员路由键
+     * @param gateTrigger  true 表示闸门回修到顶触发：新人先交卷、随后复检同一闸门
+     * @param version      落地后的计划版本
+     */
+    public record ConfirmedAdd(List<RoutedIntent> addedIntents, List<String> addedKeys,
+                               boolean gateTrigger, int version) {
+    }
+
+    /**
+     * 停等恢复后的续跑也在落定点出补人确认卡。
+     *
+     * <p>首跑与续跑必须用同一套判断：开关、候选、硬顶、补人提示词与校验全部复用
+     * {@code attemptDynamicAdd}。触发标记只从本次抛出的停等异常里取，不读等待行——
+     * 它本来就不落库。补不出来时直接返回，由调用方按现网停等路径收口；
+     * 成立时不返回，确认卡已经推出去并按停等上抛。
+     *
+     * @param pause      本次续跑抛出的停等异常
+     * @param roundPlan  续跑恢复的计划跟踪器
+     * @param candidates 本轮已启用候选
+     * @param spec       方案执行来源
+     * @param runtime    本轮运行配置（补人开关也从这里读）
+     * @param parent     编排根
+     * @param intents    当前续跑队列（与计划顺序一致）
+     * @param userText   本轮用户原文
+     * @param modelUser  已注入记忆 / 近轮的上下文
+     * @param userId     平台用户
+     * @param sessionId  会话主键
+     * @param deadlineNanos 父墙钟截止
+     * @param progress   直播出口；可空
+     * @param pauseScope 当前停等边界
+     * @throws MaPauseSignal 提议成立时按确认卡停等上抛
+     */
+    public void attemptDynamicAddOnResume(MaPauseSignal pause, SchemeRoundPlanTracker roundPlan,
+                                          List<Candidate> candidates, MaRunSpec spec,
+                                          AgentRuntimeConfig runtime, AgentDef parent,
+                                          List<RoutedIntent> intents, String userText,
+                                          String modelUser, long userId, long sessionId,
+                                          long deadlineNanos, TrialProgress progress,
+                                          MaPauseScope pauseScope) {
+        if (roundPlan == null) {
+            return;
+        }
+        /*
+         * 续跑只认本次停等异常带的「到顶」触发：缺结论再补一次、需用户确认、普通询问
+         * 都不补人。等待行不落触发标记，不能从库里的等待行倒推。
+         */
+        String trigger = pause == null || pause.state() == null
+                || pause.state().getMaDynamicAddTrigger() == null
+                ? "" : pause.state().getMaDynamicAddTrigger().trim();
+        if (!MaDynamicAddTexts.TRIGGER_GATE_EXHAUSTED.equals(trigger)
+                && !MaDynamicAddTexts.TRIGGER_MAIN_EXHAUSTED.equals(trigger)) {
+            return;
+        }
+        attemptDynamicAdd(pause, roundPlan, true, candidates,
+                runtime == null ? 0 : runtime.maxRouteChildrenOrDefault(),
+                spec, runtime, parent, intents, roundPlan.plan().members(),
+                userText, modelUser, userId, sessionId, deadlineNanos, progress, pauseScope);
     }
 
     /**

@@ -593,6 +593,26 @@ public class ChildRunner {
                                            List<MaPlanMember> members, AgentRuntimeConfig runtime,
                                            MaPauseScope pauseScope, boolean leafChoice,
                                            GateReworkPolicy gatePolicy, MaRunSpec spec) {
+        return runPlanSteps(parent, modelUser, userText, userId, sessionId, deadlineNanos, progress, trace,
+                childParent, intents, members, runtime, pauseScope, leafChoice, gatePolicy, spec, null);
+    }
+
+    /**
+     * 按方案主锁定的本轮计划执行 DAG（支持动态加人后的续跑种子）。
+     *
+     * <p>与不带种子的版本共用同一条派工链；种子只补三件事：哪些成员已交卷、他们的结果、
+     * 以及补人后闸门必须等谁跑完。已交卷成员不会被重派，也不重写他们的正文 / 卡片。
+     *
+     * @param continuation 续跑种子；null 表示首次执行整份计划
+     * @return 本轮全部成员结果（含种子里已完成的结果），按计划名单顺序回传
+     */
+    public List<ChildOutcome> runPlanSteps(AgentDef parent, String modelUser, String userText, long userId,
+                                           long sessionId, long deadlineNanos, TrialProgress progress,
+                                           ObsTraceScope trace, Long childParent, List<RoutedIntent> intents,
+                                           List<MaPlanMember> members, AgentRuntimeConfig runtime,
+                                           MaPauseScope pauseScope, boolean leafChoice,
+                                           GateReworkPolicy gatePolicy, MaRunSpec spec,
+                                           MaPlanContinuation continuation) {
         if (members == null || members.isEmpty()) {
             return List.of();
         }
@@ -629,13 +649,32 @@ public class ChildRunner {
             laneScopes.put(member.key(), lane == null || !lane.isolated() ? null
                     : laneScope(lane.index(), lane.memberKey()));
         }
-        Set<String> done = new LinkedHashSet<>();
+        Set<String> done = continuation == null
+                ? new LinkedHashSet<>() : continuation.doneInPlan(members);
         Set<String> inFlight = new LinkedHashSet<>();
         /** 已跑完、但没交出结论的成员：不标完成、不进前置摘要，等正在跑的成员收口后统一停等 */
         Map<String, ChildOutcome> missing = new LinkedHashMap<>();
-        List<ChildOutcome> all = new ArrayList<>();
+        List<ChildOutcome> all = continuation == null
+                ? new ArrayList<>() : new ArrayList<>(continuation.safeOutcomes());
         List<FixedSequenceContext.PriorStep> prior = new ArrayList<>();
         Map<String, Integer> priorIndex = new LinkedHashMap<>();
+        /*
+         * 动态加人后的续跑：已完成成员的结论要重新进前置摘要，补进来的成员才能读到；
+         * 只按计划顺序回放，避免并行完成顺序改变交接文本。
+         */
+        if (continuation != null) {
+            for (MaPlanMember member : members) {
+                if (!done.contains(member.key())) {
+                    continue;
+                }
+                ChildOutcome seeded = latestOutcome(all, member.key());
+                RoutedIntent seededIntent = intentByKey.get(member.key());
+                if (seeded != null && seededIntent != null) {
+                    updatePrior(prior, priorIndex, normalSequenceStep(seededIntent), seeded,
+                            gatePolicy != null);
+                }
+            }
+        }
         boolean previousSole = SoleChainHolder.allows();
         SoleChainHolder.set(members.size() == 1);
         /*
@@ -681,7 +720,7 @@ public class ChildRunner {
                  */
                 if (!missing.isEmpty() && inFlight.isEmpty()) {
                     throw planMissingPause(members, done, missing, intentByKey, roundPlan, gatePolicy, intents,
-                            pauseScope, leafChoice, all, sessionId);
+                            pauseScope, leafChoice, all, sessionId, progress);
                 }
                 /*
                  * 每次只按「依赖已满足且尚未提交」取就绪集合：
@@ -691,6 +730,8 @@ public class ChildRunner {
                 List<MaPlanMember> ready = readyPlanMembers(members, done).stream()
                         .filter(member -> !missing.containsKey(member.key()))
                         .filter(member -> !inFlight.contains(member.key()))
+                        // 动态加人：补进来的交付者没交卷前，闸门不能先复检
+                        .filter(member -> continuation == null || !continuation.blocked(member.key(), done))
                         .toList();
                 // 屏障优先：询问 / 闸门 / 委托目标单独一波，不与普通执行同批提交
                 MaPlanMember nextBarrier = ready.stream()
@@ -1012,12 +1053,13 @@ public class ChildRunner {
             if (verdict.needUser()) {
                 // 偏离大到可能是任务理解错：不擅自打回、不换人，按计划坐标停等问用户
                 throw new PlanMemberPause(MaMainCorrectionTexts.misunderstoodChoice(labelOf(intent),
-                        verdict.reason()), intent, outcome, visits);
+                        verdict.reason()), intent, outcome, visits, "", verdict.reason());
             }
             if (verdict.deviated() && mains >= MASTER_CORRECTION_CAP) {
                 // 连续交回到顶仍严重偏离：停下来问用户；不复用闸门计数，也不无限循环
                 throw new PlanMemberPause(MaMainCorrectionTexts.exhaustedChoice(labelOf(intent), mains,
-                        verdict.reason()), intent, outcome, visits);
+                        verdict.reason()), intent, outcome, visits,
+                        MaDynamicAddTexts.TRIGGER_MAIN_EXHAUSTED, verdict.reason());
             }
             if (!verdict.deviated()) {
                 // 没有严重偏离：只署短交接把下一位带上场，思考挂在这条短句下面
@@ -1113,13 +1155,24 @@ public class ChildRunner {
         /** 该成员本次已产生的全部访次，按发生顺序。 */
         private final List<ChildOutcome> visits;
 
+        /**
+         * 动态加人触发类型；空表示这次停等不尝试补人（理解有误 / 普通询问）。
+         * 只有「缺人且走过继续尝试仍走不下去」的交回到顶才打标。
+         */
+        private final String dynamicAddTrigger;
+
+        /** 触发原因摘要（已脱敏）；只进补人提示词与短句，不落库。 */
+        private final String dynamicAddReason;
+
         private PlanMemberPause(AgentChoice choice, RoutedIntent intent, ChildOutcome outcome,
-                                List<ChildOutcome> visits) {
+                                List<ChildOutcome> visits, String dynamicAddTrigger, String dynamicAddReason) {
             super("plan member paused", null, false, false);
             this.choice = choice;
             this.intent = intent;
             this.outcome = outcome;
             this.visits = List.copyOf(visits);
+            this.dynamicAddTrigger = dynamicAddTrigger == null ? "" : dynamicAddTrigger.trim();
+            this.dynamicAddReason = dynamicAddReason == null ? "" : dynamicAddReason.trim();
         }
     }
 
@@ -1164,7 +1217,7 @@ public class ChildRunner {
         }
         return buildPlanPauseSnapshot(pauseScope, roundPlan, gatePolicy, roster,
                 normalSequenceStep(pause.intent), remaining, pause.outcome, pause.choice, all, sessionId,
-                new LinkedHashSet<>(done));
+                new LinkedHashSet<>(done), pause.dynamicAddTrigger, pause.dynamicAddReason);
     }
 
     /**
@@ -1214,6 +1267,7 @@ public class ChildRunner {
      * @param leafChoice 是否允许停等
      * @param all        已完成结果
      * @param sessionId  会话
+     * @param progress   本轮增量出口；可空（同步 / 窄测）
      * @return 停等信号
      */
     private static MaPauseSignal planMissingPause(List<MaPlanMember> members, Set<String> done,
@@ -1221,7 +1275,8 @@ public class ChildRunner {
                                                   Map<String, RoutedIntent> intents,
                                                   SchemeRoundPlanTracker roundPlan, GateReworkPolicy gatePolicy,
                                                   List<RoutedIntent> roster, MaPauseScope pauseScope,
-                                                  boolean leafChoice, List<ChildOutcome> all, long sessionId) {
+                                                  boolean leafChoice, List<ChildOutcome> all, long sessionId,
+                                                  TrialProgress progress) {
         MaPlanMember paused = null;
         for (MaPlanMember member : members) {
             if (missing.containsKey(member.key())) {
@@ -1235,7 +1290,7 @@ public class ChildRunner {
         RoutedIntent intent = intents.get(paused.key());
         AgentChoice choice = MemberConclusionTexts.missingChoice(labelOf(intent),
                 roundPlan.missingVerdictCount(paused.key()));
-        publishChoice(choice);
+        publishChoice(choice, progress);
         if (pauseScope == null || !leafChoice) {
             throw new TrialFailure("成员没有给出结论，但当前运行不允许停等");
         }
@@ -1725,6 +1780,12 @@ public class ChildRunner {
                     outcome.turn().setMemberConclusion(gateResult.displayLine());
                 }
                 GateReworkPolicy.Decision gateDecision = null;
+                /*
+                 * 动态加人触发标记：只有「缺人且继续尝试仍走不下去」的停等才打标
+                 * （闸门回修到顶 / 主纠错到顶）；缺结论、理解有误、普通询问都保持空标记。
+                 */
+                String dynamicAddTrigger = "";
+                String dynamicAddReason = "";
                 if (!pausedAtMember && gateStep) {
                     int reworks = roundPlan == null ? 0 : roundPlan.reworkCount(step.stepKey());
                     int missingRetries = roundPlan == null ? 0 : roundPlan.missingVerdictCount(step.stepKey());
@@ -1737,8 +1798,18 @@ public class ChildRunner {
                             gateChoice = asked != null && asked.usable()
                                     ? asked : GateReworkPolicy.missingChoice(missingRetries);
                         }
-                        publishChoice(gateChoice);
+                        publishChoice(gateChoice, progress);
                         pausedAtMember = pauseScope != null && leafChoice && capturedChoice() != null;
+                        /*
+                         * 回修轮次到顶才算「缺人且走不下去」：缺结构化结论 / 需用户确认 /
+                         * 缺未满足条件都可以靠补一句结论继续，不触发动态加人。
+                         */
+                        if (MaDynamicAddTexts.TRIGGER_GATE_EXHAUSTED_NOTE.equals(gateDecision.note())) {
+                            dynamicAddTrigger = MaDynamicAddTexts.TRIGGER_GATE_EXHAUSTED;
+                            // 原因只带检查列出的未满足条件：补人提示词要的是缺口，不是整篇检查正文
+                            dynamicAddReason = gateResult == null || gateResult.unmet().isEmpty()
+                                    ? assistantOf(outcome) : String.join("；", gateResult.unmet());
+                        }
                         if (!pausedAtMember) {
                             throw new TrialFailure("检查需要用户确认，但当前运行不允许停等");
                         }
@@ -1752,7 +1823,7 @@ public class ChildRunner {
                      */
                     if (memberLine == null || !memberLine.present()) {
                         int missingRetries = roundPlan == null ? 0 : roundPlan.missingVerdictCount(step.stepKey());
-                        publishChoice(MemberConclusionTexts.missingChoice(labelOf(intent), missingRetries));
+                        publishChoice(MemberConclusionTexts.missingChoice(labelOf(intent), missingRetries), progress);
                         pausedAtMember = pauseScope != null && leafChoice && capturedChoice() != null;
                         if (!pausedAtMember) {
                             throw new TrialFailure("成员没有给出结论，但当前运行不允许停等");
@@ -1801,7 +1872,7 @@ public class ChildRunner {
                         // 偏离大到可能是任务被理解错：不擅自打回、不换人，先问用户
                         AgentChoice ask = MaMainCorrectionTexts.misunderstoodChoice(labelOf(intent),
                                 verdict.reason());
-                        pauseAtMainChoice(ask, pauseScope, leafChoice);
+                        pauseAtMainChoice(ask, pauseScope, leafChoice, progress);
                         pausedAtMember = true;
                     } else if (verdict.deviated() && mains >= MASTER_CORRECTION_CAP
                             && !(step.resumePassOnce() && step.kind() == SequenceKind.NORMAL)) {
@@ -1813,8 +1884,10 @@ public class ChildRunner {
                          */
                         AgentChoice ask = MaMainCorrectionTexts.exhaustedChoice(labelOf(intent), mains,
                                 verdict.reason());
-                        pauseAtMainChoice(ask, pauseScope, leafChoice);
+                        pauseAtMainChoice(ask, pauseScope, leafChoice, progress);
                         pausedAtMember = true;
+                        dynamicAddTrigger = MaDynamicAddTexts.TRIGGER_MAIN_EXHAUSTED;
+                        dynamicAddReason = verdict.reason();
                     } else if (verdict.deviated()) {
                         mainReason = verdict.reason();
                         mainNote = new MaMainNote(mainId, schemeName,
@@ -1846,7 +1919,8 @@ public class ChildRunner {
                                 : List.of();
                         throw buildPlanPauseSnapshot(pauseScope, roundPlan, gatePolicy,
                                 pauseRoster != null ? pauseRoster : intents, step,
-                                remainingSteps, outcome, capturedChoice(), outcomes, sessionId);
+                                remainingSteps, outcome, capturedChoice(), outcomes, sessionId, null,
+                                dynamicAddTrigger, dynamicAddReason);
                     }
                     throw buildPauseSnapshot(pauseScope, intentsOf(queue), index, outcomes, capturedChoice(), sessionId);
                 }
@@ -2108,6 +2182,20 @@ public class ChildRunner {
     }
 
     /**
+     * 动态加人触发原因裁剪：只留给补人提示词与方案主短句，不把整段检查正文 / 交卷正文塞进去。
+     *
+     * @param reason 原始原因；可空
+     * @return 不超过 200 字的单行摘要
+     */
+    private static String clipDynamicAddReason(String reason) {
+        String text = reason == null ? "" : reason.trim().replaceAll("\\s+", " ");
+        if (text.isEmpty()) {
+            return "";
+        }
+        return text.length() <= 200 ? text : text.substring(0, 199) + "…";
+    }
+
+    /**
      * 主及时纠错把「任务可能理解有误 / 交回次数到顶」交给用户确认。
      *
      * <p>复用现有 MA 选项卡与停等快照：点选后从同一计划继续，不新开一轮、不重走路由。
@@ -2116,9 +2204,11 @@ public class ChildRunner {
      * @param choice   问句与选项
      * @param scope    停等边界；可为空
      * @param leafChoice 本链是否允许成员输出可点询问
+     * @param progress 本轮增量出口；可空
      */
-    private static void pauseAtMainChoice(AgentChoice choice, MaPauseScope scope, boolean leafChoice) {
-        publishChoice(choice);
+    private static void pauseAtMainChoice(AgentChoice choice, MaPauseScope scope, boolean leafChoice,
+                                          TrialProgress progress) {
+        publishChoice(choice, progress);
         if (scope == null || !leafChoice || capturedChoice() == null) {
             throw new TrialFailure("主及时纠错需要用户确认，但当前运行不允许停等");
         }
@@ -2133,7 +2223,7 @@ public class ChildRunner {
      * @param progress 增量出口；可空
      * @param note     短交接记录；可空
      */
-    private static void emitMainNote(TrialProgress progress, MaMainNote note) {
+    static void emitMainNote(TrialProgress progress, MaMainNote note) {
         if (progress == null || note == null || note.line().isBlank()) {
             return;
         }
@@ -2291,17 +2381,31 @@ public class ChildRunner {
     }
 
     /**
-     * 把平台生成的停等选项写进本轮采集槽，交给既有停等快照与 MA 选项卡。
+     * 把平台生成的停等选项写进本轮采集槽，并当场推进直播。
      *
-     * @param choice 问句与选项；为空时不动
+     * <p>为什么不能只写采集槽：直播里的 choice 帧此前只来自成员叶子那条
+     * {@code ReActTrialExecutor.settleChoice}；闸门停等 / 缺结论 / 主纠错到顶走的是本方法，
+     * 于是平台选项在运行中根本看不到，只能等落库后的收尾合并补插——锚点又会落在更早的
+     * 同名检查卡后面，看起来「选项卡事后插到上面」。这里在产生的这一刻就推一帧，
+     * 位置紧跟当前访次；落库仍由 {@code pauseRun} 统一写，直播与回放各一份、顺序一致。
+     *
+     * @param choice   问句与选项；为空时不动
+     * @param progress 本轮增量出口；可空（同步 / 窄测）
      */
-    private static void publishChoice(AgentChoice choice) {
+    private static void publishChoice(AgentChoice choice, TrialProgress progress) {
         if (choice == null) {
             return;
         }
         ChoiceCapture capture = ChoiceCaptureHolder.current();
         if (capture != null) {
             capture.accept(choice);
+        }
+        /*
+         * 统一按「等待用户」推送：这三条路径产生选项后必然停等（补人成功时会 choiceRetract）。
+         * 不标 waiting 的话前端不会把下一句当回复，卡片也点不动。
+         */
+        if (progress != null) {
+            progress.choice(choice.awaiting());
         }
     }
 
@@ -2385,6 +2489,27 @@ public class ChildRunner {
                                                         ChildOutcome pausedOutcome, AgentChoice choice,
                                                         List<ChildOutcome> outcomes, long sessionId,
                                                         Set<String> completedKeys) {
+        return buildPlanPauseSnapshot(scope, roundPlan, gatePolicy, roster, pausedStep, remainingSteps,
+                pausedOutcome, choice, outcomes, sessionId, completedKeys, "", "");
+    }
+
+    /**
+     * 同 {@link #buildPlanPauseSnapshot(MaPauseScope, SchemeRoundPlanTracker, GateReworkPolicy,
+     * List, SequenceStep, List, ChildOutcome, AgentChoice, List, long, Set)}；
+     * 额外带上「动态加人」的触发标记：只有闸门回修到顶 / 主纠错到顶这类「缺人且走不下去」
+     * 的停等才打标，拓扑据此在落定点尝试补人；其余停等（缺结论 / 理解有误）保持空标记。
+     *
+     * @param dynamicAddTrigger 触发类型；空表示本次停等不尝试补人
+     * @param dynamicAddReason  触发原因摘要（已脱敏）；只进补人提示词与短句
+     */
+    private static MaPauseSignal buildPlanPauseSnapshot(MaPauseScope scope, SchemeRoundPlanTracker roundPlan,
+                                                        GateReworkPolicy gatePolicy, List<RoutedIntent> roster,
+                                                        SequenceStep pausedStep,
+                                                        List<SequenceStep> remainingSteps,
+                                                        ChildOutcome pausedOutcome, AgentChoice choice,
+                                                        List<ChildOutcome> outcomes, long sessionId,
+                                                        Set<String> completedKeys,
+                                                        String dynamicAddTrigger, String dynamicAddReason) {
         String pausedKey = pausedStep.stepKey();
         MaPauseSnapshot state = baseSnapshot(scope, sessionId);
         List<MaPauseMember> done = new ArrayList<>(scope.seedDone());
@@ -2427,6 +2552,9 @@ public class ChildRunner {
         stampPlanIndex(roundPlan, paused);
         state.setPausedMember(paused);
         state.setPausedAnswer(assistantOf(pausedOutcome));
+        // 动态加人触发标记：只在缺人且继续尝试仍走不下去的停等打标，普通询问不打标
+        state.setMaDynamicAddTrigger(dynamicAddTrigger == null ? "" : dynamicAddTrigger.trim());
+        state.setMaDynamicAddReason(clipDynamicAddReason(dynamicAddReason));
         state.setChoice(choice.awaiting());
         /*
          * 剩余队列优先按 SequenceStep 写入：复检、后续补课与主纠错不能丢。
@@ -3705,9 +3833,19 @@ public class ChildRunner {
              */
             @Override
             public void choice(AgentChoice choice) {
+                choice(choice, null);
+            }
+
+            @Override
+            public void choice(AgentChoice choice, Long eventId) {
                 // 可停等串行链：直播帧也标 waiting，前端才能把下一句识别成对这位专家的回复
                 AgentChoice payload = waitingChoice && choice != null ? choice.awaiting() : choice;
-                emit(() -> progress.choice(payload));
+                emit(() -> progress.choice(payload, eventId));
+            }
+
+            @Override
+            public void choiceRetract() {
+                emit(progress::choiceRetract);
             }
 
             /**

@@ -9,6 +9,7 @@ import com.agenthub.audit.domain.OperLogWriter;
 import com.agenthub.common.web.OperatorContext;
 import com.agenthub.runtime.domain.model.AgentChoice;
 import com.agenthub.runtime.domain.model.EventType;
+import com.agenthub.runtime.domain.model.MaPauseSnapshot;
 import com.agenthub.runtime.domain.model.RunEvent;
 import com.agenthub.runtime.domain.model.RunSession;
 import com.agenthub.runtime.domain.model.TrialPlan;
@@ -188,6 +189,36 @@ class SingleAgentCustomChoiceTest {
 
         verify(writer).append(eq(SESSION_ID), eq(4), eq(EventType.USER), eq("Spring Boot 3"), isNull(), isNull());
         verify(router, never()).execute(any(), any(), anyString(), anyString(), anyLong(), anyLong(), any(), any());
+    }
+
+    /**
+     * 点旧卡：被点事件不是会话里最新的等待，不能续跑另一条等待。
+     *
+     * <p>锁住现象：同 optionId 的旧卡点击后，底下更新的检查在跑、旧卡仍显示等待。
+     * 后端必须在占用单飞之前明确拒绝，既不续跑也不写任何事件。
+     */
+    @Test
+    @DisplayName("旧卡点击：不续会话里更新的另一条等待")
+    void staleChoiceDoesNotResumeNewerWait() {
+        RunEvent clicked = event(3, EventType.CHOICE, WorkbenchChoiceJson.write(
+                new AgentChoice("先选玩法？", List.of(
+                        new AgentChoice.Option("a", "方案 A"),
+                        new AgentChoice.Option("b", "方案 B"))).awaiting()));
+        clicked.setId(88L);
+        RunEvent latest = event(9, EventType.CHOICE, WorkbenchChoiceJson.write(
+                new AgentChoice("再选风格？", List.of(
+                        new AgentChoice.Option("a", "方案 A"),
+                        new AgentChoice.Option("b", "方案 B"))).awaiting()));
+        latest.setId(99L);
+        when(events.findById(88L)).thenReturn(Optional.of(clicked));
+        when(events.findLatestWaitingChoice(SESSION_ID)).thenReturn(Optional.of(latest));
+        when(maReplies.waitingRun(SESSION_ID)).thenReturn(Optional.of(new MaPauseSnapshot()));
+
+        RuntimeException ex = org.junit.jupiter.api.Assertions.assertThrows(RuntimeException.class,
+                () -> service.choose(SESSION_ID, "a", null, 88L));
+        assertTrue(ex.getMessage().contains("已失效"), ex.getMessage());
+        verify(flight, never()).tryStart(anyLong());
+        verify(maReplies, never()).resumeWaiting(any(), any(), anyString(), any());
     }
 
     /**

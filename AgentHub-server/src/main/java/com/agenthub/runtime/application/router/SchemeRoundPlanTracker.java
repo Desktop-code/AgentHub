@@ -70,6 +70,11 @@ public final class SchemeRoundPlanTracker {
      * 停等续跑按快照恢复；运行中途改方案开关不改变本轮行为。
      */
     private boolean maMainCorrection;
+    /**
+     * 本轮「动态加人」是否生效。与主及时纠错同口径：生成计划时读一次并锁定，
+     * 运行中途改方案开关不改变本轮行为；旧方案 / 未配置按关闭处理。
+     */
+    private boolean maDynamicAdd;
     /** 某一步当前应展示的轮次；首轮为 1，交回补课与复检用回修轮次覆盖。 */
     private final Map<String, Integer> stepRounds = new HashMap<>();
     /**
@@ -287,12 +292,71 @@ public final class SchemeRoundPlanTracker {
     }
 
     /**
+     * 锁定本轮「动态加人」的生效值。
+     *
+     * <p>只在计划生成时调一次；运行中途改方案配置不影响这一轮。
+     *
+     * @param enabled true 表示闸门回修 / 主纠错到顶时允许方案主从启用候选补人
+     * @return 本跟踪器（链式）
+     */
+    public SchemeRoundPlanTracker dynamicAdd(boolean enabled) {
+        this.maDynamicAdd = enabled;
+        return this;
+    }
+
+    /**
+     * @return true 表示本轮允许动态补人（旧方案 / 未配置恒为 false）
+     */
+    public synchronized boolean maDynamicAddOn() {
+        return maDynamicAdd;
+    }
+
+    /**
      * 生成第一版计划卡：状态直接 EXECUTING，不发 PENDING（那是单 Agent 的待批准）。
      */
     public synchronized void start() {
-        List<PlanStep> steps = new ArrayList<>(plan.size());
-        for (int i = 0; i < plan.size(); i++) {
-            MaPlanMember member = plan.members().get(i);
+        emit(new PlanView(plan.planId(), PlanState.EXECUTING, stepsOf(plan), plan));
+    }
+
+    /**
+     * 动态加人：同一 planId 版本 +1，成员 / 闸门原位替换并重推计划卡。
+     *
+     * <p>落定点纪律：只允许在成员交卷后、闸门结算后、停等恢复后调用；
+     * 视频流里某人还在出字 / 调工具时不能改名单。本方法只改计划卡与成员表，
+     * 不重跑任何已完成步骤，也不发 STEP（新人上场时由 {@link #beginStepAt(String)} 另推）。
+     *
+     * <p>调用方必须已通过平台校验：原成员原样保留、只在末尾追加、只来自本方案已启用候选。
+     * 本方法不代平台兜底改名单。
+     *
+     * @param nextMembers 新版本成员（原成员前缀 + 追加成员）
+     * @param nextGates   新版本闸门声明
+     * @return 新版本号；成员为空时返回原版本（不改名单）
+     */
+    public synchronized int revise(List<MaPlanMember> nextMembers, List<MaPlanGate> nextGates) {
+        if (nextMembers == null || nextMembers.isEmpty()) {
+            return plan.version();
+        }
+        MaRoundPlan next = plan.withNextVersion(nextMembers, nextGates);
+        if (next == plan) {
+            return plan.version();
+        }
+        plan = next;
+        emit(new PlanView(plan.planId(), PlanState.EXECUTING, stepsOf(plan), plan));
+        log.info("方案本轮计划动态补人 planId={} version={} members={}",
+                plan.planId(), plan.version(), plan.size());
+        return plan.version();
+    }
+
+    /**
+     * 把计划成员翻成计划卡的步骤说明（首版与动态加人共用同一套文案）。
+     *
+     * @param source 计划快照
+     * @return 与成员同序的步骤
+     */
+    private List<PlanStep> stepsOf(MaRoundPlan source) {
+        List<PlanStep> steps = new ArrayList<>(source.size());
+        for (int i = 0; i < source.size(); i++) {
+            MaPlanMember member = source.members().get(i);
             /*
              * 结构信息只留「角色 / 等待谁」：数组序号不是执行进度，不再写「顺序 n/m」，
              * 计划卡按 dependsOn 画多路；单 Agent P&E 的步骤说明不走这里，外观不变。
@@ -300,7 +364,7 @@ public final class SchemeRoundPlanTracker {
             StringBuilder detail = new StringBuilder("角色：")
                     .append(MaPlanMember.ROLE_GATE.equals(member.role()) ? "检查" : "执行");
             if (!member.dependsOn().isEmpty()) {
-                detail.append(" · 等待 ").append(waitTitlesOf(member));
+                detail.append(" · 等待 ").append(waitTitlesOf(source, member));
             }
             if (!member.task().isBlank()) {
                 detail.append(" · ").append(member.task());
@@ -308,19 +372,20 @@ public final class SchemeRoundPlanTracker {
             steps.add(new PlanStep(i + 1, member.title().isEmpty() ? member.key() : member.title(),
                     detail.toString()));
         }
-        emit(new PlanView(plan.planId(), PlanState.EXECUTING, steps, plan));
+        return steps;
     }
 
     /**
      * 把依赖 key 换成展示名，计划卡直接读「等待：谁」。
      *
+     * @param source 计划快照（依赖展示名从同一份成员表取）
      * @param member 当前成员
      * @return 依赖成员展示名，按 dependsOn 顺序用、连接；找不到时回落 key
      */
-    private String waitTitlesOf(MaPlanMember member) {
+    private String waitTitlesOf(MaRoundPlan source, MaPlanMember member) {
         List<String> titles = new ArrayList<>();
         for (String key : member.dependsOn()) {
-            MaPlanMember dependency = plan.memberAt(plan.indexOf(key));
+            MaPlanMember dependency = source.memberAt(source.indexOf(key));
             String title = dependency == null ? "" : dependency.title();
             titles.add(title.isBlank() ? key : title);
         }
@@ -684,6 +749,28 @@ public final class SchemeRoundPlanTracker {
             if (gate != null && !gate.reworkToKey().isEmpty()) {
                 stepRounds.put(gate.reworkToKey(), count + 1);
             }
+        }
+    }
+
+    /**
+     * 动态加人后重置某闸门的回修轮次：新补进来的交付者需要一轮新的复检预算，
+     * 否则闸门第一次复检就又是「到顶」，补人等于白补。
+     *
+     * <p>整轮补人次数本身有硬顶（{@link MaDynamicAddTexts#MAX_ADDITIONS_PER_PLAN}），
+     * 因此这里不会变成无限重试。只在补人通过平台校验后调用。
+     *
+     * @param gateKey 闸门路由键
+     */
+    public synchronized void resetRework(String gateKey) {
+        String key = gateKey == null ? "" : gateKey.trim();
+        if (key.isEmpty()) {
+            return;
+        }
+        reworkRounds.remove(key);
+        stepRounds.remove(key);
+        MaPlanGate gate = gateOf(key);
+        if (gate != null && !gate.reworkToKey().isEmpty()) {
+            stepRounds.remove(gate.reworkToKey());
         }
     }
 

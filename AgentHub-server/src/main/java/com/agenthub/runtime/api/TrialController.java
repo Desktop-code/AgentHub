@@ -15,6 +15,7 @@ import com.agenthub.runtime.api.dto.SessionCreateReq;
 import com.agenthub.runtime.api.dto.SessionPageReq;
 import com.agenthub.runtime.api.dto.SessionResp;
 import com.agenthub.runtime.api.dto.SessionTitleReq;
+import com.agenthub.runtime.api.dto.WorkbenchChoiceReq;
 import com.agenthub.runtime.application.TrialMessageIdempotency;
 import com.agenthub.runtime.application.TrialRunAppService;
 import com.agenthub.runtime.application.TrialSessionAppService;
@@ -214,6 +215,44 @@ public class TrialController {
         } finally {
             // 兜底：业务侧任何路径没写结束帧（异常、线程中断、上游直接断），这里补一帧再关连接。
             // 内部有 CAS，重复调用不会产生第二帧。
+            writer.ensureFinished();
+        }
+    }
+
+    /**
+     * 点选方案停等选项卡：断点续作，由同一位专家接着执行。
+     *
+     * <p>与工作台共用 {@link com.agenthub.runtime.application.TrialRunAppService#choose}：
+     * 试跑页也要按 CHOICE 主键收口被点的那一张，不能只按 optionId 命中当前等待。
+     * 单 Agent 试跑仍走 {@code /messages}，行为不变。
+     *
+     * @param id  会话主键
+     * @param req 选中的选项标识 + 被点选项卡的事件主键
+     * @return 本轮助手预览和事件
+     */
+    @SaCheckPermission(RuntimePermissions.RUN)
+    @PostMapping("/sessions/{id}/choice")
+    public Result<MessageResp> choose(@PathVariable Long id, @Valid @RequestBody WorkbenchChoiceReq req) {
+        return Result.ok(runs.choose(id, req.getOptionId(), req.getText(), req.getChoiceId()));
+    }
+
+    /**
+     * 点选方案停等选项卡的边跑边推版本（与 {@code /choice} 同语义）。
+     *
+     * @param id       会话主键
+     * @param req      选中的选项标识 + 被点选项卡的事件主键
+     * @param response 直接写 SSE
+     */
+    @SaCheckPermission(RuntimePermissions.RUN)
+    @PostMapping(value = "/sessions/{id}/choice/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public void chooseStream(@PathVariable Long id, @Valid @RequestBody WorkbenchChoiceReq req,
+                             HttpServletResponse response) throws IOException {
+        ServletSseFrameSink.prepare(response);
+        TrialChunkWriter writer = new TrialChunkWriter(response, json, sseBatch);
+        writer.bindSession(id);
+        try {
+            runs.chooseStream(id, req.getOptionId(), req.getText(), req.getChoiceId(), writer, writer);
+        } finally {
             writer.ensureFinished();
         }
     }

@@ -491,9 +491,10 @@ test('「派发 N 个」不含方案外壳与编排根，只算计划里的真�
 test('主页 / 试跑中栏共用同一张计划卡和同一套选项（源码契约）', () => {
   const flow = readSrc('src/components/runtime/ma/MaRunFlow.vue')
   assert.match(flow, /<ChoiceChips[\s\S]*?:waiting="group\.choice\.waiting === true"/)
-  // 点选必须回传所属助手轮：试跑页要在等待中的那一轮原位续跑，不能新开一轮
-  assert.match(flow, /@choose="onChoose\(group, \$event\)"/)
-  assert.match(flow, /'choice-selected': \[turnKey: string, optionId: string, label: string\]/)
+  // 点选必须回传所属助手轮 + 被点卡主键：试跑页要在等待中的那一轮原位续跑，不能新开一轮
+  assert.match(flow, /@choose="\(option, choiceEventId\) => onRoundChoose\(group, option, choiceEventId\)"/)
+  assert.match(flow,
+    /'choice-selected': \[turnKey: string, optionId: string, label: string, choiceEventId\?: number\]/)
   const panel = readSrc('src/components/runtime/TrialPanel.vue')
   assert.match(panel, /<MaRunFlow[\s\S]*?@choice-selected="onChoiceSelected"/)
   // 直播 choice 帧也要立刻出选项，不能等整轮落库回放
@@ -811,14 +812,14 @@ test('直播点选 / 输入答复：两页都在开流前把等待选项收口�
    * 前端必须先在等待那一轮就地收口，否则选项卡会一直挂着等第二次点击。
    */
   const panel = readSrc('src/components/runtime/TrialPanel.vue')
-  assert.match(panel, /markWaitingChoiceReplied\(replyTurn, content\)/,
-    'MA 调试页续跑前必须先收口等待选项')
-  assert.match(panel, /options: \[\][\s\S]*?reply: text[\s\S]*?waiting: false/,
-    '收口要清空选项、写回所选文案、退出等待态')
+  assert.match(panel, /isCurrentWaitingChoice\(turns\.value, choice\?\.choiceEventId\)/,
+    'MA 调试页只收口当前等待的那一张')
+  assert.match(panel, /markWaitingChoiceReplied\(replyTurn, content, choice\?\.choiceEventId\)/,
+    'MA 调试页续跑前必须先按被点卡主键收口等待选项')
 
   const chat = readSrc('src/components/runtime/workbench/useWorkbenchChat.ts')
-  assert.match(chat, /if \(waitingTurn\) \{\s*markWaitingChoiceReplied\(waitingTurn, text\)/,
-    '对话页点选续跑同样在开流前收口')
+  assert.match(chat, /isCurrentWaitingChoice\(turns\.value, payload\.choiceEventId\)[\s\S]*?markWaitingChoiceReplied\(waitingTurn, text, payload\.choiceEventId\)/,
+    '对话页点选续跑同样按被点卡主键收口')
 
   // 回执复用共享 ChoiceChips 的 reply 能力，不新造 MA 专用选项组件
   const flow = readSrc('src/components/runtime/ma/MaRunFlow.vue')

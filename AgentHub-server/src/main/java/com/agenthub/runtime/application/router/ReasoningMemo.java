@@ -127,6 +127,16 @@ final class ReasoningMemo implements TrialProgress {
     }
 
     @Override
+    public void choice(AgentChoice choice, Long eventId) {
+        delegate.choice(choice, eventId);
+    }
+
+    @Override
+    public void choiceRetract() {
+        delegate.choiceRetract();
+    }
+
+    @Override
     public void childPlanPending(ChildPlanPendingView pending) {
         delegate.childPlanPending(pending);
     }

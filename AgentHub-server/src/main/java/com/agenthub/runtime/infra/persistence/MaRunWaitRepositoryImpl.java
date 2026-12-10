@@ -139,7 +139,10 @@ public class MaRunWaitRepositoryImpl implements MaRunWaitRepository {
         state.setWrittenKeys(pauseJson.readKeys(entity.getWrittenKeysJson()));
         state.setGateway(pauseJson.readParticipant(entity.getGatewayJson()));
         state.setJudgeReasoning(entity.getJudgeReasoning());
-        state.setDecisionBlock(entity.getDecisionBlock());
+        // 决策块列可能带着动态加人的待确认提议信封：拆封后原字段仍保持原决策块，展示口径不变
+        MaPauseJson.WaitDecision waitDecision = pauseJson.readDecisionBlock(entity.getDecisionBlock());
+        state.setDecisionBlock(waitDecision.decisionBlock());
+        state.setMaDynamicAddPending(waitDecision.pending());
         // 计划 id / 版本用于续跑时复用同一张计划卡；老等待行没有这两列时保持为空
         state.setMaPlanId(entity.getMaPlanId());
         state.setMaPlanVersion(entity.getMaPlanVersion() == null ? 1 : entity.getMaPlanVersion());
@@ -201,7 +204,9 @@ public class MaRunWaitRepositoryImpl implements MaRunWaitRepository {
         entity.setModelUser(state.getModelUser());
         entity.setGatewayJson(pauseJson.writeParticipant(state.getGateway()));
         entity.setJudgeReasoning(state.getJudgeReasoning());
-        entity.setDecisionBlock(state.getDecisionBlock());
+        // 动态加人确认卡要把「准备补谁」一起落库：没有提议时该列仍是原决策块，旧行格式不变
+        entity.setDecisionBlock(pauseJson.writeDecisionBlock(state.getDecisionBlock(),
+                state.getMaDynamicAddPending()));
         // 同一 planId / 版本随停等落库：续跑重新挂回计划跟踪器，STEP 才能挂回原卡
         entity.setMaPlanId(state.getMaPlanId());
         entity.setMaPlanVersion(Math.max(1, state.getMaPlanVersion()));
