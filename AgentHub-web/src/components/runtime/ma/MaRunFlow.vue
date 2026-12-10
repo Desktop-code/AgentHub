@@ -55,7 +55,7 @@
             :conversation="schemeRoundOf(group)!"
             :choice-enabled="!choiceDisabled(group)"
             :renames="renamesOfTurn(conflictKeyOf(group))"
-            @choose="onRoundChoose(group, $event)"
+            @choose="(option, choiceEventId) => onRoundChoose(group, option, choiceEventId)"
             @other="focusComposer"
           />
         </div>
@@ -112,7 +112,7 @@
               :reply="group.choice.reply"
               :waiting="group.choice.waiting === true"
               :disabled="choiceDisabled(group)"
-              @choose="onChoose(group, $event)"
+              @choose="(option) => onChoose(group, option, group.choice?.eventId)"
               @other="focusComposer"
             />
           </div>
@@ -139,7 +139,7 @@
               :reply="group.choice.reply"
               :waiting="group.choice.waiting === true"
               :disabled="choiceDisabled(group)"
-              @choose="onChoose(group, $event)"
+              @choose="(option) => onChoose(group, option, group.choice?.eventId)"
               @other="focusComposer"
             />
           </div>
@@ -292,7 +292,7 @@ const emit = defineEmits<{
   /** 运行中点停止；处理仍由父组件（会话取消接口）负责 */
   stop: []
   /** 用户点了停等选项：回传所属助手轮 key、option id 与文案，父组件按「同一轮续跑」发送 */
-  'choice-selected': [turnKey: string, optionId: string, label: string]
+  'choice-selected': [turnKey: string, optionId: string, label: string, choiceEventId?: number]
 }>()
 
 const scroller = ref<HTMLElement>()
@@ -508,21 +508,23 @@ function choiceDisabled(group: MaRunGroup): boolean {
  * <p>带上轮次 key 的原因：试跑页要在等待中的那一轮原位续跑，不能再新开一张用户气泡 +
  * 助手轮（那样计划卡会出现第二张）。
  *
- * @param group  选项所在的运行轮次
- * @param option 被点中的选项
+ * @param group          选项所在的运行轮次
+ * @param option         被点中的选项
+ * @param choiceEventId  被点选项卡的 CHOICE 事件主键；可空
  */
-function onChoose(group: MaRunGroup, option: { id: string; label: string }) {
-  emit('choice-selected', group.assistant?.key || '', option.id, option.label)
+function onChoose(group: MaRunGroup, option: { id: string; label: string }, choiceEventId?: number) {
+  emit('choice-selected', group.assistant?.key || '', option.id, option.label, choiceEventId)
 }
 
 /**
  * 方案本轮计划里的选项：与其它轮次走同一个续跑出口，不另开协议。
  *
- * @param group  选项所在的运行轮次
- * @param option 被点中的选项（成员卡直接回传原始 option）
+ * @param group         选项所在的运行轮次
+ * @param option        被点中的选项（成员卡直接回传原始 option）
+ * @param choiceEventId 被点选项卡的 CHOICE 事件主键；可空
  */
-function onRoundChoose(group: MaRunGroup, option: { id: string; label: string }) {
-  onChoose(group, option)
+function onRoundChoose(group: MaRunGroup, option: { id: string; label: string }, choiceEventId?: number) {
+  onChoose(group, option, choiceEventId)
 }
 
 /** 点「其它 / 自填」：只聚焦输入框，不提交任何文案。 */

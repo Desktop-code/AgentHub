@@ -229,6 +229,8 @@ export interface TrialChoiceChunk {
   reply?: string
   /** true 表示方案正停在这位子专家处等用户 */
   waiting?: boolean
+  /** 该选项落库后的 CHOICE 事件主键（直播已答复帧携带）；旧帧没有 */
+  eventId?: number
 }
 
 /**
@@ -337,6 +339,11 @@ export interface TrialStreamHandlers {
    */
   onChoice?: (choice: TrialChoiceChunk) => void
   /**
+   * 撤回刚才那张停等卡（`choice_retract`）：动态补人成功时停等没有真正发生。
+   * 前端把最后一张仍在等待的卡摘掉，不留点不动的孤儿卡。
+   */
+  onChoiceRetract?: () => void
+  /**
    * 工作流执行卡片状态（`workflow`）。
    *
    * <p>整份快照下发：运行中推「按图铺好的时间轴」，完成后推终态（含终答）。
@@ -379,6 +386,28 @@ export async function streamTrialMessage(
     files,
     attachmentOrder
   )
+}
+
+/**
+ * 试跑页点选方案停等选项卡（边跑边推）。
+ *
+ * <p>与工作台同一套 `/choice/stream` 语义：带上被点选项卡的落库主键，后端只续
+ * 这一次等待；旧卡不会因为 optionId 相同而续到更新的另一条等待。
+ *
+ * @param id       会话
+ * @param optionId 被点选项标识
+ * @param handlers 增量回调
+ * @param signal   中止信号
+ * @param choiceId 被点选项卡的 CHOICE 事件主键；可空
+ */
+export async function streamTrialChoice(
+  id: number,
+  optionId: string,
+  handlers: TrialStreamHandlers,
+  signal?: AbortSignal,
+  choiceId?: number
+) {
+  return streamSessionChoice('/api/runtime/trial', id, optionId, handlers, signal, undefined, choiceId)
 }
 
 /**
@@ -451,10 +480,15 @@ export async function streamSessionChoice(
   optionId: string,
   handlers: TrialStreamHandlers,
   signal?: AbortSignal,
-  text?: string
+  text?: string,
+  choiceId?: number
 ) {
-  // text 只在实际自填时进请求体：普通点选保持原载荷，避免后端把选项文案误当自填答复
-  const payload = text ? { optionId, text } : { optionId }
+  // text 只在实际自填时进请求体；choiceId 只在点历史卡时带，后端据此校验被点的是哪一张
+  const payload = {
+    optionId,
+    ...(text ? { text } : {}),
+    ...(choiceId != null ? { choiceId } : {})
+  }
   return streamSessionEndpoint(`${prefix}/sessions/${id}/choice/stream`, payload, handlers, signal)
 }
 
@@ -712,6 +746,9 @@ function dispatchFrame(frame: string, handlers: TrialStreamHandlers, batcher?: T
   } else if (event === 'choice' && data && typeof data === 'object') {
     // 结构化选项：整份一次下发（不是增量），前端只渲染，不解析自然语言
     handlers.onChoice?.(data as TrialChoiceChunk)
+  } else if (event === 'choice_retract') {
+    // 停等卡撤回：动态补人成功后，那张到顶卡不应留在直播 / 回放里
+    handlers.onChoiceRetract?.()
   } else if (event === 'workflow' && data && typeof data === 'object') {
     // 工作流卡片：整份状态快照，前端按 name/code 原位覆盖同一块
     handlers.onWorkflow?.(data as TrialWorkflowChunk)

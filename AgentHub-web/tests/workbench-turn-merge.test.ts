@@ -247,6 +247,95 @@ test('收尾合并：回放已经带上的身份盖过本地旧戳', () => {
   assert.equal(merged[0].blocks[0].participantName, '文稿起草')
 })
 
+test('收尾合并：直播里已有的停等选项留在当前访次之后，不被补插到更早的检查卡后面', () => {
+  const check = (id: string, text: string) => ({
+    id, kind: 'assistant' as const, text, participantId: 'p-check', participantName: '游戏体验检查'
+  })
+  const design = (id: string, text: string) => ({
+    id, kind: 'assistant' as const, text, participantId: 'p-design', participantName: '游戏玩法设计'
+  })
+  const handoff = (id: string, text: string) => ({
+    id, kind: 'route' as const, text, participantId: 'p-main', participantName: '游戏研发团队'
+  })
+  const waitingChoice = (id: string) => ({
+    id,
+    kind: 'choice' as const,
+    text: '',
+    participantId: 'p-check',
+    participantName: '游戏体验检查',
+    choice: {
+      question: '检查仍未通过，是否交回玩法设计继续修？',
+      options: [{ id: 'fix', label: '交回玩法设计继续修' }],
+      waiting: true
+    }
+  })
+  // 直播：初次上场 → 检查不通过 → 交回后那一版 → 复检 → 当场推来的停等选项
+  const local = [userTurn('wb-u-1', '写一段井字棋规则'), assistantTurn('wb-a-1', [
+    handoff('wb-a-1#r1', '先交给游戏玩法设计'),
+    design('wb-a-1#d1', '第一版规则'),
+    handoff('wb-a-1#r2', '未通过检查，交回游戏玩法设计'),
+    design('wb-a-1#d2', '补齐缺口后的规则'),
+    handoff('wb-a-1#r3', '修复完成，交给游戏体验检查复检'),
+    check('wb-a-1#c1', '复检结论：不通过'),
+    waitingChoice('wb-a-1#ch1')
+  ])]
+  // 回放：各访次都在，选项落在最后一次检查之后
+  const fresh = [userTurn('u-10', '写一段井字棋规则'), assistantTurn('e-11', [
+    handoff('e-11#r1', '先交给游戏玩法设计'),
+    design('e-11#d1', '第一版规则'),
+    handoff('e-11#r2', '未通过检查，交回游戏玩法设计'),
+    design('e-11#d2', '补齐缺口后的规则'),
+    handoff('e-11#r3', '修复完成，交给游戏体验检查复检'),
+    check('e-11#c1', '复检结论：不通过'),
+    waitingChoice('e-11#ch1')
+  ])]
+
+  const merged = mergeTurnsAfterRun(local, fresh)
+  const blocks = merged.find((turn) => turn.role === 'assistant')?.blocks || []
+
+  assert.equal(blocks.filter((block) => block.kind === 'choice').length, 1, '选项只能有一张')
+  assert.equal(blocks[blocks.length - 1].kind, 'choice', '选项必须仍在最后一次检查之后，不能挪到旧检查卡后面')
+  assert.deepEqual(
+    blocks.filter((block) => block.kind === 'assistant').map((block) => block.text),
+    ['第一版规则', '补齐缺口后的规则', '复检结论：不通过'],
+    '两次设计访次与复检都要在位，顺序不变'
+  )
+})
+
+test('收尾合并：回放缺前半段时，直播已有的选项也不会被拖到旧检查卡后面', () => {
+  const design = { id: 'wb-a-1#d1', kind: 'assistant' as const, text: '补齐缺口后的规则',
+    participantId: 'p-design', participantName: '游戏玩法设计' }
+  const check = { id: 'wb-a-1#c1', kind: 'assistant' as const, text: '复检结论：不通过',
+    participantId: 'p-check', participantName: '游戏体验检查' }
+  const choice = {
+    id: 'wb-a-1#ch1',
+    kind: 'choice' as const,
+    text: '',
+    participantId: 'p-check',
+    participantName: '游戏体验检查',
+    choice: { question: '是否交回玩法设计继续修？', options: [{ id: 'fix', label: '交回' }], waiting: true }
+  }
+  const local = [userTurn('wb-u-1', '写一段井字棋规则'), assistantTurn('wb-a-1', [
+    { id: 'wb-a-1#r1', kind: 'route' as const, text: '先交给游戏玩法设计' },
+    design,
+    check,
+    choice
+  ])]
+  // 落库只留下最后一步（旧问题复现形状：前半段访次没写进事件）
+  const fresh = [userTurn('u-10', '写一段井字棋规则'), assistantTurn('e-11', [
+    { id: 'e-11#r1', kind: 'route' as const, text: '先交给游戏玩法设计' },
+    { ...check, id: 'e-11#c1', text: '复检结论：不通过' },
+    { ...choice, id: 'e-11#ch1' }
+  ])]
+
+  const merged = mergeTurnsAfterRun(local, fresh)
+  const blocks = merged.find((turn) => turn.role === 'assistant')?.blocks || []
+
+  assert.equal(blocks[blocks.length - 1].kind, 'choice',
+    '选项仍在本地这一处，不会被补插到更早的检查正文后面')
+  assert.equal(blocks.filter((block) => block.kind === 'choice').length, 1)
+})
+
 test('收尾合并：两侧都为空时安全返回空数组', () => {
   assert.deepEqual(mergeTurnsAfterRun([], []), [])
 })

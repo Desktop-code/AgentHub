@@ -14,9 +14,11 @@ import com.agenthub.runtime.application.router.MaPauseSignal;
 import com.agenthub.runtime.application.router.MaRoundOutcomeJournal;
 import com.agenthub.runtime.application.router.MaRoundPlanJournal;
 import com.agenthub.runtime.application.router.RoundPlanClosing;
+import com.agenthub.runtime.application.router.RouterThenSequenceTopology;
 import com.agenthub.runtime.application.router.MaWaitStopJudge;
 import com.agenthub.runtime.domain.model.AgentChoice;
 import com.agenthub.runtime.domain.model.EventType;
+import com.agenthub.runtime.domain.model.MaDynamicAddPending;
 import com.agenthub.runtime.domain.model.MaPauseMember;
 import com.agenthub.runtime.domain.model.MaPauseSnapshot;
 import com.agenthub.runtime.domain.model.MaPlanCursor;
@@ -92,6 +94,8 @@ public class MaReplyResumer {
     private final MaWaitStopJudge waitStopJudge;
     /** 续跑成功后的上交；单测可空，空时只保留临时目录 */
     private final WorkspaceHandoverService workspaceHandover;
+    /** 停等前的过程补写（按直播顺序落库）；窄测 / 无直播快照时为空，回落旧口径 */
+    private final TrialFailureRecorder pauseTimeline;
 
     /**
      * @param waits         等待态仓储（一条会话最多一条 WAITING）
@@ -119,12 +123,13 @@ public class MaReplyResumer {
      * @param reception     默认接待方案解析
      * @param waitStopJudge 等待卡「停 / 答」模型兜底
      * @param workspaceHandover 续跑成功后的工作区上交；可空（窄测）
+     * @param live          本轮直播快照：停等时据此把已产出过程补落库；可空（窄测）
      */
     @Autowired
     public MaReplyResumer(MaRunWaitRepository waits, TrialEventWriter writer, RunEventRepository events,
                           RouterTrialExecutor router, MaTrialSpecLoader maSpecs, AgentDefRepository agents,
                           ReceptionSchemeResolver reception, MaWaitStopJudge waitStopJudge,
-                          WorkspaceHandoverService workspaceHandover) {
+                          WorkspaceHandoverService workspaceHandover, TrialLiveBuffer live) {
         this.waits = waits;
         this.writer = writer;
         this.events = events;
@@ -135,6 +140,28 @@ public class MaReplyResumer {
         this.reception = reception;
         this.waitStopJudge = waitStopJudge;
         this.workspaceHandover = workspaceHandover;
+        this.pauseTimeline = live == null ? null : new TrialFailureRecorder(live, events, writer);
+    }
+
+    /**
+     * 兼容构造：不带直播快照，停等仍按旧口径从快照 {@code done} 补写成员段。
+     *
+     * @param waits         等待态仓储
+     * @param writer        事件写入
+     * @param events        取会话内下一个序号
+     * @param router        串行续跑执行器
+     * @param maSpecs       方案执行来源装载
+     * @param agents        Agent 仓储
+     * @param reception     默认接待方案解析
+     * @param waitStopJudge 等待卡「停 / 答」模型兜底
+     * @param workspaceHandover 续跑成功后的工作区上交；可空
+     */
+    public MaReplyResumer(MaRunWaitRepository waits, TrialEventWriter writer, RunEventRepository events,
+                          RouterTrialExecutor router, MaTrialSpecLoader maSpecs, AgentDefRepository agents,
+                          ReceptionSchemeResolver reception, MaWaitStopJudge waitStopJudge,
+                          WorkspaceHandoverService workspaceHandover) {
+        this(waits, writer, events, router, maSpecs, agents, reception, waitStopJudge, workspaceHandover,
+                (TrialLiveBuffer) null);
     }
 
     /**
@@ -207,6 +234,9 @@ public class MaReplyResumer {
      * <p>重复停等（续跑后又有人问）时，已写过的成员只追加它这次新产生的正文，
      * 不会再写一遍身份 / 路由，卡片不会分裂成两张。
      *
+     * <p>这是「没有直播过程可补」的旧口径（同步调用 / 窄测）：调用方已经按直播顺序补写过
+     * 整轮过程时改用五参重载，避免同一位成员写两遍。
+     *
      * @param sessionId 会话
      * @param state     本次停等快照
      * @param seq       当前下一条事件序号
@@ -214,6 +244,30 @@ public class MaReplyResumer {
      * @return 本轮等待态正文（供响应预览；不落库）
      */
     public TrialTurn pauseRun(long sessionId, MaPauseSnapshot state, int seq, List<RunEvent> written) {
+        return pauseRun(sessionId, state, seq, written, false);
+    }
+
+    /**
+     * 停等落库：调用方已把本轮直播过程补写进时间线时，只补等待行 / 选项 / 收口。
+     *
+     * <p>为什么要这个分支：停等发生在整轮成功落库之前。此前只靠快照里的 {@code done}
+     * 逐成员补写，而 {@code done} 每个成员只留最后一位访次，首次上场、交回、复检这些
+     * 访次就只存在于直播里，刷新回放只剩停等那一步。调用方改为先按直播顺序补写整轮过程
+     * （{@code TrialFailureRecorder#persistBeforePause}）后，这里必须跳过成员段与入口块，
+     * 否则同一位成员会写两遍、卡片分裂。
+     *
+     * <p>跳过的只是「过程」，等待行、等待态选项与空正文收口仍由这里写：
+     * 选项要带 {@code waiting} 与落库主键，收尾助手事件决定这一轮在回放里是否算写完。
+     *
+     * @param sessionId       会话
+     * @param state           本次停等快照
+     * @param seq             当前下一条事件序号
+     * @param written         本轮已写事件收集器
+     * @param timelineWritten true 表示本轮过程已按直播顺序补写完毕
+     * @return 本轮等待态正文（供响应预览；不落库）
+     */
+    public TrialTurn pauseRun(long sessionId, MaPauseSnapshot state, int seq, List<RunEvent> written,
+                              boolean timelineWritten) {
         state.setSessionId(sessionId);
         // 先落库：写事件失败时，宁可这一轮报错，也不要「页面在等、库里没有可续状态」
         waits.save(state);
@@ -221,31 +275,33 @@ public class MaReplyResumer {
         boolean firstWrite = alreadyWritten.isEmpty();
         List<MaPauseMember> turnOnly = new ArrayList<>();
         List<RouterTrialExecutor.RouteSegment> segments = new ArrayList<>();
+        MaPauseMember paused = state.getPausedMember();
         /*
          * done 的前 seedDoneSize 位是上一次停等已经完整写过的人：只留给续跑摘要，不再补事件。
          * 否则再停等时会把他们的正文追加到当前活跃卡片上（回放会挂错人、同卡出现两遍）。
          */
-        List<MaPauseMember> done = state.getDone();
-        int freshFrom = Math.max(0, Math.min(state.getSeedDoneSize(), done.size()));
-        for (int i = freshFrom; i < done.size(); i++) {
-            MaPauseMember member = done.get(i);
-            if (alreadyWritten.contains(keyOf(member)) && !isCheckRetryVisit(member)) {
-                turnOnly.add(member);
-            } else {
-                RouterTrialExecutor.RouteSegment segment = segmentOf(member);
-                if (segment != null) {
-                    segments.add(segment);
+        if (!timelineWritten) {
+            List<MaPauseMember> done = state.getDone();
+            int freshFrom = Math.max(0, Math.min(state.getSeedDoneSize(), done.size()));
+            for (int i = freshFrom; i < done.size(); i++) {
+                MaPauseMember member = done.get(i);
+                if (alreadyWritten.contains(keyOf(member)) && !isCheckRetryVisit(member)) {
+                    turnOnly.add(member);
+                } else {
+                    RouterTrialExecutor.RouteSegment segment = segmentOf(member);
+                    if (segment != null) {
+                        segments.add(segment);
+                    }
                 }
             }
-        }
-        MaPauseMember paused = state.getPausedMember();
-        if (paused != null) {
-            if (alreadyWritten.contains(keyOf(paused)) && !isCheckRetryVisit(paused)) {
-                turnOnly.add(paused);
-            } else {
-                RouterTrialExecutor.RouteSegment segment = segmentOf(paused);
-                if (segment != null) {
-                    segments.add(segment);
+            if (paused != null) {
+                if (alreadyWritten.contains(keyOf(paused)) && !isCheckRetryVisit(paused)) {
+                    turnOnly.add(paused);
+                } else {
+                    RouterTrialExecutor.RouteSegment segment = segmentOf(paused);
+                    if (segment != null) {
+                        segments.add(segment);
+                    }
                 }
             }
         }
@@ -253,7 +309,7 @@ public class MaReplyResumer {
         for (MaPauseMember member : turnOnly) {
             seq = timeline.appendParticipantTurn(sessionId, seq, member.getTurn(), written);
         }
-        if (!segments.isEmpty() || firstWrite) {
+        if (!timelineWritten && (!segments.isEmpty() || firstWrite)) {
             /*
              * 嵌套方案：入口卡与方案卡在正常路径里由外层包装器推，停等时整轮还没落库，
              * 这里必须在成员段之前补两行，否则刷新 / 回放里成员卡找不到父，全部摊平到根上。
@@ -511,11 +567,48 @@ public class MaReplyResumer {
          * 选项在这一步清空；续作正文随后追加到同一位专家卡上。
          */
         if (state.getChoice() != null) {
-            RunEvent replied = timeline.choice(sessionId, seq, state.getChoice().replied(reply.trim()));
+            AgentChoice repliedChoice = state.getChoice().replied(reply.trim());
+            /*
+             * 回复是另一条 CHOICE 事件，主键与被答复的那条不同。这里先取出等待事件
+             * 的主键，随正文和直播帧一起带上，前端才能原地收口原来那张卡，回放也不会多一张。
+             */
+            Long waitingChoiceId = events.findLatestWaitingChoice(sessionId)
+                    .map(RunEvent::getId).orElse(null);
+            RunEvent replied = timeline.choice(sessionId, seq, repliedChoice, waitingChoiceId);
             if (replied != null) {
                 written.add(replied);
+                /*
+                 * 已答复的 CHOICE 已落库，必须同步推给直播：用户点的是中间某一张，
+                 * 若只等整轮结束后的回放，直播里那张卡会一直停在「等待你的回复」，
+                 * 看起来像没点中。带等待事件主键，前端才能精确收口被点的那一张。
+                 */
+                if (progress != null) {
+                    progress.choice(repliedChoice, waitingChoiceId);
+                }
                 seq++;
             }
+        }
+        /*
+         * 动态加人确认卡上没选「补上并继续」（点「不补」或含糊自填）：不改名单、不升版本，
+         * 也不能把「不补」当成被停住成员的输入去重跑。这里把提议前的到顶询问原样挂回去，
+         * 让用户按现网到顶路径再选一次；提议已作废，等待行随本次重新落库。
+         */
+        MaDynamicAddPending pendingAdd = state.getMaDynamicAddPending();
+        if (pendingAdd != null && !RouterThenSequenceTopology.dynamicAddConfirmed(state, reply)) {
+            log.info("方案动态加人未确认，回到原到顶询问 sessionId={} trigger={}", sessionId, pendingAdd.trigger());
+            AgentChoice origin = pendingAdd.originalChoice();
+            state.setChoice(origin == null ? state.getChoice() : origin);
+            state.setMaDynamicAddPending(null);
+            // 本轮没有新过程要补写：只重落等待行与到顶询问，成员段不再写第二遍
+            TrialTurn waiting = pauseRun(sessionId, state, seq, written, true);
+            /*
+             * 到顶询问重新挂回后也要推给直播：否则页面上只剩确认卡的回执，
+             * 用户在刷新前拿不到下一步选项（库里已经有了，直播与回放会不一致）。
+             */
+            if (progress != null && state.getChoice() != null) {
+                progress.choice(state.getChoice().awaiting());
+            }
+            return Optional.of(new Resumed(waiting, written));
         }
         // 续跑轮同样允许这位专家再次询问：capture 与选项开关都要开
         ChoiceCaptureHolder.begin();
@@ -590,7 +683,16 @@ public class MaReplyResumer {
             // 续跑中又有人问：先把已产生的计划帧落库，再按同一套事件补停等
             seq = timeline.appendPlanFrames(sessionId, seq, MaRoundPlanJournal.drain(), written);
             seq = timeline.appendRoundClosings(sessionId, seq, RoundPlanClosing.drain(), written);
-            TrialTurn waiting = pauseRun(sessionId, pause.state(), seq, written);
+            /*
+             * 停等前把这一请求里已经推给页面的过程按直播顺序补落库：
+             * 首次上场 / 交回 / 复检的正文与思考都在快照里，不补的话刷新回放只剩停等这一步。
+             * 补写成功后 pauseRun 只补等待行、等待态选项与收口，避免同一位成员写两遍。
+             */
+            int beforePause = seq;
+            if (pauseTimeline != null) {
+                seq = pauseTimeline.persistBeforePause(sessionId, written);
+            }
+            TrialTurn waiting = pauseRun(sessionId, pause.state(), seq, written, seq > beforePause);
             // 再次停等：已成功结算的线路可以上交，但保留临时目录供下一次续跑
             handover = true;
             return Optional.of(new Resumed(waiting, written));
@@ -871,7 +973,10 @@ public class MaReplyResumer {
         String label = replyLabel == null || replyLabel.isBlank() ? "已中断" : replyLabel.trim();
         String close = closeText == null || closeText.isBlank() ? "已中断" : closeText.trim();
         if (state.getChoice() != null) {
-            RunEvent replied = timeline.choice(sessionId, seq++, state.getChoice().replied(label));
+            // 同样把「被答复的等待事件」主键写进回复，回放才能原地收口而不是多一张卡
+            Long waitingChoiceId = events.findLatestWaitingChoice(sessionId)
+                    .map(RunEvent::getId).orElse(null);
+            RunEvent replied = timeline.choice(sessionId, seq++, state.getChoice().replied(label), waitingChoiceId);
             if (replied != null) {
                 written.add(replied);
             }

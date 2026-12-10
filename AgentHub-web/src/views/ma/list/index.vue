@@ -576,6 +576,28 @@
             </span>
           </el-form-item>
           <!--
+            动态加人只在开跑前锁定：关着时与现网完全一致（计划生成即锁名单）；
+            开着时也只在闸门打回到顶 / 主纠错到顶这类「缺人走不下去」的落定点，
+            由方案主从本方案已启用候选里补人，绝大多数轮次仍按开跑计划执行。
+          -->
+          <el-form-item v-if="isSerialMode && !isEntryScheme && form.config.maRoundPlanEnabled">
+            <template #label>
+              <span class="label-with-tip">
+                动态加人
+                <el-tooltip
+                  placement="top"
+                  content="开着时，只有本轮计划缺人、且检查打回或主及时纠错已经走不下去，才由方案主从本方案已启用候选里补人；同一计划卡原位升版，已上场的成员不重跑。多数轮次仍按开跑计划执行。"
+                >
+                  <el-icon class="tip-icon"><QuestionFilled /></el-icon>
+                </el-tooltip>
+              </span>
+            </template>
+            <el-switch v-model="form.config.maDynamicAdd" />
+            <span class="field-hint block-hint">
+              默认关闭；开着也只在缺人且打回 / 主纠错走不下去时补人，多数轮次仍按开跑计划执行。
+            </span>
+          </el-form-item>
+          <!--
             模型综述同样依赖本轮计划成功收口：只有平台汇总真的会出时才显示，
             避免出现「点开了却永远没有可挂载的收口卡」。与主及时纠错、动态加人彼此独立。
           -->
@@ -880,6 +902,8 @@ function defaultConfig(): MaRuntimeConfig {
     maRoundPlanEnabled: false,
     // 主及时纠错默认关闭：关闭时交接不调模型，偏离仍由检查角色验收
     maTimelyCorrection: false,
+    // 动态加人默认关闭：关闭时本轮计划锁名单，与现网逐字一致
+    maDynamicAdd: false,
     // 模型综述默认关闭：关闭时收口只出平台汇总，不额外调模型
     maModelSummaryEnabled: false
   }
@@ -1155,6 +1179,8 @@ function editableSnapshot(state: MaFormState = form) {
       maRoundPlanEnabled: state.config.maRoundPlanEnabled === true,
       // 主及时纠错开关同样进脏检查
       maTimelyCorrection: state.config.maTimelyCorrection === true,
+      // 动态加人开关同样进脏检查：只拨开关也算有改动
+      maDynamicAdd: state.config.maDynamicAdd === true,
       // 模型综述开关同样进脏检查：只拨开关也算有改动
       maModelSummaryEnabled: state.config.maModelSummaryEnabled === true
     },

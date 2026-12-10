@@ -23,6 +23,10 @@ import java.util.Set;
  * <p>本类只做一件事：失败上抛前，把内存快照里已经推给页面的过程按原顺序补落库。
  * 不重算、不补造、不改写任何正文；ERROR 仍由调用方统一写一条，避免两处各写一份。
  *
+ * <p>停等落库前也复用同一份补写（{@link #persistBeforePause}）：停等同样不会走到整轮成功落库，
+ * 不补的话首次上场、交回、复检那些访次只在直播出现过，刷新回放就只剩停等那一步。
+ * 两处唯一差别是 CHOICE 由停等落库按等待态单独写。
+ *
  * <p>必须保持不变的口径：
  * <ul>
  *   <li>用户已停止时不做：取消有 {@link TrialCancellationRecorder} 的封口口径，重复补写会出两份；</li>
@@ -68,6 +72,35 @@ public class TrialFailureRecorder {
      * @return 推进后的下一条序号；没有可补写时返回当前 {@code nextSeq}
      */
     public int persistPartial(long sessionId, List<RunEvent> written) {
+        return persist(sessionId, written, false);
+    }
+
+    /**
+     * 停等落库前的过程补写：与失败补写同一口径，但 CHOICE 不在这里写。
+     *
+     * <p>为什么单独放一条入口：停等落库（{@code MaReplyResumer#pauseRun}）要用
+     * {@code TrialTimelineWriter#choice} 写带「等待中」标记的选项事件，还要排在
+     * 已写成员之后；这里若顺手把快照里的 choice 也写掉，库里会多一条没有等待态的重复卡。
+     * 其余口径完全复用：本轮各访次的思考 / 路由 / 工具 / 正文都按直播顺序落库，
+     * 刷新回放才不会只剩停等那一两步，也才不会把首次上场那段整段丢掉。
+     *
+     * @param sessionId 会话主键
+     * @param written   本轮已写事件；本方法会把新写的也追加进去
+     * @return 推进后的下一条序号
+     */
+    public int persistBeforePause(long sessionId, List<RunEvent> written) {
+        return persist(sessionId, written, true);
+    }
+
+    /**
+     * 补写实现：失败与停等共用，只有「是否连 CHOICE 一起写」不同。
+     *
+     * @param sessionId 会话主键
+     * @param written   本轮已写事件
+     * @param skipChoice true 表示 CHOICE 交给调用方按等待态单独写
+     * @return 推进后的下一条序号
+     */
+    private int persist(long sessionId, List<RunEvent> written, boolean skipChoice) {
         int next = events.nextSeq(sessionId);
         if (live.cancelled(sessionId)) {
             return next;
@@ -108,6 +141,10 @@ public class TrialFailureRecorder {
                     continue;
                 }
                 String code = type == null ? "" : type.trim().toLowerCase();
+                // 停等落库自己会写带等待态的 CHOICE，快照里这一帧只是直播副本
+                if (skipChoice && "choice".equals(code)) {
+                    continue;
+                }
                 // 计划帧已由 MaRoundPlanJournal 落过：快照里的同批帧只是直播副本，不能再写一遍
                 if (("plan".equals(code) && planWritten) || ("step".equals(code) && stepWritten)) {
                     continue;

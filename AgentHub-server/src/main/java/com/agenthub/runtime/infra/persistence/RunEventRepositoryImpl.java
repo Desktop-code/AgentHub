@@ -1,5 +1,6 @@
 package com.agenthub.runtime.infra.persistence;
 
+import com.agenthub.runtime.domain.model.EventType;
 import com.agenthub.runtime.domain.model.RunEvent;
 import com.agenthub.runtime.domain.repository.RunEventRepository;
 import com.agenthub.runtime.infra.persistence.entity.RunEventEntity;
@@ -12,6 +13,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * 试跑事件仓储实现。所属域：runtime。摘要在入库前已经截断，这里不再改写。
@@ -100,6 +102,37 @@ public class RunEventRepositoryImpl implements RunEventRepository {
         entity.setCreateTime(event.getCreateTime() == null ? LocalDateTime.now() : event.getCreateTime());
         mapper.insert(entity);
         return entity.getId();
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public Optional<RunEvent> findById(Long id) {
+        if (id == null) {
+            return Optional.empty();
+        }
+        RunEventEntity entity = mapper.selectById(id);
+        return entity == null ? Optional.empty() : Optional.of(toDomain(entity));
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>{@code content_text} 是 CHOICE 的紧凑 JSON；等待态才写 {@code "waiting":true}，
+     * 已答复的正文不带该字段，因此只按这个标记取最新一条即可。
+     */
+    @Override
+    public Optional<RunEvent> findLatestWaitingChoice(Long sessionId) {
+        if (sessionId == null) {
+            return Optional.empty();
+        }
+        RunEventEntity entity = mapper.selectOne(new LambdaQueryWrapper<RunEventEntity>()
+                .eq(RunEventEntity::getSessionId, sessionId)
+                .eq(RunEventEntity::getEventType, EventType.CHOICE.code())
+                .like(RunEventEntity::getContentText, "\"waiting\":true")
+                .orderByDesc(RunEventEntity::getSeq)
+                .orderByDesc(RunEventEntity::getId)
+                .last("limit 1"));
+        return entity == null ? Optional.empty() : Optional.of(toDomain(entity));
     }
 
     /** {@inheritDoc} */

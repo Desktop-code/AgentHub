@@ -327,6 +327,17 @@ public class AgentRuntimeConfig {
     private Boolean maTimelyCorrection;
 
     /**
+     * 业务方案是否打开「动态加人」。默认关闭；null / 旧方案未配置一律视为关闭。
+     *
+     * <p>只对本轮计划业务方案（路由后串行 + {@link #maRoundPlanEnabled}）有意义：
+     * 关闭时与改前逐字一致，开跑锁名单、条件步表达可选工作；打开后也只在成员交卷、
+     * 闸门结算、停等恢复这些落定点，才允许方案主从本方案已启用候选里补人，
+     * 同一 planId 版本 +1、计划卡原位更新。不是去中心化、不是每步再规划。
+     * 本轮生效值随计划 / 停等快照锁定，运行中途改方案配置不影响正在跑的这一轮。
+     */
+    private Boolean maDynamicAdd;
+
+    /**
      * 业务方案是否打开「模型综述」。默认关闭；null / 旧方案未配置一律视为关闭。
      *
      * <p>只对本轮计划成功收口的那一张卡生效：关闭时行为与现网逐字一致，不发起综述调用；
@@ -370,6 +381,8 @@ public class AgentRuntimeConfig {
         config.setMaRoundPlanEnabled(false);
         // 主及时纠错同样默认关闭：关闭时交接不调模型，偏离仍由检查角色与打回处理
         config.setMaTimelyCorrection(false);
+        // 动态加人默认关闭：旧方案与未配置行不补人，行为与关闭态完全一致
+        config.setMaDynamicAdd(false);
         // 模型综述默认关闭：关闭时收口只出平台拼接，不额外调模型
         config.setMaModelSummaryEnabled(false);
         return config;
@@ -418,7 +431,7 @@ public class AgentRuntimeConfig {
                         + "\"maChildRunModesAllowed\":[\"REACT\"],"
                         + "\"maCriticMaxRounds\":1,\"maCriticAgentId\":null,"
                         + "\"maRoundPlanEnabled\":false,\"maTimelyCorrection\":false,"
-                        + "\"maModelSummaryEnabled\":false}";
+                        + "\"maDynamicAdd\":false,\"maModelSummaryEnabled\":false}";
             }
         }
     }
@@ -503,6 +516,15 @@ public class AgentRuntimeConfig {
      */
     public boolean maTimelyCorrectionOn() {
         return Boolean.TRUE.equals(maTimelyCorrection);
+    }
+
+    /**
+     * @return 是否打开「动态加人」；未配置 / null 按关闭处理，保证旧方案行为不变
+     * <p>打开后也只在成员交卷 / 闸门结算 / 停等恢复这些落定点，由方案主从本方案
+     * 已启用候选里补人；开跑锁定的名单仍是主线，绝大多数轮次不补人。
+     */
+    public boolean maDynamicAddOn() {
+        return Boolean.TRUE.equals(maDynamicAdd);
     }
 
     /**
@@ -955,6 +977,8 @@ public class AgentRuntimeConfig {
         out.setMaRoundPlanEnabled(Boolean.TRUE.equals(source.getMaRoundPlanEnabled()));
         // 主及时纠错：与本轮计划同一口径，只有显式 true 才生效
         out.setMaTimelyCorrection(Boolean.TRUE.equals(source.getMaTimelyCorrection()));
+        // 动态加人：与本轮计划同一口径，缺字段 / 旧配置归一为关，保证关闭态与现网一致
+        out.setMaDynamicAdd(Boolean.TRUE.equals(source.getMaDynamicAdd()));
         // 模型综述：同样只有显式 true 才生效，缺省 / 旧配置一律关闭
         out.setMaModelSummaryEnabled(Boolean.TRUE.equals(source.getMaModelSummaryEnabled()));
         // 子运行模式：无论请求里给没给，都按白名单清洗并补 REACT；不存在「空集合」这种落库值

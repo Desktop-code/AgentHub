@@ -90,6 +90,39 @@ public final class WorkbenchChoiceJson {
     }
 
     /**
+     * 读取已落库选项正文里携带的卡片主键（{@code eventId}）。
+     *
+     * <p>「已答复」事件是另一条 CHOICE 行，主键与被答复的等待卡不同；正文里的
+     * {@code eventId} 才是原卡主键。再次点击旧卡时要把这个主键推回直播，页面才能
+     * 合并到原来那张卡上，而不是新长出一张回执。
+     *
+     * @param raw 选项事件正文，可空
+     * @return 正文携带的卡片主键；没有 / 非法时为空
+     */
+    public static Optional<Long> readEventId(String raw) {
+        String text = raw == null ? "" : raw.trim();
+        if (text.isEmpty()) {
+            return Optional.empty();
+        }
+        int start = text.indexOf('{');
+        int end = text.lastIndexOf('}');
+        if (start < 0 || end <= start) {
+            return Optional.empty();
+        }
+        try {
+            JsonNode root = JSON.readTree(text.substring(start, end + 1));
+            if (root == null || !root.isObject()) {
+                return Optional.empty();
+            }
+            JsonNode id = root.path("eventId");
+            return id.canConvertToLong() ? Optional.of(id.asLong()) : Optional.empty();
+        } catch (Exception ex) {
+            // 历史脏数据 / 半截 JSON：当作没带主键，调用方回退到被点行主键
+            return Optional.empty();
+        }
+    }
+
+    /**
      * 解析一份结构化选项（工具参数 / 后端整理结果 / CHOICE 事件正文共用）。
      *
      * <p>只认 {@code {"question":…,"options":[{"id":…,"label":…}]}}；可容忍前后包裹的
@@ -110,12 +143,28 @@ public final class WorkbenchChoiceJson {
      * @return 紧凑 JSON；空结构返回空串（调用方据此跳过落库）
      */
     public static String write(AgentChoice choice) {
+        return write(choice, null);
+    }
+
+    /**
+     * 把选项结构收成出站 / 落库共用的字段集合。
+     *
+     * <p>为什么单列一份：SSE 出站必须交对象（与 {@code participant} / {@code workflow} 同一口径），
+     * 先收成 JSON 字符串再交出站会被写入器再编码一次，前端一次解析只能拿到字符串，
+     * 整帧被丢掉；落库仍要紧凑 JSON。这里只建一次字段表，两条出口读同一份，
+     * 不允许各自拼字段后再次漂移。
+     *
+     * @param choice  选项结构；可空
+     * @param eventId 该选项事件的落库主键；可空（仅直播已知主键时才带）
+     * @return 字段表；空结构 / 不可用且没有回复时为空 Map
+     */
+    public static Map<String, Object> frame(AgentChoice choice, Long eventId) {
         if (choice == null) {
-            return "";
+            return Map.of();
         }
         // 等待态必须有可点选项；回复态可以没有选项（选项已清掉），但必须有回复文案
         if (!choice.usable() && !choice.hasReply()) {
-            return "";
+            return Map.of();
         }
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("question", choice.question() == null ? "" : choice.question());
@@ -127,12 +176,35 @@ public final class WorkbenchChoiceJson {
             options.add(one);
         }
         body.put("options", options);
+        // 直播推送「已答复」时带上落库主键：前端据此定位被点的那张卡，而不是命中同轮最早一块
+        if (eventId != null) {
+            body.put("eventId", eventId);
+        }
         // 只有停等 / 已答复时才多出这两个字段：普通选项的 JSON 与旧协议逐字一致
         if (choice.hasReply()) {
             body.put("reply", choice.reply());
         }
         if (choice.waiting()) {
             body.put("waiting", true);
+        }
+        return body;
+    }
+
+    /**
+     * 同 {@link #write(AgentChoice)}，额外带上这条选项落库后的主键。
+     *
+     * <p>为什么需要 eventId：直播里同一轮可能有多张选项卡，前端只靠「哪位专家」
+     * 无法判断用户点的是哪一张；把落库主键随「已答复」帧一起推下去，页面才能精确
+     * 收口被点的那张卡。旧前端忽略该字段，协议向后兼容。
+     *
+     * @param choice  选项结构，可空
+     * @param eventId 该选项事件的落库主键；可空（仅直播已知主键时才带）
+     * @return 紧凑 JSON；空结构返回空串
+     */
+    public static String write(AgentChoice choice, Long eventId) {
+        Map<String, Object> body = frame(choice, eventId);
+        if (body.isEmpty()) {
+            return "";
         }
         try {
             return JSON.writeValueAsString(body);

@@ -593,7 +593,24 @@ final class TrialTimelineWriter {
      * @return 落库后的事件；结构不可用时返回 null（调用方不推进 seq）
      */
     RunEvent choice(Long sessionId, int seq, AgentChoice choice) {
-        String payload = WorkbenchChoiceJson.write(choice);
+        return choice(sessionId, seq, choice, null);
+    }
+
+    /**
+     * 选项落库，并显式带上要收口的那张卡的主键。
+     *
+     * <p>「已答复」是一条新事件，主键与原来等待那条不同；若前端拿回复事件自己的 id 去
+     * 匹配，回放会多出一张卡。这里把**被答复的等待事件主键**写进正文，前端据此原地
+     * 收口原来那张卡，直播与刷新回放一致。
+     *
+     * @param sessionId 会话主键
+     * @param seq       事件序号
+     * @param choice    已校验的选项
+     * @param eventId   被答复的等待事件主键；可空（无等待行 / 单 Agent）
+     * @return 落库后的事件；结构不可用时返回 null
+     */
+    RunEvent choice(Long sessionId, int seq, AgentChoice choice, Long eventId) {
+        String payload = WorkbenchChoiceJson.write(choice, eventId);
         if (payload.isEmpty()) {
             return null;
         }

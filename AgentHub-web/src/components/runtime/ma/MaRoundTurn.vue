@@ -41,11 +41,11 @@
             :card="message.card"
             :workbench="true"
             :hold="false"
-            :choice-enabled="message.kind === 'member' && choiceEnabled"
+            :choice-enabled="choiceOn(message) && choiceEnabled"
             :page-active="pageActive"
             :before-attachments="NO_ATTACHMENTS"
             :renames="renames"
-            @choose="onChoose"
+            @choose="onChoose($event, message.card.choice?.eventId)"
             @other="emit('other')"
           >
         <!--
@@ -200,7 +200,7 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   /** 用户点了某位成员的选项；壳层走与主页相同的续跑 */
-  choose: [option: ParticipantChoiceOption]
+  choose: [option: ParticipantChoiceOption, choiceEventId?: number]
   /** 用户点了平台追加的「其它 / 自填」行；壳层只聚焦输入 */
   other: []
 }>()
@@ -264,6 +264,19 @@ function hasPendingChoice(section: MaRoundSection): boolean {
 }
 
 /**
+ * 这一条能否点选项。
+ *
+ * <p>成员卡照旧可点；方案主短句只在它自己挂着选项时可点——动态补人的确认卡就挂在
+ * 「准备补谁 + 这一版名单」那条短句下面，确认前新人还没上场，不能等着成员卡出来再问。
+ *
+ * @param message 当前署名消息
+ * @return true 表示把选项画成可点
+ */
+function choiceOn(message: MaRoundMessage): boolean {
+  return message.kind === 'member' || (message.choice?.options?.length || 0) > 0
+}
+
+/**
  * 这条消息自己的流式状态。
  *
  * <p>为什么按消息拆：成员按计划顺序上场，上一位已经收口时，它的思考应折叠、
@@ -291,8 +304,8 @@ function turnOf(message: MaRoundMessage): ChatTurn {
  *
  * @param option 被点中的选项
  */
-function onChoose(option: ParticipantChoiceOption) {
-  emit('choose', option)
+function onChoose(option: ParticipantChoiceOption, choiceEventId?: number) {
+  emit('choose', option, choiceEventId)
 }
 
 /**

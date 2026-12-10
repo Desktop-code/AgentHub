@@ -660,6 +660,8 @@ public class AgentAppService {
             config.setMaRoundPlanEnabled(req.getMaRoundPlanEnabled());
             // 主及时纠错：单 Agent 不读该开关，仅保持配置结构一致、回显不丢
             config.setMaTimelyCorrection(req.getMaTimelyCorrection());
+            // 动态加人：同样只保持结构一致；只有业务方案的本轮计划执行侧会读取
+            config.setMaDynamicAdd(req.getMaDynamicAdd());
             // 模型综述：单 Agent 不读该开关，同样保持结构一致
             config.setMaModelSummaryEnabled(req.getMaModelSummaryEnabled());
         }
@@ -738,6 +740,8 @@ public class AgentAppService {
         resp.setMaRoundPlanEnabled(config.maRoundPlanOn());
         // 单 Agent 不执行主及时纠错，但配置结构保持一致，前端回显不报缺字段
         resp.setMaTimelyCorrection(config.maTimelyCorrectionOn());
+        // 动态加人同样只保持结构一致；单 Agent 没有本轮计划，执行侧不读
+        resp.setMaDynamicAdd(config.maDynamicAddOn());
         // 模型综述同样只服务方案本轮计划；单 Agent 保留同构字段便于统一绑定
         resp.setMaModelSummaryEnabled(config.maModelSummaryOn());
         return resp;

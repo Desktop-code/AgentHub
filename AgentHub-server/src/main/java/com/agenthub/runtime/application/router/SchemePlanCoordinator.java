@@ -57,6 +57,19 @@ public class SchemePlanCoordinator {
     }
 
     /**
+     * 装配动态加人顾问：复用方案主规划的模型出口、提示装配、平台校验与协调 Skill。
+     *
+     * <p>为什么不单独做成 Bean：补人是本轮计划的兜底路径，用的必须是与首次规划
+     * 完全同一份出站与校验口径；再从容器装配一份容易悄悄漂移。
+     *
+     * @param answers 模型解析（方案判路由 / 汇总模型优先）；非空
+     * @return 动态加人顾问
+     */
+    MaDynamicAdd dynamicAddAdvisor(AnswerAggregator answers) {
+        return new MaDynamicAdd(react, prompts, validator, skills, answers);
+    }
+
+    /**
      * 一次合法规划结果。
      *
      * @param members         计划成员（数组顺序只是名单排列，执行顺序看 dependsOn）

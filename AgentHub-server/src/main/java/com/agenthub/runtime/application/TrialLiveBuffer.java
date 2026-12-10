@@ -350,6 +350,24 @@ public class TrialLiveBuffer {
             }
 
             /**
+             * 带落库主键的选项：快照与出站都要，且出站要保留主键供前端精确定位。
+             */
+            @Override
+            public void choice(AgentChoice choice, Long eventId) {
+                recorder.choice(choice, eventId);
+                delegate.choice(choice, eventId);
+            }
+
+            /**
+             * 撤回停等卡：快照里删掉对应 CHOICE，出站也同步撤回。
+             */
+            @Override
+            public void choiceRetract() {
+                recorder.choiceRetract();
+                delegate.choiceRetract();
+            }
+
+            /**
              * 工作流卡片同样两边都要：服务端快照记整份视图，出站帧让页面立刻更新节点状态。
              * 漏掉这个覆写会让「刷新页面后卡片消失」，而实时那一轮看起来一切正常。
              */
@@ -438,6 +456,47 @@ public class TrialLiveBuffer {
                 return;
             }
             append(type, TrialTexts.summary(text), text, fixedSeq);
+        }
+
+        /**
+         * 追加一张结构化选项卡。
+         *
+         * @param choice  选项
+         * @param eventId 落库主键；直播早于落库时可空
+         */
+        private synchronized void appendChoice(AgentChoice choice, Long eventId) {
+            String payload = WorkbenchChoiceJson.write(choice, eventId);
+            if (payload.isEmpty()) {
+                return;
+            }
+            String question = choice.question() == null ? "" : choice.question().trim();
+            String summary = question.isEmpty() ? "需要你选择" : question;
+            append(EventType.CHOICE, TrialTexts.summary(summary),
+                    TrialTexts.content(payload, LIVE_TEXT_LIMIT), null);
+        }
+
+        /**
+         * 撤回最后一张仍在等待、且没有答复的选项卡。
+         *
+         * <p>动态补人成功时，停等没有真正发生：已推出去的到顶卡要从快照里删掉，
+         * 否则刷新后仍会看到一张没有等待行的可点卡。只删等待态，已答复的回执保留。
+         */
+        private synchronized void removeLastWaitingChoice() {
+            for (int i = events.size() - 1; i >= 0; i -= 1) {
+                if (!EventType.CHOICE.code().equals(events.get(i).getEventType())) {
+                    continue;
+                }
+                String content = events.get(i).getContentText();
+                // 末尾可能是已答复回执：继续往前找「仍在等待」的那一张，不能在这里放弃
+                if (content == null || !content.contains("\"waiting\":true")) {
+                    continue;
+                }
+                events.remove(i);
+                if (i < eventOwners.size()) {
+                    eventOwners.remove(i);
+                }
+                return;
+            }
         }
 
         /**
@@ -993,14 +1052,19 @@ public class TrialLiveBuffer {
          */
         @Override
         public void choice(AgentChoice choice) {
-            String payload = WorkbenchChoiceJson.write(choice);
-            if (payload.isEmpty()) {
-                return;
-            }
-            String question = choice.question() == null ? "" : choice.question().trim();
-            String summary = question.isEmpty() ? "需要你选择" : question;
-            turn.append(EventType.CHOICE, TrialTexts.summary(summary),
-                    TrialTexts.content(payload, LIVE_TEXT_LIMIT), null);
+            turn.appendChoice(choice, null);
+        }
+
+        /** {@inheritDoc} */
+        @Override
+        public void choice(AgentChoice choice, Long eventId) {
+            turn.appendChoice(choice, eventId);
+        }
+
+        /** {@inheritDoc} */
+        @Override
+        public void choiceRetract() {
+            turn.removeLastWaitingChoice();
         }
 
         /**

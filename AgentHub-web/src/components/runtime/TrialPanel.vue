@@ -128,7 +128,7 @@
           :router-trace="routerTrace"
           @send="send"
           @stop="stopRun"
-          @choice-selected="onChoiceSelected"
+          @choice-selected="onChatChoiceSelected"
           @approve="approvePlan"
           @reject="rejectPlan"
           @refresh-router="reloadRouterTrace"
@@ -208,6 +208,7 @@ import {
   pageTrialSessions,
   rejectTrialPlan,
   renameTrialSession,
+  streamTrialChoice,
   streamTrialMessage,
   type TrialChildPlanPendingChunk
 } from '@/api/runtime'
@@ -238,15 +239,19 @@ import {
   appendTool,
   appendVision,
   assistantTurn,
+  choiceBlockByEventId,
   formatRelativeTime,
   hasOpenTurn,
+  isCurrentWaitingChoice,
   markLiveTail,
   markRouterTrace,
+  markWaitingChoiceReplied,
   openTurnStale,
   parseFile,
   parsePlan,
   parseStep,
   retractAssistantText,
+  retractWaitingChoice,
   turnsFromEvents,
   upsertPlan,
   upsertStep
@@ -2237,18 +2242,39 @@ function onMaSend(
  *
  * <p>单 Agent 试跑（drawer / page）没有停等续跑语义，仍按原来的「发一句话」处理。
  *
- * @param from     方案页是所属助手轮 key；单 Agent 页是 option id
- * @param second   方案页是 option id；单 Agent 页是选项文案
- * @param label    方案页的选项文案；单 Agent 页不传
+ * @param from          方案页是所属助手轮 key；单 Agent 页是 option id
+ * @param second        方案页是 option id；单 Agent 页是选项文案
+ * @param label         方案页的选项文案；单 Agent 页不传
+ * @param choiceEventId 被点选项卡的 CHOICE 事件主键；可空
  */
-function onChoiceSelected(from: string, second: string, label?: string) {
+function onChatChoiceSelected(optionId: string, label: string, choiceEventId?: number) {
+  /*
+   * 聊天面板（单 Agent / 非 ma 方案）只有「选项 + 文案」两段语义；
+   * 第三个参数是主键，不能当成方案页的 label，否则会把主键当文案发出去。
+   */
+  onChoiceSelected(optionId, label, undefined, choiceEventId)
+}
+
+/**
+ * 统一入口：MaRunFlow 走四段参数，ChatPanel 先经 {@link onChatChoiceSelected} 归一。
+ */
+function onChoiceSelected(from: string, second: string, label?: string, choiceEventId?: number) {
   const schemeTurnKey = label == null ? '' : from
+  const optionId = label == null ? '' : second
   const text = label == null ? second : label
   if (!text || sending.value) {
     return
   }
   // 方案停等：只认本会话里仍存在的等待轮，找不到就退回普通发送，避免把回复写丢
   if (schemeTurnKey && turns.value.some((turn) => turn.key === schemeTurnKey && turn.role === 'assistant')) {
+    /*
+     * 方案页点选走 /choice：带上被点卡的主键，后端只续这一次等待。
+     * 不能当普通消息再发一遍——旧卡选项 id 相同时，普通发送会命中会话里更新的另一条等待。
+     */
+    if (optionId) {
+      void sendChoiceInTurn(optionId, text, schemeTurnKey, choiceEventId)
+      return
+    }
     void sendReplyInTurn(text, schemeTurnKey)
     return
   }
@@ -2286,37 +2312,30 @@ async function sendReplyInTurn(content: string, turnKey: string) {
 }
 
 /**
- * 把等待中的方案选项就地收口成「已答复」。
+ * 方案停等点选：走 `/choice` 续作，并带上被点选项卡的落库主键。
  *
- * <p>为什么必须在点选 / 输入答复的当下先写：续跑要等后端跑完才会回放 CHOICE 回复，
- * 这段时间里中栏底部不能还摆着选项卡和「等待你的回复」——用户会以为没点中而重复点，
- * 而此刻后端其实已经在往下一位专家跑了。
+ * <p>与 {@link sendReplyInTurn} 的区别：普通发送只带文案，后端无法判断点的是哪一张；
+ * 同一选项 id 出现在多张卡上时会命中会话里最新的等待。这里把主键与 optionId 一起
+ * 交给后端，旧卡 / 失效卡不会续到另一条等待。
  *
- * <p>与对话页 {@code useWorkbenchChat.markWaitingChoiceReplied} 同一口径：只改
- * {@code waiting=true} 的块（清空选项、写入所选文案），其它轮次 / 单 Agent / 工作流
- * 的选项块一概不动。
- *
- * @param turn      等待中的助手轮
- * @param replyText 用户选择或输入答复的原文
- * @return true 表示确实改写了一块
+ * @param optionId      被点选项标识
+ * @param label         选项展示文案（本地回执用）
+ * @param turnKey       选项所在助手轮
+ * @param choiceEventId 被点选项卡的 CHOICE 事件主键
  */
-function markWaitingChoiceReplied(turn: ChatTurn, replyText: string): boolean {
-  const text = (replyText || '').trim()
-  for (const block of Array.isArray(turn.blocks) ? turn.blocks : []) {
-    if (block?.kind === 'choice' && block.choice?.waiting === true) {
-      // 选项清空 + 记下所选文案：ChoiceChips 据此画「您的选择」回执，同时不可再点
-      block.choice = {
-        question: block.choice.question || '',
-        options: [],
-        reply: text,
-        waiting: false
-      }
-      // 已结算轮的投影带缓存：换代次让中栏立刻重算
-      turn.revision = (turn.revision ?? 0) + 1
-      return true
+async function sendChoiceInTurn(optionId: string, label: string, turnKey: string, choiceEventId?: number) {
+  if (choiceEventId != null) {
+    // 已答复：卡上已有「您的选择」，不再发请求；已失效：明确提示，不续别的等待
+    const clicked = choiceBlockByEventId(turns.value, choiceEventId)
+    if (clicked?.choice?.reply) {
+      return
+    }
+    if (!isCurrentWaitingChoice(turns.value, choiceEventId)) {
+      ElMessage.warning('这张选项卡已失效，请选择当前等待的选项')
+      return
     }
   }
-  return false
+  await runSend(label, undefined, undefined, undefined, turnKey, { optionId, choiceEventId })
 }
 
 /**
@@ -2327,13 +2346,15 @@ function markWaitingChoiceReplied(turn: ChatTurn, replyText: string): boolean {
  * @param files   待发送附件
  * @param order   图文混排顺序
  * @param replyTurnKey 停等续跑时等待中的助手轮 key；传了就不插用户气泡、不新起助手轮
+ * @param choice       方案停等点选：选项 id + 被点卡主键；传了走 /choice 而不是普通消息
  */
 async function runSend(
   content: string,
   images?: string[],
   files?: { name: string; size: number; dataUrl: string }[],
   order?: Array<'image' | 'file'>,
-  replyTurnKey?: string
+  replyTurnKey?: string,
+  choice?: { optionId: string; choiceEventId?: number }
 ) {
   if (sending.value || (!session.value && !draftReady.value)) {
     return
@@ -2365,10 +2386,12 @@ async function runSend(
   if (replyTurn) {
     /*
      * 停等续跑：先把等待中的选项收成「已答复」，再开流。
-     * 后端的 replied CHOICE 只在整轮结束后才随回放回来，直播这几秒到几十秒里
-     * 若还摆着选项卡，用户会以为没点中而重复续跑。
+     * 只有被点的就是当前等待时才当场收口；旧卡不能因为选项 id 相同被假写成「您的选择」。
+     * 后端的 replied CHOICE 会随直播帧推回来，刷新后也是同一张卡的状态。
      */
-    markWaitingChoiceReplied(replyTurn, content)
+    if (isCurrentWaitingChoice(turns.value, choice?.choiceEventId)) {
+      markWaitingChoiceReplied(replyTurn, content, choice?.choiceEventId)
+    }
     replyTurn.status = 'streaming'
     replyTurn.phase = 'planning'
     replyTurn.startTime = Date.now()
@@ -2449,7 +2472,18 @@ async function runSend(
     }
     // 登记到模块级：关面板后读流继续、转圈不丢、重开能直接接上这份时间线
     beginLive(sessionId, turns.value)
-    await streamTrialMessage(sessionId, content, {
+    /*
+     * 方案点选走 /choice（带被点卡主键），普通发送仍走 /messages。
+     * 两者共用下面同一份 handlers：帧协议完全一致，只换端点与载荷。
+     */
+    const sendStream = replyTurn && choice
+      ? (handlers: Parameters<typeof streamTrialChoice>[2]) =>
+        streamTrialChoice(sessionId as number, choice.optionId, handlers,
+          controller.signal, choice.choiceEventId)
+      : (handlers: Parameters<typeof streamTrialMessage>[2]) =>
+        streamTrialMessage(sessionId as number, content, handlers,
+          controller.signal, images, idempotencyKey, files, order)
+    await sendStream({
       onPhase: (phase) => {
         if (userHalted.value) {
           return
@@ -2590,21 +2624,41 @@ async function runSend(
         /*
          * 停等选项直接进当前助手轮：chips 与服务端 CHOICE 事件同形，
          * 刷新后由回放再补一次身份，原位覆盖，不堆第二块。
+         *
+         * <p>归属取「最近一条带身份的成员 / 方案主路由」：动态补人的确认卡就挂在方案主的
+         * 提议短句（准备补谁 + 这一版名单）下面，新人确认前还没上场，不能把它挂到上一位
+         * 交卷成员卡里。刷新与回放按同一份参与者 id 落回同一条短句。
+         *
+         * <p>但「短句下面已经有一张选项卡」时退回成员归属：那是用户拒绝补人后重新挂回的
+         * 到顶询问，它问的是被停住的那位成员，既不能顶掉确认卡的回执，位置也与现网一致。
          */
-        const owner = [...live.blocks].reverse().find(
+        const asMember = () => [...live.blocks].reverse().find(
           (block) => block.kind === 'route' && block.participantId && block.participantKind === 'agent'
         )
+        const tail = live.blocks[live.blocks.length - 1]
+        const owner = tail?.kind === 'choice'
+          ? asMember()
+          : [...live.blocks].reverse().find(
+            (block) => block.kind === 'route' && block.participantId
+              && (block.participantKind === 'agent' || block.participantKind === 'scheme-main')
+          )
         appendChoice(
           live,
           {
             question: choice.question,
             options: choice.options,
             reply: choice.reply,
-            waiting: choice.waiting
+            waiting: choice.waiting,
+            ...(choice.eventId != null ? { eventId: choice.eventId } : {})
           },
           owner?.participantId,
           owner?.participantName
         )
+        touchSnapshot()
+      },
+      onChoiceRetract: () => {
+        // 动态补人成功：停等没发生，撤回到顶卡
+        retractWaitingChoice(live)
         touchSnapshot()
       },
       onChildPlanPending: (pending) => {
@@ -2690,7 +2744,7 @@ async function runSend(
         // 连接断了就再也收不到批准结果，留着按钮只会点出「已失效」
         childPending.value = null
       }
-    }, controller.signal, images, idempotencyKey, files, order)
+    })
     // 落库成功后再用事件覆盖，避免把未入库的失败卡片刷掉。
     // done 到达时服务端已经写了轮次；先改掉创建接口带回的 0，防止紧接着的「新会话」把本条当空壳删掉
     if (persisted && session.value && session.value.id === sessionId) {

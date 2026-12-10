@@ -105,6 +105,24 @@ public class MaPauseSnapshot {
      * 不因某位已完成成员停用而清空；老等待行缺此字段时为空表。
      */
     private List<MaPlanGate> planGates = new ArrayList<>();
+    /**
+     * 动态加人的触发类型：GATE_REWORK_EXHAUSTED / MAIN_CORRECTION_EXHAUSTED。
+     *
+     * <p>只在「本次停等的成因本来就缺人、且走不下去」时由执行侧打标；落库只用于
+     * 让确认后的续跑知道该按闸门还是主纠错路径接队列。提议被确认时会转存进
+     * {@link #maDynamicAddPending} 并在这里清空，避免用户选「不补」后再次误触发。
+     */
+    private String maDynamicAddTrigger;
+    /** 触发原因的短摘要（检查未满足条件 / 偏离原因）；只进补人提示词与短句 */
+    private String maDynamicAddReason;
+    /**
+     * 动态加人确认卡挂起的补人提议；普通停等为空。
+     *
+     * <p>有值表示这次停等问的是「要不要补人」：确认前名单 / 版本 / 成员卡都没有改，
+     * 只有用户点「补上并继续」后才由续跑入口应用 {@link #maDynamicAddTrigger} 与这份成员表。
+     * 落库时随 {@code decision_block} 的 JSON 信封保存，刷新 / 回放不丢。
+     */
+    private MaDynamicAddPending maDynamicAddPending;
 
     /** 防御性归一：null 列表 / 集合 → 空容器。反序列化与装配都走这里。 */
     public MaPauseSnapshot() {

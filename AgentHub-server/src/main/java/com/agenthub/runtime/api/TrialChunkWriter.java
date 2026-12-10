@@ -544,10 +544,33 @@ public final class TrialChunkWriter implements TrialProgress, TrialStreamEnd {
      */
     @Override
     public void choice(AgentChoice choice) {
-        String payload = WorkbenchChoiceJson.write(choice);
+        choice(choice, null);
+    }
+
+    /**
+     * 结构化选项（带落库主键）：载荷与 {@code choice} 帧同形，额外带 {@code eventId}。
+     * 前端据此收口被点的那一张卡，而不是同轮最早一块。
+     *
+     * <p>载荷交对象，与 {@link #emitParticipant} / {@link #workflow} 同一口径：
+     * 先收成 JSON 字符串再交出站会被写入器再编码一次，前端 {@code dispatchFrame}
+     * 只认对象形态的 {@code choice}，整帧会被丢掉（选项卡只能等收尾回放才出现）。
+     * 落库仍是 {@link WorkbenchChoiceJson#write} 的同一份字符串，本方法只改出站形态。
+     */
+    @Override
+    public void choice(AgentChoice choice, Long eventId) {
+        Map<String, Object> payload = WorkbenchChoiceJson.frame(choice, eventId);
         if (!payload.isEmpty()) {
             writer.emitLegacy("choice", payload);
         }
+    }
+
+    /**
+     * 撤回只为了停等而推出去的选项卡：前端收到后摘掉最后一张仍等待的卡。
+     * 动态补人成功时使用，避免直播里留一张没有等待行、点不动的到顶卡。
+     */
+    @Override
+    public void choiceRetract() {
+        writer.emitLegacy("choice_retract", Map.of());
     }
 
     /**
