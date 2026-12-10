@@ -588,6 +588,12 @@ public class RouterTrialExecutor {
                 roundPlan.mainCorrection(state.isMaMainCorrection());
                 roundPlan.restoreMainCorrectionCounts(state.getMainReworks() == null
                         ? java.util.Map.of() : state.getMainReworks());
+                /*
+                 * 动态加人开关按当前方案配置恢复：等待行不存这个开关（触发标记也不落），
+                 * 续跑必须重新锁定一次，否则续跑里到顶时 maDynamicAddOn() 恒为 false，
+                 * 补人只会发生在首跑拓扑。
+                 */
+                roundPlan.dynamicAdd(runtime.maDynamicAddOn());
                 // 询问者不再重跑：原位把它的 STEP 收成完成，计划卡才不会一直停在第 N 步 RUNNING
                 if (handOffToNext) {
                     roundPlan.closeAnsweredStep(paused == null ? null : paused.getRouteKey(), "已答复");
@@ -633,15 +639,87 @@ public class RouterTrialExecutor {
             List<MaPauseMember> stepSources = resumeStepSources(handOffToNext, paused, state.getRemaining(),
                     intents.size());
             /*
+             * 动态加人已确认：全链路只有这里真正改名单——同一 planId 升版、新人追加进队列，
+             * 已交卷成员不重跑。闸门触发先跑新人、随后复检同一闸门；主纠错触发用新人接替
+             * 刚被交回的那位（它已交过 N 版，不再重派），并把上一版产物带进前置摘要。
+             * 未确认（用户在确认卡上选了「不补」）在上层就已经交回到顶询问，走不到这里。
+             */
+            Optional<RouterThenSequenceTopology.ConfirmedAdd> confirmed = roundPlan == null
+                    ? Optional.empty()
+                    : routerThenSequenceTopology.applyConfirmedAdd(state, roundPlan, loaded.usable(),
+                    state.getUserText());
+            List<ChildOutcome> outcomes;
+            boolean resumePassFirst = true;
+            if (confirmed.isPresent()) {
+                RouterThenSequenceTopology.ConfirmedAdd add = confirmed.get();
+                List<RoutedIntent> nextIntents = new ArrayList<>(add.addedIntents());
+                List<MaPauseMember> nextSources = new ArrayList<>(add.addedIntents().size());
+                for (int i = 0; i < add.addedIntents().size(); i++) {
+                    nextSources.add(null);
+                }
+                if (add.gateTrigger()) {
+                    // 闸门仍在队列首位：新人交卷后必须再复检同一闸门
+                    nextIntents.addAll(intents);
+                    nextSources.addAll(stepSources);
+                } else {
+                    // 主纠错：刚被交回的那位由新人接替，不再重派
+                    if (!intents.isEmpty()) {
+                        nextIntents.addAll(intents.subList(1, intents.size()));
+                        nextSources.addAll(stepSources.subList(1, stepSources.size()));
+                    }
+                    String replacedAnswer = state.getPausedAnswer();
+                    MaPauseMember replaced = state.getPausedMember();
+                    if (replaced != null && replacedAnswer != null && !replacedAnswer.isBlank()) {
+                        // 新人要看到上一版偏离产物，才能补上缺口
+                        prior.add(new FixedSequenceContext.PriorStep(replaced.getParticipantName(),
+                                replacedAnswer, replaced.isFailed()));
+                    }
+                }
+                for (RoutedIntent addedIntent : add.addedIntents()) {
+                    gatePool.add(addedIntent);
+                }
+                gatePolicy = GateReworkPolicy.ofLocked(roundPlan.gates(), gatePool);
+                resumeScope = resumeScope.withPlanVersion(add.version());
+                // 第一位已是新人：不能再套用「刚被询问那位」的覆盖输入，也不再放行到顶
+                firstModelText = null;
+                resumePassFirst = false;
+                intents = List.copyOf(nextIntents);
+                /*
+                 * 新人的步骤来源按设计就是 null（它没有停等来源，按普通步上场），
+                 * 不能用 List.copyOf 拷贝——那会因 null 元素直接抛 NPE，续跑在
+                 * 新人上场前就整段失败。这里保留 null，交给 ChildRunner.buildResumeQueue
+                 * 按普通步处理。
+                 */
+                stepSources = new ArrayList<>(nextSources);
+            }
+            /*
              * 续跑旁路：本链每跑完一位就抄一份结果（深度锁定在进入本链时的层）。
              * 中途抛错时由续跑入口取走补写事件，不再出现「后半段只在直播里出现过、库里一行没有」。
              */
             MaRoundOutcomeJournal.begin(MaNestedContext.depth());
-            List<ChildOutcome> outcomes = children.runFixedSequence(parent, state.getModelUser(),
-                    state.getUserText(), userId, sessionId, deadlineNanos, progress, trace,
-                    ChildRunner.childAgentParent(trace, route.id()), intents, runtime,
-                    resumeScope, prior, firstModelText, true, gatePolicy, spec,
-                    stepSources, true);
+            /*
+             * 续跑与首跑同一套补人：再次抛闸门回修到顶 / 主及时纠错到顶时，先出补人确认卡再停等，
+             * 不把到顶询问直接交给用户。触发标记只从本次抛出的停等异常取（它不落等待行）。
+             */
+            try {
+                outcomes = children.runFixedSequence(parent, state.getModelUser(),
+                        state.getUserText(), userId, sessionId, deadlineNanos, progress, trace,
+                        ChildRunner.childAgentParent(trace, route.id()), intents, runtime,
+                        resumeScope, prior, firstModelText, true, gatePolicy, spec,
+                        stepSources, resumePassFirst);
+            } catch (MaPauseSignal pause) {
+                if (roundPlan != null) {
+                    // 提议成立时这里不返回：确认卡已推出去并按停等上抛，由外层停等落库
+                    routerThenSequenceTopology.attemptDynamicAddOnResume(pause, roundPlan,
+                            loaded.usable(), spec, runtime, parent, gatePool, state.getUserText(),
+                            state.getModelUser(), userId, sessionId, deadlineNanos, progress, resumeScope);
+                    // 补不出来：保持现网，把原来的到顶 / 缺结论询问留给用户
+                    roundPlan.pause();
+                }
+                route.ok("串行方案续跑再次停等", null, null, "后续成员等待用户回复",
+                        resumeRouteAttrs(runtime));
+                throw pause;
+            }
             if (roundPlan != null) {
                 roundPlan.finish(outcomes);
             }
@@ -1263,6 +1341,14 @@ public class RouterTrialExecutor {
             public void beginParticipant(ParticipantView participant) {
                 // 换了一位：本线程的「已出正文」重新判定，避免串到上一位的结论去
                 bodyStreamed.set(Boolean.FALSE);
+                /*
+                 * 同一位成员回修 / 复检会再次 begin：那是新访次，上一访次出过字不代表这一访次出过。
+                 * 不清掉登记的话，这一访次若没走增量（非流式模型、或正文只在上一次出过），
+                 * 收尾的整段结论会被当成重影吞掉——直播只剩卡头，刷新回放却有正文。
+                 */
+                if (participant != null && participant.id() != null && !participant.id().isBlank()) {
+                    streamed.remove(participant.id());
+                }
                 progress.beginParticipant(participant);
             }
 
@@ -1394,6 +1480,16 @@ public class RouterTrialExecutor {
             @Override
             public void choice(AgentChoice choice) {
                 progress.choice(choice);
+            }
+
+            @Override
+            public void choice(AgentChoice choice, Long eventId) {
+                progress.choice(choice, eventId);
+            }
+
+            @Override
+            public void choiceRetract() {
+                progress.choiceRetract();
             }
 
             /**

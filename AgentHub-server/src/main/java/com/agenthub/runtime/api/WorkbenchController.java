@@ -252,7 +252,7 @@ public class WorkbenchController {
     @PostMapping("/sessions/{id:\\d+}/choice")
     public Result<MessageResp> choose(@PathVariable Long id, @Valid @RequestBody WorkbenchChoiceReq req) {
         Long checked = chats.requireSession(id);
-        return Result.ok(runs.choose(checked, req.getOptionId(), req.getText()));
+        return Result.ok(runs.choose(checked, req.getOptionId(), req.getText(), req.getChoiceId()));
     }
 
     /**
@@ -272,7 +272,7 @@ public class WorkbenchController {
         TrialChunkWriter writer = new TrialChunkWriter(response, json, sseBatch);
         writer.bindSession(checked);
         try {
-            runs.chooseStream(checked, req.getOptionId(), req.getText(), writer, writer);
+            runs.chooseStream(checked, req.getOptionId(), req.getText(), req.getChoiceId(), writer, writer);
         } finally {
             // 与发消息同一收尾纪律：任何路径都补一帧结束，内部 CAS 保证只发一次
             writer.ensureFinished();

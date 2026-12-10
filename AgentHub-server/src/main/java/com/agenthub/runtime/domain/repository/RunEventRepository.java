@@ -4,6 +4,7 @@ import com.agenthub.runtime.domain.model.RunEvent;
 
 import java.util.Collection;
 import java.util.List;
+import java.util.Optional;
 
 /**
  * 试跑事件仓储。所属域：runtime。序号在同一会话内递增，调用方在单飞锁内写入。
@@ -47,6 +48,34 @@ public interface RunEventRepository {
      * @return 新主键
      */
     Long insert(RunEvent event);
+
+    /**
+     * 按主键取一条事件。
+     *
+     * <p>点选收口要用前端回传的事件主键确认「被点的是哪一张卡」，不能只按
+     * optionId 命中当前等待。找不到说明是旧前端 / 已被清理，调用方按失效处理。
+     *
+     * @param id 事件主键
+     * @return 事件；不存在时为空
+     */
+    default Optional<RunEvent> findById(Long id) {
+        // 旧实现（测试替身 / 其它存储）没有这条查询时按「找不到」处理
+        return Optional.empty();
+    }
+
+    /**
+     * 取本会话最近一条仍在等待用户的 CHOICE 事件。
+     *
+     * <p>等待行只存快照，不存事件主键；这里按落库顺序取最新 waiting，
+     * 用来校验用户点的是不是当前那一张。只读正文里的标记，不反序列化整份快照。
+     *
+     * @param sessionId 会话主键
+     * @return 最新等待中的 CHOICE；没有时为空
+     */
+    default Optional<RunEvent> findLatestWaitingChoice(Long sessionId) {
+        // 旧实现没有这条查询时按「没有等待中的选项」处理，点选仍走原有 optionId 校验
+        return Optional.empty();
+    }
 
     /**
      * 清空当前会话的步骤。不删会话行。

@@ -139,4 +139,11 @@ public class AgentRuntimeConfigReq {
      * 未带该字段的更新保留库内原值。
      */
     private Boolean maTimelyCorrection;
+
+    /**
+     * 业务方案是否打开「动态加人」：默认关闭，旧方案与未配置行行为不变。
+     * <p>只对本轮计划业务方案有意义；打开后也只在少数落定点由方案主补人，
+     * 同一 planId 版本递增、计划卡原位更新。未带该字段的更新保留库内原值。
+     */
+    private Boolean maDynamicAdd;
 }

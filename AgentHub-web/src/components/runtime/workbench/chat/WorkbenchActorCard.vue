@@ -90,7 +90,7 @@
           :choice-enabled="choiceEnabled"
           :page-active="pageActive"
           :workbench="workbench"
-          @choose="emit('choose', $event)"
+          @choose="emit('choose', $event, card.choice?.eventId)"
           @other="emit('other')"
         />
         <!--
@@ -176,7 +176,7 @@
             :reply="card.choice.reply"
             :waiting="card.choice.waiting && !card.choice.reply"
             :disabled="!choiceEnabled"
-            @choose="emit('choose', $event)"
+            @choose="emit('choose', $event, card.choice?.eventId)"
             @other="emit('other')"
           />
         </div>
@@ -320,7 +320,7 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   /** 用户点了停等 / 询问选项；回传原始 option，由壳层走断点续作 */
-  choose: [option: ParticipantChoiceOption]
+  choose: [option: ParticipantChoiceOption, choiceEventId?: number]
   /** 用户点了平台追加的「其它 / 自填」行；壳层只聚焦输入，不提交 */
   other: []
 }>()

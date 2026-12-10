@@ -177,7 +177,8 @@ public final class GateReworkPolicy {
         if (result.failedWithUnmet()) {
             int limit = gate.maxRounds();
             if (reworkCount >= limit) {
-                return Decision.pause(exhaustedChoice(reworkCount, limit), "回修轮次到顶");
+                return Decision.pause(exhaustedChoice(reworkCount, limit),
+                        MaDynamicAddTexts.TRIGGER_GATE_EXHAUSTED_NOTE);
             }
             return Decision.rework();
         }

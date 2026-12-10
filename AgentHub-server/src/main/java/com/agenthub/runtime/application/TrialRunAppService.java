@@ -51,6 +51,7 @@ import com.agenthub.runtime.domain.service.ChoiceCaptureHolder;
 import com.agenthub.runtime.domain.service.ChoiceContinue;
 import com.agenthub.runtime.domain.service.EntryMaterialHolder;
 import com.agenthub.runtime.domain.service.LeafChoiceHolder;
+import com.agenthub.runtime.domain.service.MaChoiceAnchor;
 import com.agenthub.runtime.domain.service.PlanJson;
 import com.agenthub.runtime.domain.service.PromptInjectionHolder;
 import com.agenthub.runtime.domain.service.MeterTurnHolder;
@@ -466,11 +467,38 @@ public class TrialRunAppService {
      * @param sessionId 会话
      * @param optionId  用户点中的选项标识；自填答复时为空
      * @param text      用户自填的答复原文；普通点选时为空
+     * @param choiceId  被点选项卡对应的 CHOICE 事件主键；可空（旧前端）
      * @return 本轮新事件与终答预览
      * @throws BizException 会话不可发、上一轮没有可点选项、选项已处理，或当前线路不是单专家
      */
+    public MessageResp choose(Long sessionId, String optionId, String text, Long choiceId) {
+        return continueChoice(sessionId, optionId, text, choiceId, null);
+    }
+
+    /**
+     * 兼容旧调用方（旧前端 / 既有测试）：不带被点卡主键，按当前等待收口。
+     *
+     * @param sessionId 会话
+     * @param optionId  选项标识
+     * @param text      自填答复
+     * @return 本轮结果
+     */
     public MessageResp choose(Long sessionId, String optionId, String text) {
-        return continueChoice(sessionId, optionId, text, null);
+        return choose(sessionId, optionId, text, null);
+    }
+
+    /**
+     * 兼容旧调用方的流式点选：不带被点卡主键，按当前等待收口。
+     *
+     * @param sessionId 会话
+     * @param optionId  选项标识
+     * @param text      自填答复
+     * @param progress  增量出口
+     * @param end       结束出口
+     */
+    public void chooseStream(Long sessionId, String optionId, String text, TrialProgress progress,
+                             TrialStreamEnd end) {
+        chooseStream(sessionId, optionId, text, null, progress, end);
     }
 
     /**
@@ -481,14 +509,15 @@ public class TrialRunAppService {
      * @param sessionId 会话
      * @param optionId  用户点中的选项标识；自填答复时为空
      * @param text      用户自填的答复原文；普通点选时为空
+     * @param choiceId  被点选项卡对应的 CHOICE 事件主键；可空（旧前端）
      * @param progress  增量出口，不可空
      * @param end       结束出口，不可空
      */
-    public void chooseStream(Long sessionId, String optionId, String text, TrialProgress progress,
-                             TrialStreamEnd end) {
+    public void chooseStream(Long sessionId, String optionId, String text, Long choiceId,
+                             TrialProgress progress, TrialStreamEnd end) {
         try {
             progress.phase("planning");
-            end.done(continueChoice(sessionId, optionId, text, progress));
+            end.done(continueChoice(sessionId, optionId, text, choiceId, progress));
         } catch (BizException ex) {
             end.fail(ex.getMessage());
         } catch (TrialFailure ex) {
@@ -510,10 +539,12 @@ public class TrialRunAppService {
      * @param sessionId 会话
      * @param optionId  选项标识；自填答复时为空
      * @param text      用户自填的答复原文；普通点选时为空
+     * @param choiceId  被点选项卡对应的 CHOICE 事件主键；可空（旧前端 / 自填）
      * @param progress  增量出口，可空（同步路径）
      * @return 本轮结果
      */
-    private MessageResp continueChoice(Long sessionId, String optionId, String text, TrialProgress progress) {
+    private MessageResp continueChoice(Long sessionId, String optionId, String text, Long choiceId,
+                                       TrialProgress progress) {
         RunSession session = access.require(sessionId);
         String optionKey = optionId == null ? "" : optionId.trim();
         String replyText = normalizeCustomReply(text);
@@ -523,6 +554,18 @@ public class TrialRunAppService {
         }
         // 先做只读校验再占单飞：选项不合法时不该在会话上留下任何痕迹
         assertSendable(session);
+        Optional<MaPauseSnapshot> waitingMa = maReplies.waitingRun(sessionId);
+        /*
+         * 点选带事件主键时，先确认被点的是不是当前等待的那一张。
+         *
+         * <p>同一轮可能有多张旧卡（例如检查重检后旧卡保留、新卡另起），只按 optionId
+         * 命中会续到另一条更新的等待：用户看到中间旧卡仍等待，底下另一次检查在跑。
+         * 这里以落库 CHOICE 主键为准：只有「当前等待行存在 + 最新 waiting CHOICE 就是
+         * 被点这条」才允许续跑；已答复的卡只回显回执，已失效的卡明确拒绝。
+         */
+        if (choiceId != null) {
+            assertChoiceAnchor(sessionId, choiceId, waitingMa, progress);
+        }
         /*
          * 方案停等询问的选项：与输入框提交共用同一条续跑（同一成员、同一条运行），
          * 不落 USER 事件，选择写进该子专家卡。与工作流等待互斥。
@@ -530,7 +573,6 @@ public class TrialRunAppService {
          * <p>自填答复时用户文本优先：平台自填行不属于模型的 choice.options，
          * 按 optionId 命中必然为空，这里直接把它当回复续跑。
          */
-        Optional<MaPauseSnapshot> waitingMa = maReplies.waitingRun(sessionId);
         if (waitingMa.isPresent()) {
             MaPauseSnapshot state = waitingMa.get();
             String userText = replyText;
@@ -670,6 +712,54 @@ public class TrialRunAppService {
                 staleRuns.abandonIfIdle(sessionId);
             }
         }
+    }
+
+    /**
+     * 校验「用户点的是哪一张选项卡」，防止按 optionId 误续另一条等待。
+     *
+     * <p>判定只看落库事实：被点事件必须是本会话的 CHOICE，且只有它正好是最新 waiting
+     * CHOICE 且等待行还在时才放行。已答复的推一次回执后拒绝；已失效的直接拒绝。
+     * 这样旧卡不会继续假装等待，也不会把会话里更新的另一条等待续跑起来。
+     *
+     * @param sessionId  会话
+     * @param choiceId   被点事件的 CHOICE 主键
+     * @param waitingMa  当前等待快照；为空表示没有等待行
+     * @param progress   增量出口，可空
+     * @throws BizException 事件不属于本会话 / 不是 CHOICE / 已答复 / 已失效
+     */
+    private void assertChoiceAnchor(Long sessionId, Long choiceId, Optional<MaPauseSnapshot> waitingMa,
+                                    TrialProgress progress) {
+        RunEvent clickedEvent = events.findById(choiceId)
+                .orElseThrow(() -> new BizException(ErrorCode.BAD_REQUEST, "这张选项卡已失效，请刷新后重试"));
+        if (!sessionId.equals(clickedEvent.getSessionId())
+                || !EventType.CHOICE.code().equalsIgnoreCase(clickedEvent.getEventType())) {
+            throw new BizException(ErrorCode.BAD_REQUEST, "这张选项卡已失效，请刷新后重试");
+        }
+        AgentChoice clicked = WorkbenchChoiceJson.parseJson(clickedEvent.getContentText()).orElse(null);
+        Long currentChoiceId = events.findLatestWaitingChoice(sessionId)
+                .map(RunEvent::getId).orElse(null);
+        MaChoiceAnchor.Kind kind = MaChoiceAnchor.decide(clicked, waitingMa.isPresent(),
+                currentChoiceId, choiceId);
+        if (kind == MaChoiceAnchor.Kind.CURRENT || kind == MaChoiceAnchor.Kind.NOT_WAITING) {
+            return;
+        }
+        if (kind == MaChoiceAnchor.Kind.ALREADY_REPLIED) {
+            /*
+             * 已经答复过：把库里那份「您的选择」再推一次直播，页面据此收口，
+             * 但不占用等待行、不再跑模型。前端收到这条帧后不会再显示等待态。
+             */
+            if (progress != null && clicked != null) {
+                /*
+                 * 回执行自己是另一条 CHOICE，主键不等于原等待卡。优先用正文里带的
+                 * eventId 推回直播，页面才能合回原卡；历史帧没有该字段时退回被点行主键。
+                 */
+                Long cardId = WorkbenchChoiceJson.readEventId(clickedEvent.getContentText())
+                        .orElse(choiceId);
+                progress.choice(clicked, cardId);
+            }
+            throw new BizException(ErrorCode.BAD_REQUEST, "这张选项卡已经答复过，不需要重复提交");
+        }
+        throw new BizException(ErrorCode.BAD_REQUEST, "这张选项卡已失效，请点当前等待的询问");
     }
 
     /**
@@ -1807,7 +1897,14 @@ public class TrialRunAppService {
                 seq = timeline.appendRoundClosings(session.getId(), seq, RoundPlanClosing.drain(), written);
                 // 停等不是失败：已成功结算的线路可以上交，但保留临时目录供续跑
                 settleWorkspace(rootScope, true, false);
-                return maReplies.pauseRun(session.getId(), pause.state(), seq, written);
+                /*
+                 * 停等前把这一轮已经推给页面的过程按直播顺序补落库：停等不会走到整轮成功落库，
+                 * 不补的话首次上场 / 交回 / 复检那些访次只存在于直播里，刷新回放只剩停等这一步。
+                 * 补写成功后 pauseRun 只补等待行、等待态选项与收口，不会再写一遍成员段。
+                 */
+                int beforePause = seq;
+                seq = failureRecorder.persistBeforePause(session.getId(), written);
+                return maReplies.pauseRun(session.getId(), pause.state(), seq, written, seq > beforePause);
             } catch (RuntimeException ex) {
                 // 失败也要把已产生的计划帧落库：时间线必须能看出停在哪一步
                 seq = timeline.appendPlanFrames(session.getId(), seq, MaRoundPlanJournal.drain(), written);

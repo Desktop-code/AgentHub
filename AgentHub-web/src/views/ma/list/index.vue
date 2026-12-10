@@ -575,6 +575,28 @@
               默认关闭；这不是检查或验收，没有检查角色时也可以打开，主只在成员交卷后判断是否严重偏离。
             </span>
           </el-form-item>
+          <!--
+            动态加人只在开跑前锁定：关着时与现网完全一致（计划生成即锁名单）；
+            开着时也只在闸门打回到顶 / 主纠错到顶这类「缺人走不下去」的落定点，
+            由方案主从本方案已启用候选里补人，绝大多数轮次仍按开跑计划执行。
+          -->
+          <el-form-item v-if="isSerialMode && !isEntryScheme && form.config.maRoundPlanEnabled">
+            <template #label>
+              <span class="label-with-tip">
+                动态加人
+                <el-tooltip
+                  placement="top"
+                  content="开着时，只有本轮计划缺人、且检查打回或主及时纠错已经走不下去，才由方案主从本方案已启用候选里补人；同一计划卡原位升版，已上场的成员不重跑。多数轮次仍按开跑计划执行。"
+                >
+                  <el-icon class="tip-icon"><QuestionFilled /></el-icon>
+                </el-tooltip>
+              </span>
+            </template>
+            <el-switch v-model="form.config.maDynamicAdd" />
+            <span class="field-hint block-hint">
+              默认关闭；开着也只在缺人且打回 / 主纠错走不下去时补人，多数轮次仍按开跑计划执行。
+            </span>
+          </el-form-item>
         </section>
         </el-tab-pane>
         </el-tabs>
@@ -858,7 +880,9 @@ function defaultConfig(): MaRuntimeConfig {
     // 本轮计划默认关闭：旧方案与未配置行行为不变
     maRoundPlanEnabled: false,
     // 主及时纠错默认关闭：关闭时交接不调模型，偏离仍由检查角色验收
-    maTimelyCorrection: false
+    maTimelyCorrection: false,
+    // 动态加人默认关闭：关闭时本轮计划锁名单，与现网逐字一致
+    maDynamicAdd: false
   }
 }
 
@@ -1131,7 +1155,9 @@ function editableSnapshot(state: MaFormState = form) {
       // 本轮计划开关进脏检查：只拨开关也算有改动
       maRoundPlanEnabled: state.config.maRoundPlanEnabled === true,
       // 主及时纠错开关同样进脏检查
-      maTimelyCorrection: state.config.maTimelyCorrection === true
+      maTimelyCorrection: state.config.maTimelyCorrection === true,
+      // 动态加人开关同样进脏检查：只拨开关也算有改动
+      maDynamicAdd: state.config.maDynamicAdd === true
     },
     candidates: state.candidates.map((item) => ({
       targetType: item.targetType || 'AGENT',

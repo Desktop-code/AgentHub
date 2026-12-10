@@ -247,6 +247,31 @@ public interface TrialProgress {
     }
 
     /**
+     * 同上，并带上这条选项在库里的主键。
+     *
+     * <p>为什么需要主键：同一轮可能先后出现多张选项卡（例如检查回退到顶后又重检），
+     * 只按「哪位专家」去收口会把最早那张当成被点的那张。主键随帧下发后，前端可精确
+     * 定位。旧实现不关心主键时走 {@link #choice(AgentChoice)}，行为不变。
+     *
+     * @param choice  已校验的选项
+     * @param eventId 该选项落库后的主键；可空（直播尚未落库 / 旧调用方）
+     */
+    default void choice(AgentChoice choice, Long eventId) {
+        choice(choice);
+    }
+
+    /**
+     * 撤回最后一张「只为了停等才推出去」的选项卡。
+     *
+     * <p>动态补人成功时，停等并没有真正发生：那张到顶卡不能留在直播里，
+     * 也不能在刷新回放时出现。实现方只需摘掉最近一条仍在等待、且没有答复的选项；
+     * 没有可撤的卡时不做事。
+     */
+    default void choiceRetract() {
+        // 不展示选项的实现默认忽略
+    }
+
+    /**
      * 编排根下某个 P&E 子进入「计划待批准」。
      *
      * <p>与单 Agent 的 {@link #plan(PlanView)} 分开：根侧的批准按钮要按 route_key 定位到具体子，

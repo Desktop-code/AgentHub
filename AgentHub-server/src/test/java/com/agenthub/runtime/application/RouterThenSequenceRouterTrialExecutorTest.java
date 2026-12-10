@@ -25,9 +25,12 @@ import com.agenthub.runtime.domain.model.MemberConclusion;
 import com.agenthub.runtime.domain.model.MemberConclusionCapture;
 import com.agenthub.runtime.domain.model.MaPauseMember;
 import com.agenthub.runtime.domain.model.MaPauseSnapshot;
+import com.agenthub.runtime.domain.model.MaDynamicAddPending;
 import com.agenthub.runtime.domain.model.MaPlanCursor;
+import com.agenthub.runtime.domain.model.MaPlanGate;
 import com.agenthub.runtime.domain.model.MaPlanMember;
 import com.agenthub.runtime.domain.model.MaRunSpec;
+import com.agenthub.runtime.domain.model.ParticipantView;
 import com.agenthub.runtime.domain.model.PlanState;
 import com.agenthub.runtime.domain.model.PlanView;
 import com.agenthub.runtime.domain.model.StepState;
@@ -822,6 +825,60 @@ class RouterThenSequenceRouterTrialExecutorTest {
     }
 
     /**
+     * 动态加人确认后，续跑队列必须保留新人的 null 步骤来源。
+     *
+     * <p>复现会话 898：确认卡已回执、计划升到第 2 版、新人进了名单，续跑却在
+     * {@code List.copyOf(nextSources)} 处抛空指针——新人的步骤来源按设计就是 null
+     * （它没有停等来源，按普通步上场）。崩掉之后新人既没有成员卡，也没有后续方案交接。
+     * 这里锁住：续跑不再崩；新人排在确认回执之后真正上场；已交卷成员不重跑。
+     */
+    @Test
+    void confirmedDynamicAddKeepsNewMemberWithNullSourceAndResumes() {
+        MaRunSpec spec = roundPlanDynamicAddSpec();
+        TrialProgress progress = mock(TrialProgress.class);
+        MaPauseSnapshot state = pausedPlanStateWithDynamicAdd();
+        stubGatePass(62L, "文稿正文", "点评正文");
+        MaRoundPlanJournal.begin();
+        List<ChildOutcome> outcomes;
+        try {
+            outcomes = executor.resumeSerial(null, spec, state,
+                    "补上「文稿起草」并继续", 7L, 91L, progress);
+        } finally {
+            MaRoundPlanJournal.drain();
+            MaRoundPlanJournal.clear();
+        }
+
+        // 新人 + 复检 + 点评依次上场：第一步不再是已完成成员，也不在拷贝 null 时崩
+        assertEquals(3, outcomes.size(), "新人 + 复检 + 点评依次上场");
+        assertEquals("document_writer", outcomes.get(0).intent().candidate().route().getRouteKey());
+        ArgumentCaptor<TrialPlan> plans = ArgumentCaptor.forClass(TrialPlan.class);
+        verify(react, times(3)).execute(plans.capture(), anyString(), anyLong(), anyLong(), any());
+        assertEquals(List.of(64L, 62L, 63L),
+                plans.getAllValues().stream().map(TrialPlan::getAgentId).toList(),
+                "新人第一位上场，已交卷的实现成员不重跑");
+
+        // 新人必须有自己的成员卡：确认回执之后的正文由它自己开出
+        ArgumentCaptor<ParticipantView> participants = ArgumentCaptor.forClass(ParticipantView.class);
+        verify(progress, atLeastOnce()).beginParticipant(participants.capture());
+        assertTrue(participants.getAllValues().stream()
+                        .anyMatch(participant -> participant != null && "文稿起草".equals(participant.name())),
+                "确认回执后必须出现文稿起草成员卡：" + participants.getAllValues());
+
+        // 同一 planId 升到第 2 版才加上新人（确认前不补人，版本也不提前升）
+        ArgumentCaptor<PlanView> views = ArgumentCaptor.forClass(PlanView.class);
+        verify(progress, atLeastOnce()).plan(views.capture());
+        List<PlanView> planViews = views.getAllValues();
+        assertEquals(1, state.getMaPlanVersion(), "快照仍是确认前落库的第 1 版");
+        assertTrue(planViews.stream().allMatch(view -> state.getMaPlanId().equals(view.planId())),
+                "升版不换 planId：" + planViews);
+        assertTrue(planViews.stream().allMatch(view -> view.maPlan().version() == 2),
+                "续跑里只出现确认后的第 2 版：" + planViews);
+        PlanView last = planViews.get(planViews.size() - 1);
+        assertEquals(List.of("game_implement", "game_experience_check", "play_review", "document_writer"),
+                last.maPlan().members().stream().map(MaPlanMember::key).toList());
+    }
+
+    /**
      * 旧停等（没有计划 id）照旧续跑：名单同样不变，也不补造计划卡。
      */
     /**
@@ -1180,6 +1237,112 @@ class RouterThenSequenceRouterTrialExecutorTest {
     }
 
     /**
+     * 闸门回修到顶必须当场把选项推进直播。
+     *
+     * <p>回归点：直播里的 choice 帧此前只来自成员叶子（{@code ReActTrialExecutor.settleChoice}），
+     * 闸门停等走的是 {@code ChildRunner.publishChoice}，只写采集槽不推帧。运行中看不到选项卡，
+     * 只能等落库后的收尾合并补插——锚点落在更早的同名检查卡后面，看起来「选项卡事后插到上面」。
+     */
+    @Test
+    void gateExhaustedPublishesWaitingChoiceToLive() {
+        MaRunSpec spec = roundPlanGateSpec();
+        when(react.judge(any(), any(), anyString(), any())).thenReturn(
+                "[{\"route_key\":\"game_implement\",\"sub_query\":\"实现游戏\"}]");
+        // 检查每次都 FAIL 且带未满足条件：回修到顶后停等，平台生成到顶选项
+        when(react.execute(any(), anyString(), anyLong(), anyLong(), any())).thenAnswer(inv -> {
+            TrialPlan plan = inv.getArgument(0);
+            if (Long.valueOf(73L).equals(plan.getAgentId())) {
+                GateResultCapture capture = GateResultCaptureHolder.current();
+                if (capture != null) {
+                    capture.accept(new MaGateResult(MaGateResult.FAIL, List.of("没有 3×3 棋盘"), "未通过检查"));
+                }
+                return turn("未通过：没有 3×3 棋盘");
+            }
+            sealMemberConclusion();
+            return turn("可玩版本");
+        });
+        TrialProgress progress = mock(TrialProgress.class);
+        ChoiceCaptureHolder.begin();
+        LeafChoiceHolder.set(true);
+        MaRoundPlanJournal.begin();
+        try {
+            assertThrows(MaPauseSignal.class,
+                    () -> executor.execute(null, spec, "做一局井字棋", "做一局井字棋", 7L, 86L, progress));
+        } finally {
+            MaRoundPlanJournal.drain();
+            MaRoundPlanJournal.clear();
+            LeafChoiceHolder.clear();
+            ChoiceCaptureHolder.clear();
+        }
+
+        // 停等那一刻就必须推帧，且必须标成「等待用户」：否则卡片点不动、下一句也不会当回复
+        ArgumentCaptor<AgentChoice> choices = ArgumentCaptor.forClass(AgentChoice.class);
+        verify(progress, atLeastOnce()).choice(choices.capture());
+        assertTrue(choices.getAllValues().stream().anyMatch(AgentChoice::waiting),
+                "闸门到顶停等选项必须带 waiting 进直播：" + choices.getAllValues());
+    }
+
+    /**
+     * 回修第二次上场：直播必须补上这一版的整段结论。
+     *
+     * <p>回归点：正文出口按参与者 id 记「这一位已经流过字」。同一位成员回修时 id 不变，
+     * 上一访次流过增量、这一访次没走流式（非流式模型 / 只产出工具步）时，
+     * 收尾的整段结论被当成重影吞掉——直播里这张卡只剩卡头，刷新回放却有正文。
+     * 这里锁住：换访次就重新判定，第二版结论照常推进直播。
+     */
+    @Test
+    void reworkVisitStillDeliversConclusionWhenPreviousVisitStreamed() {
+        MaRunSpec spec = roundPlanGateSpec();
+        when(react.judge(any(), any(), anyString(), any())).thenReturn(
+                "[{\"route_key\":\"game_implement\",\"sub_query\":\"实现游戏\"}]");
+        AtomicInteger implementRuns = new AtomicInteger();
+        AtomicInteger checkRuns = new AtomicInteger();
+        when(react.execute(any(), anyString(), anyLong(), anyLong(), any())).thenAnswer(inv -> {
+            TrialPlan plan = inv.getArgument(0);
+            TrialProgress child = inv.getArgument(4);
+            if (Long.valueOf(73L).equals(plan.getAgentId())) {
+                GateResultCapture capture = GateResultCaptureHolder.current();
+                // 第一次判不通过（缺口能靠回修补上），第二次通过
+                boolean first = checkRuns.incrementAndGet() == 1;
+                if (capture != null) {
+                    capture.accept(first
+                            ? new MaGateResult(MaGateResult.FAIL, List.of("缺终局重开路径"), "未通过检查")
+                            : new MaGateResult(MaGateResult.PASS, List.of(), "验收通过"));
+                }
+                return turn(first ? "未通过：缺终局重开路径" : "验收通过");
+            }
+            if (Long.valueOf(71L).equals(plan.getAgentId())) {
+                sealMemberConclusion();
+                return turn("用中文");
+            }
+            // 实现成员两次上场：第一版按增量流式，返工这一版只有整段结论
+            boolean first = implementRuns.incrementAndGet() == 1;
+            if (first) {
+                child.assistant("第一版可运行程序");
+            }
+            sealMemberConclusion();
+            return turn(first ? "第一版可运行程序" : "补齐终局重开后的可运行程序");
+        });
+        TrialProgress progress = mock(TrialProgress.class);
+        ChoiceCaptureHolder.begin();
+        LeafChoiceHolder.set(true);
+        MaRoundPlanJournal.begin();
+        try {
+            executor.execute(null, spec, "做一局井字棋", "做一局井字棋", 7L, 87L, progress);
+        } finally {
+            MaRoundPlanJournal.drain();
+            MaRoundPlanJournal.clear();
+            LeafChoiceHolder.clear();
+            ChoiceCaptureHolder.clear();
+        }
+
+        ArgumentCaptor<String> bodies = ArgumentCaptor.forClass(String.class);
+        verify(progress, atLeastOnce()).assistant(bodies.capture());
+        assertTrue(bodies.getAllValues().stream().anyMatch(text -> text.contains("补齐终局重开后的可运行程序")),
+                "回修那一版的结论必须进直播，不能只剩卡头：" + bodies.getAllValues());
+    }
+
+    /**
      * 桩：闸门成员写一份 PASS 结构化结论，其余成员按调用顺序返回给定正文。
      *
      * <p>闸门结论本来由 ReAct 内的 {@code agenthub_gate_result} 工具写进采集槽；
@@ -1239,6 +1402,64 @@ class RouterThenSequenceRouterTrialExecutorTest {
         return new MaRunSpec(7L, "ma_game_team", "游戏研发团队", "从实现到验收",
                 AgentRuntimeConfig.TEMPLATE_ROUTER_THEN_SEQUENCE,
                 AgentRuntimeConfig.parse(json, AgentRunMode.ROUTER.name()), rows, null, 9L, false);
+    }
+
+    /**
+     * 造一个开了「本轮计划 + 动态加人」的游戏研发方案，多留一位可补进名单的候选。
+     *
+     * <p>三位原成员与 {@link #roundPlanSpec} 对齐；第四位「文稿起草」只有在确认补人后
+     * 才允许上场，用来复现「确认之后新人来源为空」的续跑路径。
+     *
+     * @return 方案执行来源
+     */
+    private MaRunSpec roundPlanDynamicAddSpec() {
+        AgentDef implement = agent(61L, "游戏实现", AgentRunMode.REACT.name(), AgentStatus.ENABLED, null);
+        AgentDef check = agent(62L, "体验检查", AgentRunMode.REACT.name(), AgentStatus.ENABLED, null);
+        AgentDef review = agent(63L, "游戏点评", AgentRunMode.REACT.name(), AgentStatus.ENABLED, null);
+        AgentDef writer = agent(64L, "文稿起草", AgentRunMode.REACT.name(), AgentStatus.ENABLED, null);
+        writer.setDescription("把前面成员的结论整理成可交付文稿");
+        when(agents.findById(61L)).thenReturn(Optional.of(implement));
+        when(agents.findById(62L)).thenReturn(Optional.of(check));
+        when(agents.findById(63L)).thenReturn(Optional.of(review));
+        when(agents.findById(64L)).thenReturn(Optional.of(writer));
+        List<MaCandidate> rows = List.of(
+                specCandidate(61L, "game_implement", 10),
+                specCandidate(62L, "game_experience_check", 20),
+                specCandidate(63L, "play_review", 30),
+                specCandidate(64L, "document_writer", 40));
+        String json = "{\"maTemplate\":\"ROUTER_THEN_SEQUENCE\",\"multiIntentEnabled\":true,"
+                + "\"maxRouteChildren\":5,\"maRoundPlanEnabled\":true,\"maDynamicAdd\":true}";
+        return new MaRunSpec(7L, "ma_game_team", "游戏研发团队", "从实现到点评",
+                AgentRuntimeConfig.TEMPLATE_ROUTER_THEN_SEQUENCE,
+                AgentRuntimeConfig.parse(json, AgentRunMode.ROUTER.name()), rows, null, 9L, false);
+    }
+
+    /**
+     * 造一份「确认补人后待续跑」的快照：原计划三人，挂起提议把「文稿起草」追加到第 4 位。
+     *
+     * <p>新人只出现在挂起提议的新版本名单里，确认前原计划仍是三人；续跑落地后
+     * 同一 planId 升到第 2 版，新人排在队尾，因而它的步骤来源为空。
+     *
+     * @return 带挂起提议的等待态
+     */
+    private MaPauseSnapshot pausedPlanStateWithDynamicAdd() {
+        MaPauseSnapshot state = pausedPlanState();
+        state.setMaDynamicAddPending(new MaDynamicAddPending(
+                // 与 MaDynamicAddTexts.TRIGGER_GATE_EXHAUSTED 同码：闸门回修到顶触发补人
+                "GATE_REWORK_EXHAUSTED", 2,
+                List.of(new MaPlanMember("game_implement", "游戏实现", MaPlanMember.ROLE_WORK,
+                                "实现游戏", List.of()),
+                        new MaPlanMember("game_experience_check", "体验检查", MaPlanMember.ROLE_GATE,
+                                "检查体验", List.of()),
+                        new MaPlanMember("play_review", "游戏点评", MaPlanMember.ROLE_WORK,
+                                "点评游戏", List.of()),
+                        new MaPlanMember("document_writer", "文稿起草", MaPlanMember.ROLE_WORK,
+                                "整理成文稿", List.of())),
+                List.of(new MaPlanGate("game_experience_check", "game_implement", 1,
+                        MaPlanGate.ON_EXHAUST_STOP)),
+                List.of("document_writer"),
+                state.getChoice()));
+        return state;
     }
 
     /**

@@ -823,7 +823,7 @@ const emit = defineEmits<{
    * <p>外层据此走**断点续作**（独立端点、绕开入口判词、同一个 Agent 接着干），
    * 不是再发一条普通消息——否则会被入口重新分流到别人身上。
    */
-  'choice-selected': [optionId: string, label: string]
+  'choice-selected': [optionId: string, label: string, choiceEventId?: number]
   /** 运行中点停止。管理端运行与工作台共用；工作台外层接 cancelWorkbenchSession */
   stop: []
 }>()
@@ -1724,16 +1724,17 @@ function choiceClickable(turn: ChatTurn): boolean {
  * <p>本组件不发请求也不改轮次：续作会新增一条用户轮（选项文案）与一条新的助手轮，
  * 由外层统一维护。这里只把 optionId 与文案抛出去。
  *
- * @param turn   选项所在那轮助手消息（仅用于可点性复核）
- * @param option 被点的选项
+ * @param turn          选项所在那轮助手消息（仅用于可点性复核）
+ * @param option        被点的选项
+ * @param choiceEventId 被点选项卡的 CHOICE 事件主键；可空（旧投影 / 单 Agent）
  */
-function onChoice(turn: ChatTurn, option: ParticipantChoiceOption) {
+function onChoice(turn: ChatTurn, option: ParticipantChoiceOption, choiceEventId?: number) {
   if (!choiceClickable(turn) || !option?.id) {
     return
   }
   // 点了普通项就退出自填态：接下来不会再按答复口径校验下一句
   customAnswerActive.value = false
-  emit('choice-selected', option.id, option.label)
+  emit('choice-selected', option.id, option.label, choiceEventId)
 }
 
 /**

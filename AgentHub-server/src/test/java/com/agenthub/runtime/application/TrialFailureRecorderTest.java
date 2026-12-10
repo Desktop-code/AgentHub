@@ -1,5 +1,6 @@
 package com.agenthub.runtime.application;
 
+import com.agenthub.runtime.domain.model.AgentChoice;
 import com.agenthub.runtime.domain.model.EventType;
 import com.agenthub.runtime.domain.model.GeneratedFile;
 import com.agenthub.runtime.domain.model.ParticipantView;
@@ -205,6 +206,53 @@ class TrialFailureRecorderTest {
                 .toList();
         assertTrue(bodies.stream().anyMatch(text -> text.contains("locked") && !text.contains("市集")));
         assertTrue(bodies.stream().anyMatch(text -> text.contains("市集") && !text.contains("minimax")));
+    }
+
+    /**
+     * 停等补写：按直播顺序把各访次过程落库，但 CHOICE 留给停等落库按等待态写。
+     *
+     * <p>回归点：停等发生在整轮成功落库之前，此前只按快照 {@code done} 逐成员补写，
+     * 而 {@code done} 每位成员只留最后一次访次。首次上场与交回后的正文只在直播出现过，
+     * 刷新回放只剩停等这一步。这里锁住：两次访次的正文都要落库，选项不能在这里写成普通卡。
+     */
+    @Test
+    void persistBeforePauseKeepsEveryVisitButLeavesChoiceToPauseRun() {
+        ParticipantView design = ParticipantView.agent(
+                "p-1-game_team-game_play_design", "游戏玩法设计", "game_play_design", 1);
+        TrialLiveBuffer live = new TrialLiveBuffer();
+        live.begin(SESSION_ID, 1, "只要游戏玩法设计写一段井字棋规则");
+        TrialLiveBuffer.Recorder recorder = live.recorder(SESSION_ID);
+        // 首次上场：规则稿
+        recorder.beginParticipant(design);
+        recorder.route("路由到 游戏玩法设计（game_play_design）");
+        recorder.reasoning("先写规则稿");
+        recorder.assistant("第一版井字棋规则稿");
+        recorder.endParticipant(design, "done", "");
+        // 交回后第二次上场：同一参与者，正文同样必须落库
+        recorder.beginParticipant(design);
+        recorder.route("修复完成，交给游戏体验检查复检");
+        recorder.assistant("补齐缺口后的规则稿");
+        recorder.choice(AgentChoice.of("检查仍未通过，是否交回玩法设计继续修？", List.of(
+                new AgentChoice.Option("fix", "交回玩法设计继续修"),
+                new AgentChoice.Option("hold", "先停在这里"))).awaiting());
+
+        FakeRunEventRepository repository = new FakeRunEventRepository();
+        repository.seed(1, EventType.USER, "只要游戏玩法设计写一段井字棋规则", "只要游戏玩法设计写一段井字棋规则");
+        TrialFailureRecorder failure = new TrialFailureRecorder(live, repository,
+                new TrialEventWriter(repository, new TrialProperties()));
+
+        int next = failure.persistBeforePause(SESSION_ID, new ArrayList<>(repository.rows));
+
+        assertEquals(1, countType(repository.rows, EventType.ASSISTANT, "第一版井字棋规则稿"),
+                "首次上场的正文不能在停等补写里丢掉");
+        assertEquals(1, countType(repository.rows, EventType.ASSISTANT, "补齐缺口后的规则稿"),
+                "交回后再上场那一次正文同样要落库");
+        assertEquals(2, repository.rows.stream()
+                        .filter(row -> EventType.ROUTE.code().equals(row.getEventType())).count(),
+                "两次访次的路由行都要在，回放才能切开两张卡");
+        assertFalse(repository.rows.stream().anyMatch(row -> EventType.CHOICE.code().equals(row.getEventType())),
+                "CHOICE 由停等落库按等待态单独写，这里不能先写成普通卡");
+        assertTrue(next > 2, "序号必须连续推进");
     }
 
     /**

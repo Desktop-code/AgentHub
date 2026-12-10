@@ -265,6 +265,14 @@ export interface AssistantBlock {
    */
   begin?: boolean
   /**
+   * 这条 route 块来自哪一条落库事件的主键（仅刷新回放写入，直播为空）。
+   *
+   * <p>回放里同一句机械交接可能来自两条不同事件（先交回一次、没过多久又交回一次）。
+   * 只按正文去重会把后一条当成重复帧吞掉，第二次上场的访次边界随之消失；
+   * 凭本字段才能区分「同一条事件被处理了两次」与「后来又出现一句同样的交接」。
+   */
+  sourceEventId?: number
+  /**
    * 该参与者是否已经结束：done / failed / aborted（SSE `participant` 终态帧写入）。
    *
    * <p>为什么挂在 route 块上：进行态是按参与者算的，而身份就写在这条块上。
@@ -298,6 +306,13 @@ export interface TrialChoiceView {
   reply?: string
   /** true 表示这条询问对应的方案运行正停在这位子专家处等用户 */
   waiting?: boolean
+  /**
+   * 这条选项落库后的 CHOICE 事件主键（直播「已答复」帧携带）。
+   *
+   * <p>同一轮可能有多张选项卡，只靠「哪位专家」无法定位被点的是哪一张；
+   * 前端用它精确收口。旧帧没有该字段，按位置兼容。
+   */
+  eventId?: number
 }
 
 /**

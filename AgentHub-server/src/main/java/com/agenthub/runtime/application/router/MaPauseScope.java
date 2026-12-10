@@ -114,4 +114,17 @@ public record MaPauseScope(Long maDefId, String schemeName, String template, int
                 state.getJudgeReasoning(), state.getDecisionBlock(), state.getMaPlanId(),
                 state.getMaPlanVersion());
     }
+
+    /**
+     * 动态加人后换计划版本：同一轮后续若再停等 / 续跑，计划卡必须落在新版本上。
+     *
+     * <p>只改版本号与 planId 的展示口径，方案 / 用户原文 / 已写键等边界全部沿用。
+     *
+     * @param nextVersion 新版本号（从 1 开始）
+     * @return 换版本后的停等边界
+     */
+    public MaPauseScope withPlanVersion(int nextVersion) {
+        return new MaPauseScope(maDefId, schemeName, template, depth, parentKey, userText, modelUser,
+                skipped, seedDone, writtenKeys, gateway, judgeReasoning, decisionBlock, planId, nextVersion);
+    }
 }
