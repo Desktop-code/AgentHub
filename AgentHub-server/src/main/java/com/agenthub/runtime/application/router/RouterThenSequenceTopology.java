@@ -24,6 +24,7 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
@@ -525,11 +526,43 @@ public final class RouterThenSequenceTopology {
                     sessionId, deadlineNanos, progress, trace, routeSpan);
         }
         // 成功与否由组装器看光标和闸门；这里只保证不再调终答模型
-        RoundPlanClosing.emit(roundPlan, schemeName, RoundPlanClosing.fromIntents(intents, outcomes), progress);
+        RoundPlanClosing.Document closing = RoundPlanClosing.emit(roundPlan, schemeName,
+                RoundPlanClosing.fromIntents(intents, outcomes), progress);
+        appendModelSummary(closing, parent, spec, runtime, userId, sessionId, deadlineNanos, progress);
         TrialTurn quiet = new TrialTurn();
         quiet.setAssistantSuppressed(true);
         quiet.setAssistantText("");
         return new AggregateOutcome(quiet, List.of(), null, -1);
+    }
+
+    /**
+     * 平台汇总之后补一次模型综述（仅方案开关打开且本轮真的出了收口时）。
+     *
+     * <p>调用顺序固定：{@link RoundPlanClosing#emit} 先形成平台收口，成功后再请求综述；
+     * 综述与这次调用自己的思考一起挂回同一张 {@code ma-close-} 卡，不另起成员卡。
+     * 成功时卡片顺序为「模型思考 → 综述正文 → 产物」，不再渲染平台拼接；
+     * 模型缺失 / 超时 / 空回复一律降级为平台拼接，不改变整轮已成功收口的结论，
+     * 也不重跑成员或挡产物。
+     *
+     * @param closing       刚出的平台收口；空表示本轮不允许收口
+     * @param parent        编排根；方案链路可空
+     * @param spec          方案执行来源；可空
+     * @param runtime       运行配置（读模型综述开关）
+     * @param userId        平台用户
+     * @param sessionId     会话
+     * @param deadlineNanos 父墙钟
+     * @param progress      直播出口
+     */
+    private void appendModelSummary(RoundPlanClosing.Document closing, AgentDef parent, MaRunSpec spec,
+                                    AgentRuntimeConfig runtime, long userId, long sessionId,
+                                    long deadlineNanos, TrialProgress progress) {
+        if (closing == null || runtime == null || !runtime.maModelSummaryOn()) {
+            return;
+        }
+        Optional<AnswerAggregator.RoundSummary> summary =
+                answers.summarizeRoundClosing(parent, spec, closing.bodyJson(), userId, sessionId, deadlineNanos);
+        summary.ifPresent(result -> RoundPlanClosing.attachModelSummary(
+                closing.planId(), result.text(), result.thinking(), progress));
     }
 
     /**

@@ -139,4 +139,12 @@ public class AgentRuntimeConfigReq {
      * 未带该字段的更新保留库内原值。
      */
     private Boolean maTimelyCorrection;
+
+    /**
+     * 业务方案是否打开模型综述：默认关闭，旧方案与未配置行行为不变。
+     * <p>只在「本轮计划」成功收口时读取：打开且综述成功时收口卡为模型思考、综述正文、产物，
+     * 不再展示按环节拼接的平台汇总；模型不可用时降级为平台拼接，产物仍在。
+     * 未开本轮计划的旧终答路径不读本字段。未带该字段的更新保留库内原值。
+     */
+    private Boolean maModelSummaryEnabled;
 }

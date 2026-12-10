@@ -90,4 +90,7 @@ public class AgentRuntimeConfigResp {
 
     /** 业务方案是否打开主及时纠错；旧方案 / 未配置恒为 false */
     private Boolean maTimelyCorrection;
+
+    /** 业务方案是否打开模型综述；旧方案 / 未配置恒为 false */
+    private Boolean maModelSummaryEnabled;
 }

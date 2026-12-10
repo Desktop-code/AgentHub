@@ -80,26 +80,42 @@
           </ol>
         </template>
         <!--
-          收口正文本地按结构渲染：真两路先出「线路 N」轻标题，再出该路成员行；
-          成员名加粗，后面的「：」与结论不加粗。旧扁平收口只有一段无标题的行，
-          名称同样按「名称：」前缀加粗，但绝不事后猜线路。
+          收口正文按两种形态渲染，共用同一张卡：
+          - 综述成功：只出模型写的综述正文，正文上方不画小标题；
+            平台按环节拼接的正文不再渲染；思考由卡片 steps 走上方同一套折叠，产物仍由 after-body 挂在最下。
+          - 开关关闭 / 模型不可用：仍按结构渲染平台拼接——真两路先出「线路 N」轻标题，
+            再出该路成员行；旧扁平收口只有一段无标题的行。成员名加粗，后面的「：」
+            与结论不加粗，绝不事后猜线路。
         -->
-        <template v-if="message.closingLanes?.length" #answer-body>
+        <template v-if="message.modelSummary || message.closingLanes?.length" #answer-body>
           <div class="ma-closing-body">
-            <section
-              v-for="(group, groupIndex) in message.closingLanes"
-              :key="`${message.key}:closing-lane:${groupIndex}`"
-              class="ma-closing-lane"
-            >
-              <!-- 与中栏线路块同一套轻样式：12px 次要色，不加角标、不加灰底 -->
-              <div v-if="group.label" class="ma-round-lane-head">{{ group.label }}</div>
-              <p
-                v-for="(line, lineIndex) in group.lines"
-                :key="`${message.key}:closing-line:${groupIndex}-${lineIndex}`"
-                class="ma-closing-line"
+            <template v-if="!message.modelSummary">
+              <section
+                v-for="(group, groupIndex) in message.closingLanes"
+                :key="`${message.key}:closing-lane:${groupIndex}`"
+                class="ma-closing-lane"
               >
-                <strong v-if="line.name" class="ma-closing-name">{{ line.name }}</strong>{{ line.rest }}
-              </p>
+                <!-- 与中栏线路块同一套轻样式：12px 次要色，不加角标、不加灰底 -->
+                <div v-if="group.label" class="ma-round-lane-head">{{ group.label }}</div>
+                <p
+                  v-for="(line, lineIndex) in group.lines"
+                  :key="`${message.key}:closing-line:${groupIndex}-${lineIndex}`"
+                  class="ma-closing-line"
+                >
+                  <strong v-if="line.name" class="ma-closing-name">{{ line.name }}</strong>{{ line.rest }}
+                </p>
+              </section>
+            </template>
+            <!--
+              模型综述成功时的正文：正文上方不再画「综述」小标题，思考折叠下面直接就是正文；
+              没开开关 / 模型不可用 / 历史轮次没有这一块，卡片回到平台拼接。
+            -->
+            <section
+              v-if="message.modelSummary"
+              :key="`${message.key}:closing-summary`"
+              class="ma-closing-summary"
+            >
+              <p class="ma-closing-summary-text">{{ message.modelSummary }}</p>
             </section>
           </div>
         </template>
@@ -141,7 +157,9 @@
  * - 每位成员自己的署名消息，复用 {@link WorkbenchActorCard} 的四块；
  * - 相邻成员之间由方案主署名的短交接；
  * - 选项与「您的选择」回执挂在询问者自己的卡里，不落到整轮最底部；
- * - 方案收口的结论和检查句（含完整原因）默认整句露在正文里，不再二次截断或折进展开控件；
+ * - 方案收口成功后两种形态共用一张卡：综述成功时是「模型思考 → 综述正文 → 产物」，
+ *   不再渲染按环节拼接的平台正文；开关关闭 / 模型不可用时保持平台拼接，结论与检查句
+ *   （含完整原因）整句露出，不二次截断；
  * - 收口下方用与成员卡相同的文件卡列出本轮产物，并标明谁产出，文件本身仍留在成员卡上。
  *
  * <p>不负责：投影（`maRoundConversation.ts`）、点选续跑（壳层 `onChoice`）、
@@ -418,6 +436,27 @@ function fileCardOf(file: MaRoundArtifact): TrialFileView {
 
 .ma-closing-name {
   font-weight: 650;
+}
+
+/*
+ * 模型综述：综述成功时它就是这张收口卡的正文，上方是思考折叠、下方是产物。
+ * 正文上方不出小标题；正文与成员行同字号、常规字重，避免看起来像另一张卡。
+ */
+.ma-closing-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.ma-closing-summary-text {
+  margin: 0;
+  color: #1f2937;
+  font-size: 14px;
+  line-height: 1.6;
+  white-space: normal;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 
 /* ===== 轻量进度行：一行，不套大卡片 ===== */

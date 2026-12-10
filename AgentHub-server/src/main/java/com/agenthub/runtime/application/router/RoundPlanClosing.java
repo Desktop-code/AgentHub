@@ -42,6 +42,10 @@ import java.util.Set;
  * 结构信息（各线路与其中成员的名称、结论）写进同一份 JSON，前端据此分组和加粗；
  * {@code text} 仍保留一份按新顺序排好的纯文本，供检索或旧读取路径使用。
  *
+ * <p>方案开关打开且综述成功时，{@link #attachModelSummary} 会把这次调用自己的思考
+ * 与综述正文补进同一份 JSON；前端据此把卡片改成「模型思考 → 综述正文 → 产物」，
+ * 不再渲染按环节拼接的平台正文。平台字段仍保留，模型不可用时原样降级。
+ *
  * <p>直播用现成的方案短交接身份再跟一条助手正文；落库由调用方把 {@link #drain()} 交给时间线。
  * 正文 JSON 与直播是同一份，刷新后投影只读这一份。
  */
@@ -230,6 +234,99 @@ public final class RoundPlanClosing {
         }
         push(progress, doc);
         return doc;
+    }
+
+    /**
+     * 给本请求已出的收口补上「模型思考 + 综述正文」。
+     *
+     * <p>调用时机必须是 {@link #emit} 之后：平台汇总先形成，再请求综述，两者都挂回
+     * 同一张卡（同一个 {@code ma-close-} 身份），不另起成员卡。
+     * 落库槽位里的文档同步替换成带 {@code modelThinking} / {@code modelSummary} 的 JSON，
+     * 刷新 / 回放读到的是同一份；直播再推一条完整收口 JSON，前端按同一计划取最后一张。
+     *
+     * <p>综述成功时前端不再渲染按环节拼接的平台正文，卡片顺序固定为
+     * 「模型思考 → 综述正文 → 产物」；平台正文仍留在 JSON 里，作为降级与旧数据的兜底。
+     * 综述为空 / 本请求没有这张收口时不改任何东西，返回 false（调用方保持平台拼接）。
+     *
+     * @param planId   本轮计划 id
+     * @param summary  综述正文；空则不补
+     * @param thinking 本次综述调用自己的思考；空则卡片不画思考折叠
+     * @param progress 直播出口；可空（单测 / 非直播）
+     * @return true 表示已补上并替换了待落库文档
+     */
+    public static boolean attachModelSummary(String planId, String summary, String thinking,
+                                             TrialProgress progress) {
+        String text = summary == null ? "" : summary.trim();
+        String thought = thinking == null ? "" : thinking.trim();
+        String id = planId == null ? "" : planId.trim();
+        List<Document> list = OPEN.get();
+        if (text.isEmpty() || id.isEmpty() || list == null || list.isEmpty()) {
+            return false;
+        }
+        for (int index = 0; index < list.size(); index++) {
+            Document doc = list.get(index);
+            if (doc == null || !id.equals(doc.planId())) {
+                continue;
+            }
+            String body = withModelSummary(doc.bodyJson(), text, thought);
+            Document updated = new Document(doc.planId(), doc.schemeName(), doc.depth(), doc.text(), body,
+                    doc.participantId(), doc.artifacts());
+            list.set(index, updated);
+            pushUpdate(progress, updated);
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * 在收口 JSON 上追加 {@code modelSummary} 与 {@code modelThinking}，其余字段原样保留。
+     *
+     * <p>平台拼接的 {@code text} / {@code lanes} / {@code artifacts} 不删：降级路径和旧读取
+     * 路径仍要用它们；「成功时不再展示平台拼接」由前端按 {@code modelSummary} 是否存在决定。
+     * 思考为空时不写该字段，前端因此不会出现空折叠。
+     *
+     * @param bodyJson 原收口 JSON
+     * @param summary  综述正文
+     * @param thinking 本次综述调用的思考；可空
+     * @return 新 JSON；原串不可解析时退回原串（宁可没有综述，也不破坏平台正文）
+     */
+    static String withModelSummary(String bodyJson, String summary, String thinking) {
+        try {
+            ObjectNode root = (ObjectNode) JSON.readTree(bodyJson);
+            if (root == null) {
+                return bodyJson;
+            }
+            root.put("modelSummary", summary);
+            if (thinking != null && !thinking.isBlank()) {
+                root.put("modelThinking", thinking);
+            }
+            return root.toString();
+        } catch (Exception ex) {
+            log.warn("收口 JSON 追加综述失败，保留平台汇总原样 type={}", ex.getClass().getSimpleName());
+            return bodyJson;
+        }
+    }
+
+    /**
+     * 同一张收口卡上的综述更新：只推正文，不重新 begin（避免「参与者 begin 撞车」告警）。
+     *
+     * <p>正文仍走当前归属；先显式声明归属，确保并行 / 续跑后这段附加文字不会落到别人卡上。
+     * 推送失败不回滚已经替换的待落库文档。
+     *
+     * @param progress 直播出口；可空
+     * @param doc      已带综述的收口
+     */
+    private static void pushUpdate(TrialProgress progress, Document doc) {
+        if (progress == null) {
+            return;
+        }
+        try {
+            progress.attributeParticipant(doc.participantId());
+            progress.assistant(doc.bodyJson());
+        } catch (RuntimeException ex) {
+            // 直播失败不推翻已成功的收口；刷新后仍从落库 JSON 读到综述
+            log.warn("方案收口综述直播推送失败 planId={} type={}", doc.planId(), ex.getClass().getSimpleName());
+        }
     }
 
     /**

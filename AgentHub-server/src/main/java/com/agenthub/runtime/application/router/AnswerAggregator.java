@@ -55,6 +55,36 @@ public class AnswerAggregator {
     /** 投票时给评委看的单个子终答长度硬顶：超过就截断，避免一次评选吃掉父墙钟 */
     private static final int VOTE_ANSWER_LIMIT = 3000;
 
+    /**
+     * 模型综述的墙钟硬顶：它是收口卡上的一段附加说明，不能让整轮在最后一步无限等待。
+     * 与主及时纠错同为 30 秒；父墙钟更短时取剩余时间。
+     */
+    private static final long ROUND_SUMMARY_TIMEOUT_CAP_MS = 30_000L;
+
+    /**
+     * 综述思考的展示硬顶：思考要落进收口 JSON、直播与回放共用，不能无限长。
+     * 超长按整字截断并补省略号，避免一次收口把事件正文撑大。
+     */
+    private static final int ROUND_SUMMARY_THINKING_LIMIT = 4_000;
+
+    /**
+     * 一次成功的模型综述：正文 + 这次调用自己的思考。
+     *
+     * <p>两者一起挂在同一张收口卡上：思考是本次综述调用的推理，不是成员的思考；
+     * 正文是模型写的那段综述。没有思考时 {@code thinking} 为空串，卡片不画空折叠行。
+     *
+     * @param text     综述正文
+     * @param thinking 本次综述调用的思考；可空
+     */
+    public record RoundSummary(String text, String thinking) {
+
+        /** 归一化：去首尾空白，空值统一成空串，避免下游对 null 分支。 */
+        public RoundSummary {
+            text = text == null ? "" : text.trim();
+            thinking = thinking == null ? "" : thinking.trim();
+        }
+    }
+
     /** 判路由 / 汇总 / 投票的模型来源解析 */
     private final TrialBindingLoader loader;
 
@@ -315,6 +345,95 @@ public class AnswerAggregator {
             return Optional.empty();
         }
         return loader.findRouterModel(parent.getId());
+    }
+
+    /**
+     * 本轮计划收口后的「模型综述」：平台汇总已经形成，再用方案主模型写一段短综述。
+     *
+     * <p>模型来源与主及时纠错同一套「方案主侧」解析（{@link #resolveRouterModel}），
+     * 不新增用途槽、不改模板。输入只来自收口 JSON 的结构化字段；
+     * 模型缺失、墙钟不足、超时、出站失败、空回复或不可解析一律返回空，
+     * 由调用方降级为平台拼接，绝不因此把整轮收口改成失败。
+     *
+     * <p>本次调用自己的思考与正文一起返回：它只展示在这张收口卡上，不会回流给模型，
+     * 也不是成员的思考。没有思考时 {@code thinking} 为空串。
+     *
+     * @param parent        编排根；方案链路为 null
+     * @param spec          方案执行来源；可空
+     * @param closingJson   平台收口 JSON（只读 lanes / text / artifacts）
+     * @param userId        平台用户
+     * @param sessionId     会话
+     * @param deadlineNanos 父墙钟截止
+     * @return 综述正文 + 本次调用的思考；任何不满足条件或失败时为空
+     */
+    public Optional<RoundSummary> summarizeRoundClosing(AgentDef parent, MaRunSpec spec, String closingJson,
+                                                        long userId, long sessionId, long deadlineNanos) {
+        if (closingJson == null || closingJson.isBlank()) {
+            return Optional.empty();
+        }
+        Optional<Long> model = resolveRouterModel(parent, spec);
+        if (model.isEmpty()) {
+            // 没有方案主模型就不生成综述：不借子 Agent 的模型，也不阻断已经成功的收口
+            log.info("模型综述跳过：方案未配置可用的判路由 / 汇总模型 maId={}",
+                    spec == null ? null : spec.maId());
+            return Optional.empty();
+        }
+        long remainingMs = (deadlineNanos - System.nanoTime()) / 1_000_000L;
+        if (remainingMs <= 1_000L) {
+            // 父墙钟已经不够一次综述：直接省略，不在这里制造超时
+            return Optional.empty();
+        }
+        String input = MaRoundSummaryTexts.summaryInput(closingJson);
+        if (input.isBlank()) {
+            // 收口 JSON 里没有可用的结构化字段（脏数据 / 旧格式）：宁可不综述，也不喂原始 JSON
+            log.info("模型综述跳过：收口 JSON 没有可用结构化字段 maId={}",
+                    spec == null ? null : spec.maId());
+            return Optional.empty();
+        }
+        long timeout = Math.min(remainingMs, ROUND_SUMMARY_TIMEOUT_CAP_MS);
+        // 综述只允许 1 次 LLM 调用、不挂工具：上限写死，避免被模型带进多轮
+        EffectiveLimits limits = new EffectiveLimits(timeout, 1, 10_000L, 0, 0, timeout, 1, 1, 4_000);
+        try {
+            /*
+             * 综述提示是平台手拼的固定契约，不走 SystemPromptAssembler：
+             * 出站前必须补上当前生效 L1，否则 Guard 会以「系统提示词未带平台前缀」拒绝，
+             * 模型一次都不会请求，最后只剩一张没有综述的平台汇总。
+             */
+            ReActTrialExecutor.StreamedAnswer reply = react.evaluateRoundSummary(
+                    MeterScope.console(parent == null ? null : parent.getId(), model.get(), sessionId, userId),
+                    react.systemPromptWithPrefix(MaRoundSummaryTexts.systemPrompt()),
+                    input, limits);
+            Optional<String> parsed = MaRoundSummaryTexts.parse(reply.text());
+            // 正文解析不出来就不挂：此时思考也不能单独出现，降级时整张卡回到平台拼接
+            return parsed.map(text -> new RoundSummary(text, thinkingOf(reply.thinking())));
+        } catch (TrialFailure ex) {
+            // 超时 / 出站失败不影响已成功的整轮：只降级为平台拼接
+            log.info("模型综述失败，降级为平台拼接 reason={}", ex.getMessage());
+            return Optional.empty();
+        } catch (RuntimeException ex) {
+            log.warn("模型综述异常，降级为平台拼接 type={}", ex.getClass().getSimpleName());
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * 收口卡要展示的综述思考：先脱敏再按硬顶截断。
+     *
+     * <p>脱敏与成员思考同一口径（{@link TrialTexts#redact}），避免 Key / Token 随收口 JSON
+     * 进直播或落库；截断保留完整字符，不切断 JSON 之外的展示文本。
+     *
+     * @param raw 模型思考原文；可空
+     * @return 可展示的思考；没有时为空串
+     */
+    private static String thinkingOf(String raw) {
+        String text = TrialTexts.redact(raw);
+        if (text.isEmpty()) {
+            return "";
+        }
+        if (text.length() <= ROUND_SUMMARY_THINKING_LIMIT) {
+            return text;
+        }
+        return text.substring(0, ROUND_SUMMARY_THINKING_LIMIT) + "…";
     }
 
     /**

@@ -327,6 +327,18 @@ public class AgentRuntimeConfig {
     private Boolean maTimelyCorrection;
 
     /**
+     * 业务方案是否打开「模型综述」。默认关闭；null / 旧方案未配置一律视为关闭。
+     *
+     * <p>只对本轮计划成功收口的那一张卡生效：关闭时行为与现网逐字一致，不发起综述调用；
+     * 打开且综述成功时，收口卡依次为模型思考、综述正文、产物，不再同时展示按环节拼接的
+     * 平台汇总；模型不可用（失败 / 超时 / 空回复）时降级为平台拼接，产物仍在，整轮仍算成功收口。
+     * 综述只读收口 JSON 里的结构化字段（成员展示名、结论句、检查句、线路标签、
+     * 产物文件名 / 大小 / 写出者），不读思考、工具轨迹、成员全文或原始对话。
+     * 未生成本轮计划的旧方案（CONCAT / SUMMARIZE / VOTE 终答）不读取本开关。
+     */
+    private Boolean maModelSummaryEnabled;
+
+    /**
      * 按运行模式给出默认配置。三种模式都返回完整对象，便于前端统一绑定。
      *
      * @param runMode REACT / ROUTER / PLAN_AND_EXECUTE
@@ -358,6 +370,8 @@ public class AgentRuntimeConfig {
         config.setMaRoundPlanEnabled(false);
         // 主及时纠错同样默认关闭：关闭时交接不调模型，偏离仍由检查角色与打回处理
         config.setMaTimelyCorrection(false);
+        // 模型综述默认关闭：关闭时收口只出平台拼接，不额外调模型
+        config.setMaModelSummaryEnabled(false);
         return config;
     }
 
@@ -403,7 +417,8 @@ public class AgentRuntimeConfig {
                         + "\"maxPlanSteps\":8,\"maxStepRetries\":0,"
                         + "\"maChildRunModesAllowed\":[\"REACT\"],"
                         + "\"maCriticMaxRounds\":1,\"maCriticAgentId\":null,"
-                        + "\"maRoundPlanEnabled\":false,\"maTimelyCorrection\":false}";
+                        + "\"maRoundPlanEnabled\":false,\"maTimelyCorrection\":false,"
+                        + "\"maModelSummaryEnabled\":false}";
             }
         }
     }
@@ -488,6 +503,15 @@ public class AgentRuntimeConfig {
      */
     public boolean maTimelyCorrectionOn() {
         return Boolean.TRUE.equals(maTimelyCorrection);
+    }
+
+    /**
+     * @return 是否打开「模型综述」；未配置 / null 按关闭处理，保证旧方案行为不变
+     * <p>只在本轮计划成功收口时读取：开启后综述成功时收口卡为模型思考、综述正文、产物；
+     * 模型不可用时降级为平台拼接。未开本轮计划的旧终答路径不读本开关。
+     */
+    public boolean maModelSummaryOn() {
+        return Boolean.TRUE.equals(maModelSummaryEnabled);
     }
 
     /**
@@ -931,6 +955,8 @@ public class AgentRuntimeConfig {
         out.setMaRoundPlanEnabled(Boolean.TRUE.equals(source.getMaRoundPlanEnabled()));
         // 主及时纠错：与本轮计划同一口径，只有显式 true 才生效
         out.setMaTimelyCorrection(Boolean.TRUE.equals(source.getMaTimelyCorrection()));
+        // 模型综述：同样只有显式 true 才生效，缺省 / 旧配置一律关闭
+        out.setMaModelSummaryEnabled(Boolean.TRUE.equals(source.getMaModelSummaryEnabled()));
         // 子运行模式：无论请求里给没给，都按白名单清洗并补 REACT；不存在「空集合」这种落库值
         out.setMaChildRunModesAllowed(new ArrayList<>(normalizeChildRunModes(source.getMaChildRunModesAllowed())));
         return out;

@@ -462,6 +462,34 @@ public class RouterTrialExecutor {
     }
 
     /**
+     * 串行方案续跑收口后的模型综述：与首跑同一套口径。
+     *
+     * <p>只有方案开关打开、且本轮真的出了平台收口时才请求一次；综述与这次调用自己的思考
+     * 一起挂回 {@code ma-close-} 同一张卡，顺序为「模型思考 → 综述正文 → 产物」。
+     * 失败 / 超时 / 空回复一律降级为平台拼接，产物仍在，不影响续跑已经成功收口的结论。
+     *
+     * @param closing       刚出的平台收口；空表示本轮不允许收口
+     * @param parent        编排根；方案链路可空
+     * @param spec          方案执行来源；可空
+     * @param runtime       运行配置（读模型综述开关）
+     * @param userId        平台用户
+     * @param sessionId     会话
+     * @param deadlineNanos 父墙钟
+     * @param progress      直播出口
+     */
+    private void appendRoundSummary(RoundPlanClosing.Document closing, AgentDef parent, MaRunSpec spec,
+                                    AgentRuntimeConfig runtime, long userId, long sessionId,
+                                    long deadlineNanos, TrialProgress progress) {
+        if (closing == null || runtime == null || !runtime.maModelSummaryOn()) {
+            return;
+        }
+        Optional<AnswerAggregator.RoundSummary> summary =
+                answers.summarizeRoundClosing(parent, spec, closing.bodyJson(), userId, sessionId, deadlineNanos);
+        summary.ifPresent(result -> RoundPlanClosing.attachModelSummary(
+                closing.planId(), result.text(), result.thinking(), progress));
+    }
+
+    /**
      * 串行方案停等后的续跑：从已落库计划的当前步继续，不判路由、不重写入口。
      *
      * <p>为什么单开一个入口而不是复用 {@link #execute}：续跑的输入不是「用户新问题」，
@@ -657,9 +685,10 @@ public class RouterTrialExecutor {
                     if (handOffToNext && paused != null) {
                         doneBefore.add(paused);
                     }
-                    RoundPlanClosing.emit(roundPlan, state.getSchemeName(),
+                    RoundPlanClosing.Document closing = RoundPlanClosing.emit(roundPlan, state.getSchemeName(),
                             RoundPlanClosing.fromResume(roundPlan.plan().members(), byKey, doneBefore, outcomes),
                             progress);
+                    appendRoundSummary(closing, parent, spec, runtime, userId, sessionId, deadlineNanos, progress);
                 }
             } else {
                 // 补课失败导致提前终止：span 必须记 ERROR，不能把没跑完的一轮标成成功

@@ -524,6 +524,10 @@ public class MaDefAppService {
             if (req.getMaTimelyCorrection() != null) {
                 config.setMaTimelyCorrection(req.getMaTimelyCorrection());
             }
+            // 模型综述：同样未带保留原值；与本轮计划 / 主及时纠错彼此独立
+            if (req.getMaModelSummaryEnabled() != null) {
+                config.setMaModelSummaryEnabled(req.getMaModelSummaryEnabled());
+            }
         }
         return config;
     }
@@ -946,6 +950,8 @@ public class MaDefAppService {
         resp.setMaRoundPlanEnabled(config.maRoundPlanOn());
         // 主及时纠错同样缺省按关闭回显，开关与计划彼此独立
         resp.setMaTimelyCorrection(config.maTimelyCorrectionOn());
+        // 模型综述：缺省按关闭回显；与主及时纠错 / 动态加人彼此独立
+        resp.setMaModelSummaryEnabled(config.maModelSummaryOn());
         return resp;
     }
 
