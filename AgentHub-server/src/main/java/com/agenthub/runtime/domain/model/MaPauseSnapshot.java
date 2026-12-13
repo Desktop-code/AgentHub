@@ -27,6 +27,13 @@ public class MaPauseSnapshot {
     private Long sessionId;
     /** 方案定义 id；旧 Agent 固定串行没有方案时为空 */
     private Long maDefId;
+    /**
+     * 停等时那条调用追踪的 traceId。
+     *
+     * <p>选项卡 / 输入框续跑仍是同一轮的继续，续跑要接回这条链路，不能在「调用追踪」里
+     * 另开一条新问题。为空（老等待行）时续跑按原口径新开，不报错。
+     */
+    private String traceId;
     /** 方案展示名（「方案结论：X」与停止文案用） */
     private String schemeName;
     /** 当前模板：FIXED_SEQUENCE / ROUTER_THEN_SEQUENCE；续跑只支持这两类串行 */
@@ -123,6 +130,16 @@ public class MaPauseSnapshot {
      * 落库时随 {@code decision_block} 的 JSON 信封保存，刷新 / 回放不丢。
      */
     private MaDynamicAddPending maDynamicAddPending;
+    /**
+     * 本次停等是否来自「到顶卡已用过」的收束。
+     *
+     * <p>只在内存里从执行侧传到拓扑落点：有值表示不能再推选择卡，拓扑先尝试动态补人，
+     * 补不了就按 {@link #gateConclusion} 结束本轮。不落等待表，用户刷新时看到的
+     * 要么是补人确认卡，要么是已经结束的失败轮，不会回到旧到顶卡。
+     */
+    private boolean gateCapConsumed;
+    /** 到顶卡用过后仍不通过时的收束说明；只用于失败收口，不再生成可点选项 */
+    private String gateConclusion;
 
     /** 防御性归一：null 列表 / 集合 → 空容器。反序列化与装配都走这里。 */
     public MaPauseSnapshot() {

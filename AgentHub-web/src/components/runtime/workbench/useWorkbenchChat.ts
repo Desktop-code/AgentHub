@@ -87,7 +87,7 @@ import {
   upsertStep,
   workflowStillWaitingForReply
 } from '@/components/runtime/trialMessages'
-import { mergeTurnsAfterRun } from '@/components/runtime/trialMerge'
+import { alignTurnsAfterRun, mergeTurnsAfterRun } from '@/components/runtime/trialMerge'
 import { routeWorkbenchAnswer } from '@/components/runtime/workbench/chat/workbenchAnswerText'
 import { forgetTrialSession, recallTrialSession, rememberTrialSession } from '@/components/runtime/trialResume'
 import {
@@ -1098,25 +1098,14 @@ export function useWorkbenchChat(pageActive: Ref<boolean>) {
        * 收尾对齐：本轮刚跑完时沿用本地轮次 key 与块 id（P0-C1）。
        * 整表替换会让每行的 v-for key 从 `wb-a-*` 变成 `e-*`，Vue 只能卸载整行重建，
        * 表现就是终答落地后「整块闪一下」。点历史会话时不合并（那是另一份时间线）。
+       *
+       * 回放里的用户提问比本地少（本地多一句在落库前失败、库里没有 USER 事件的提问）
+       * 同样在这里对齐，不再整份跳过：回放才是真源，刷新画不出来的本地气泡不保留，
+       * 块、先后、正文、归属都取回放；第一轮规划条与补人后的新规划同理。
+       * 这种局面下角色序列对不上，{@link alignTurnsAfterRun} 内部的合并会整表取回放。
        */
       const fresh = turnsFromEvents(events)
-      /*
-       * 回放里的提问条数少于本地这一轮已有的用户行：说明事件接口还读不到刚落库的这几句
-       * （会话刚建好、流才开头；或本轮刚收尾、事件落后一拍）。
-       * 此刻拿回放拍平会把问题气泡冲掉，表现就是只剩页头标题、中栏第一项直接是助手卡。
-       *
-       * 判定用 {@code mergeKeys}（本轮收尾对齐）而不是 {@code sending}：
-       * 收尾后输入已放开、sending 已翻假，但回放仍可能落后，用户气泡同样不能被拍平。
-       * 点历史会话（mergeKeys=false）仍按回放结果整表替换，不会串上一会话的内容。
-       */
-      const localAsks = turns.value.filter((turn) => turn.role === 'user').length
-      const replayAsks = fresh.filter((turn) => turn.role === 'user').length
-      const replayLostAsk = mergeKeys && localAsks > 0 && replayAsks < localAsks
-      if (replayLostAsk) {
-        sessionLoading.value = false
-        return
-      }
-      turns.value = mergeKeys ? mergeTurnsAfterRun(turns.value, fresh) : fresh
+      turns.value = alignTurnsAfterRun(turns.value, fresh, mergeKeys)
       clearSnapshot(id)
       dropLive(id)
       await restorePendingPlan(id, token)
@@ -1814,6 +1803,9 @@ export function useWorkbenchChat(pageActive: Ref<boolean>) {
           join: plan.join,
           // 直播帧也带依赖派工标记：缺了它计划卡与中栏会退回单列，刷新后才变成多路
           dependencyDispatch: plan.dependencyDispatch,
+          // 补人展示与回放同一份字段：丢了这两个，直播当下少「重排后的路线」且第一轮规划条混进新人
+          replannedRoute: plan.replannedRoute,
+          addedKeys: plan.addedKeys,
           cursor: plan.cursor
         })
         touchSnapshot()
@@ -2518,8 +2510,14 @@ export function useWorkbenchChat(pageActive: Ref<boolean>) {
     resumingId = id
     markTurnRunning(id, true)
     detached.value = !liveMode && !hasLiveStream(id)
-    resumeSignature = keepCurrent ? resumeSignatureOf(first, liveMode) : ''
-    if (!keepCurrent) {
+    /*
+     * 内存增量比刷新前快照新：必须首发用它。
+     * 快照可能停在推理 / 工具还没到达的那一拍，继续保留会让「已经出现过的过程」消失；
+     * 只在拿不到内存增量的纯落库回放里才保留快照，避免先闪一版不完整的历史。
+     */
+    const keepSnapshot = keepCurrent && !liveMode
+    resumeSignature = keepSnapshot ? resumeSignatureOf(first, liveMode) : ''
+    if (!keepSnapshot) {
       applyResumeEvents(id, first, liveMode)
     }
     scheduleResume(id, token, startTime)

@@ -288,3 +288,40 @@ test('F2 回归：单 Agent 一轮跑完 → 不续订', () => {
   assert.equal(hasOpenTurn(events), false)
   assert.equal(resumeTurnOpen(events), false)
 })
+
+test('P2：确认选项后只有落库回执（直播读不到）→ 刷新仍续订，直到终态落库', () => {
+  /*
+   * 多实例 / `/live-events` 失败时，刷新只拿得到落库事件，末尾是「您的选择」回执。
+   * 前面的等待 assistant 已把 hasOpenTurn 收口，旧判据会停在这里，页面再也等不到后面的过程。
+   * 锁：回执之后没有 assistant / error 收口时继续续订；终态落库后立即停止。
+   */
+  const replied = [
+    event(1, 'user', '做一局井字棋'),
+    event(2, 'assistant', '请选择回修方式'),
+    event(3, 'choice', JSON.stringify({
+      question: '已交回 2 次（上限 2 次）仍未通过，是否让检查再判一次？',
+      options: [],
+      reply: '让检查再判一次',
+      waiting: false,
+      eventId: 2
+    }))
+  ]
+  assert.equal(hasOpenTurn(replied), false, '前置：等待 assistant 已收口')
+  assert.equal(resumeTurnOpen(replied), true, '回执之后还要等后续过程 / 终态，不能停在回执')
+
+  const finished = [...replied, event(4, 'assistant', '复检通过：平局判定已补齐')]
+  assert.equal(resumeTurnOpen(finished), false, '终态落库后停止，与改前一致')
+})
+
+test('P2：未答复的等待卡不算回执，不靠这一条续订', () => {
+  const waiting = [
+    event(1, 'user', '做一局井字棋'),
+    event(2, 'assistant', '请选择回修方式'),
+    event(3, 'choice', JSON.stringify({
+      question: '是否让检查再判一次？',
+      options: [{ id: 'recheck', label: '让检查再判一次' }, { id: 'adjust', label: '我补充要求后再判' }],
+      waiting: true
+    }))
+  ]
+  assert.equal(resumeTurnOpen(waiting), false, '等待用户回复的卡仍按原口径处理')
+})

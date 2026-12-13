@@ -40,8 +40,22 @@ public class MeteredModelOpener {
      * @return 已套计量的模型
      */
     public Model open(MeterScope scope) {
+        return open(scope, false);
+    }
+
+    /**
+     * 打开模型并套上计量，同时指定本次是否要模型返回思考。
+     *
+     * <p>开关只对需要思考的非机械交接（方案主判定 / 规划 / 收口综述 / 生成终答）传 true；
+     * 其余调用走 {@link #open(MeterScope)}，出站与改前逐字一致。
+     *
+     * @param scope 本轮 Agent、模型和会话
+     * @param think 本次是否要求思考；灵积原生要靠它打开开关，ACL 桥接靠生成参数翻译
+     * @return 已套计量的模型
+     */
+    public Model open(MeterScope scope, boolean think) {
         try {
-            return new MeteringModel(models.open(scope.modelInstanceId()), meter, scope);
+            return new MeteringModel(models.open(scope.modelInstanceId(), think), meter, scope);
         } catch (RuntimeException ex) {
             // 模型客户端没建成：这一步在本轮里不会有 stream，必须自己补日志与步骤，
             // 否则「连通测 success、试跑失败」在控制台与追踪里都是空白

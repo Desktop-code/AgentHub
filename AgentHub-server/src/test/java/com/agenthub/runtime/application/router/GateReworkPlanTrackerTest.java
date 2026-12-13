@@ -109,6 +109,30 @@ class GateReworkPlanTrackerTest {
     }
 
     /**
+     * 到顶卡「再判一次」标记与回修计数同表落库，续跑后不会重新弹回已用过的卡。
+     */
+    @Test
+    void capRecheckFlagSurvivesPauseSnapshot() {
+        List<RoutedIntent> intents = roster();
+        SchemeRoundPlanTracker tracker = SchemeRoundPlanTracker.start(7L, 0, "", "turn-cap", intents,
+                SchemePlanRoster.gatesOf(intents), new Capture());
+        assertNotNull(tracker);
+        tracker.start();
+        tracker.markCapRecheck("game_experience_check");
+
+        Map<String, Integer> saved = tracker.reworkCounts();
+        assertEquals(1, saved.get(SchemeRoundPlanTracker.CAP_RECHECK_PREFIX + "game_experience_check"),
+                "标记并进同一份落库 map");
+
+        SchemeRoundPlanTracker resumed = SchemeRoundPlanTracker.resume(tracker.planId(), tracker.version(),
+                0, doneMembers(intents, 1), List.of(intents.get(1), intents.get(2)),
+                SchemePlanRoster.gatesOf(intents), new Capture());
+        assertNotNull(resumed);
+        resumed.restoreReworkCounts(saved);
+        assertTrue(resumed.capRechecked("game_experience_check"), "续跑恢复后仍认得这张到顶卡已用过");
+    }
+
+    /**
      * 计划卡不出现「待批准」：首版直接 EXECUTING。
      */
     @Test

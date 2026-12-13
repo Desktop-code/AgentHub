@@ -5,15 +5,18 @@ import com.agenthub.runtime.domain.service.FixedSequenceContext;
 import java.util.List;
 
 /**
- * 交回补课 / 复检的模型输入文案。所属域：runtime 的 application（MA 专用）。
+ * 交回修复 / 复检的模型输入文案。所属域：runtime 的 application（MA 专用）。
  *
  * <p>纯字符串拼装，不调模型、不改写检查或交付者已经写出的结论。
- * 「只补未满足条件」靠三件事落地：
+ * 「只修复未满足条件」靠三件事落地：
  * <ol>
  *   <li>把检查列出的未满足条件逐条原样给交付者；</li>
  *   <li>同时给出它上一轮自己的成文结论与产物路径，明确「已通过的部分不要重写」；</li>
- *   <li>复检时把交付者本轮的补课产出原样交给检查，要求只按原条件复核。</li>
+ *   <li>复检时把交付者本轮的修复产出原样交给检查，要求只按原条件复核。</li>
  * </ol>
+ *
+ * <p>用户可见口径统一为「修复」：喂给模型的输入也不能出现「补课」，
+ * 否则模型会把这个词照抄进交付物正文。
  *
  * <p>所有长正文沿用 {@link FixedSequenceContext} 的单步上限，避免一次次打回把上下文撑爆。
  */
@@ -28,7 +31,7 @@ public final class GateReworkTexts {
     }
 
     /**
-     * 交付者补课输入：任务 + 上一轮产出 + 检查列出的缺口。
+     * 交付者修复输入：任务 + 上一轮产出 + 检查列出的缺口。
      *
      * @param task               原始任务 / 本步子问
      * @param previousDeliverable 交付者上一轮的成文结论
@@ -41,26 +44,26 @@ public final class GateReworkTexts {
                                      List<String> unmet, List<String> artifacts) {
         StringBuilder text = new StringBuilder();
         text.append("本轮问题：\n").append(safe(task)).append("\n\n");
-        text.append("【本轮是检查未通过后的补课】\n");
+        text.append("【本轮是检查未通过后的修复】\n");
         text.append("检查角色「").append(safeLabel(gateLabel)).append("」只放行满足全部条件的交付。\n");
-        text.append("你上一轮已经写出的内容如下；已经满足的部分不要整份重写，只补下面的缺口。\n\n");
+        text.append("你上一轮已经写出的内容如下；已经满足的部分不要整份重写，只修复下面的缺口。\n\n");
         text.append("【你上一轮的成文结论】\n").append(clip(safe(previousDeliverable), DELIVERABLE_LIMIT)).append("\n\n");
         if (artifacts != null && !artifacts.isEmpty()) {
             text.append("【你上一轮的产物】\n").append(String.join("、", artifacts)).append("\n\n");
         }
         text.append("【检查列出的未满足条件】\n").append(unmetBlock(unmet)).append("\n\n");
-        text.append("请只针对上述未满足条件修改 / 补齐，保留已通过的部分；");
+        text.append("请只针对上述未满足条件修改 / 修复，保留已通过的部分；");
         text.append("不要向用户提问，也不要重新开头写一份完全不同的实现。直接交卷。");
         return text.toString();
     }
 
     /**
-     * 检查复检输入：上一轮判定 + 未满足条件 + 交付者本轮补课产出。
+     * 检查复检输入：上一轮判定 + 未满足条件 + 交付者本轮修复产出。
      *
      * @param task              原始任务 / 本步子问
      * @param previousGateText  检查上一轮的成文结论
      * @param unmet             上一轮列出的未满足条件
-     * @param deliverable       交付者本轮补课后的成文结论
+     * @param deliverable       交付者本轮修复后的成文结论
      * @param delivererLabel    交付者展示名
      * @param artifacts         交付者本轮写出的产物文件名
      * @return 非空输入文本
@@ -71,10 +74,10 @@ public final class GateReworkTexts {
         text.append("本轮问题：\n").append(safe(task)).append("\n\n");
         text.append("【复检】\n");
         text.append("你上一轮判定不通过。现在「").append(safeLabel(delivererLabel))
-                .append("」已按缺口补课，请只按下面这份条件复核，不要另立新标准。\n\n");
+                .append("」已按缺口修复，请只按下面这份条件复核，不要另立新标准。\n\n");
         text.append("【你上一轮的结论】\n").append(clip(safe(previousGateText), DELIVERABLE_LIMIT)).append("\n\n");
         text.append("【上一轮列出的未满足条件】\n").append(unmetBlock(unmet)).append("\n\n");
-        text.append("【").append(safeLabel(delivererLabel)).append("本轮的补课产出】\n")
+        text.append("【").append(safeLabel(delivererLabel)).append("本轮的修复产出】\n")
                 .append(clip(safe(deliverable), DELIVERABLE_LIMIT)).append("\n\n");
         if (artifacts != null && !artifacts.isEmpty()) {
             text.append("【本轮产物】\n").append(String.join("、", artifacts)).append("\n\n");
@@ -85,7 +88,7 @@ public final class GateReworkTexts {
     }
 
     /**
-     * 交回补课的机械短交接：方案主对这一句负责，不调模型、不改写检查结论。
+     * 交回修复的机械短交接：方案主对这一句负责，不调模型、不改写检查结论。
      *
      * @param delivererLabel 被交回的交付者展示名
      * @return 如「未通过检查，交回游戏实现」
@@ -107,7 +110,7 @@ public final class GateReworkTexts {
     /**
      * 缺结论停等后用户选「让检查重新检查」的机械短交接。
      *
-     * <p>不写「修复完成」：这一轮没有交付者补课，只是检查自己再跑一次。
+     * <p>不写「修复完成」：这一轮没有交付者修复，只是检查自己再跑一次。
      * 前端按「重新检查」认新访次，把上一张停等卡和这次结论卡分开。
      *
      * @param gateLabel 闸门角色展示名

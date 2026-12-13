@@ -107,6 +107,7 @@ public class MaRunWaitRepositoryImpl implements MaRunWaitRepository {
         MaPauseSnapshot state = new MaPauseSnapshot();
         state.setSessionId(entity.getSessionId());
         state.setMaDefId(entity.getMaDefId());
+        state.setTraceId(entity.getTraceId());
         state.setSchemeName(entity.getSchemeName());
         state.setTemplate(entity.getTemplate());
         state.setDepth(entity.getDepth() == null ? 0 : entity.getDepth());
@@ -174,6 +175,8 @@ public class MaRunWaitRepositoryImpl implements MaRunWaitRepository {
         MaRunWaitEntity entity = new MaRunWaitEntity();
         entity.setSessionId(state.getSessionId());
         entity.setMaDefId(state.getMaDefId());
+        // 停等那条 trace 跟着等待行一起留：续跑接回同一条链路，调用追踪里不出现第二条
+        entity.setTraceId(state.getTraceId());
         entity.setSchemeName(state.getSchemeName());
         entity.setTemplate(state.getTemplate());
         entity.setDepth(state.getDepth());

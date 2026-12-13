@@ -400,6 +400,15 @@ public class TrialLiveBuffer {
          */
         private String lastAttributedId = "";
         /**
+         * 最近一条**真正写进 events 的身份帧**对应的参与者。
+         *
+         * <p>为什么不能复用 {@link #lastAttributedId}：begin / end 会先把归属字段切到当前这位，
+         * 再触发 flush；此时末尾实际写的身份帧可能还是另一位。若按归属字段判断「已有同 id 帧」，
+         * 就会漏写归属帧，回放把这一位的思考 / 工具挂到上一位卡上——现象正是「直播有过程，
+         * 刷新回来过程没了」。flush / 归属切换补帧后都必须同步这个字段。
+         */
+        private String lastFramedId = "";
+        /**
          * 每条事件所属的参与者，与 {@link #events} 同下标。撤回时只删自己那一条，
          * 避免并行时从末尾误删另一路刚流出的正文。
          */
@@ -447,6 +456,20 @@ public class TrialLiveBuffer {
         private synchronized void markAttributed(String participantId) {
             if (participantId != null && !participantId.isBlank()) {
                 lastAttributedId = participantId;
+            }
+        }
+
+        /**
+         * 记下刚刚真正落进 events 的身份帧属于谁。
+         *
+         * <p>只由 begin / end 写帧之后、以及 flush 补归属帧之后调用；
+         * 不能和归属字段混用，否则 begin 自己触发的 flush 会把上一路正文挂到错误身份上。
+         *
+         * @param participantId 身份帧的参与者 id；空值忽略
+         */
+        private synchronized void markFramed(String participantId) {
+            if (participantId != null && !participantId.isBlank()) {
+                lastFramedId = participantId;
             }
         }
 
@@ -601,6 +624,42 @@ public class TrialLiveBuffer {
         }
 
         /**
+         * 追加一条明确属于某位参与者的事件（工具结果等）。
+         *
+         * <p>不能走共享归属字段：并行时另一路刚 begin 就会把共享值改走，
+         * 回放只能按末尾身份帧认人，工具胶囊就会挂到别人的卡上。
+         * 这里先 flush，再确保这位的身份帧就在这条事件前面。
+         *
+         * @param type          事件类型
+         * @param text          事件正文
+         * @param participantId 所属参与者；空串退回共享归属
+         */
+        private synchronized void appendOwned(EventType type, String text, String participantId) {
+            if (text == null || text.isBlank()) {
+                return;
+            }
+            appendOwned(type, TrialTexts.summary(text), text, participantId);
+        }
+
+        /**
+         * 追加一条明确属于某位参与者的事件（摘要与正文分开）。
+         *
+         * @param type          事件类型
+         * @param summary       摘要
+         * @param content       正文
+         * @param participantId 所属参与者；空串退回共享归属
+         */
+        private synchronized void appendOwned(EventType type, String summary, String content,
+                                              String participantId) {
+            flushPendingLocked();
+            String owner = participantId == null ? "" : participantId.trim();
+            if (!owner.isEmpty()) {
+                ensureAttributionLocked(owner);
+            }
+            appendInternal(type, summary, content, null, owner.isEmpty() ? lastAttributedId : owner);
+        }
+
+        /**
          * 真正写入一条事件；不再触发 flush，避免 flush 递归。
          *
          * @param owner 该事件所属参与者；空串表示无归属
@@ -714,7 +773,7 @@ public class TrialLiveBuffer {
          * @param participantId 正文所属参与者
          */
         private void ensureAttributionLocked(String participantId) {
-            if (participantId == null || participantId.isEmpty() || participantId.equals(lastAttributedId)) {
+            if (participantId == null || participantId.isEmpty() || participantId.equals(lastFramedId)) {
                 return;
             }
             ParticipantView who = participants.get(participantId);
@@ -726,6 +785,8 @@ public class TrialLiveBuffer {
                 return;
             }
             appendInternal(EventType.PARTICIPANT, TrialTexts.summary(who.name()), payload, null, participantId);
+            // 帧真的写进去了，才能把「末尾身份」切到这位；否则下一条正文仍会误判为已归属
+            lastFramedId = participantId;
             lastAttributedId = participantId;
         }
 
@@ -912,6 +973,8 @@ public class TrialLiveBuffer {
                 return;
             }
             turn.append(EventType.PARTICIPANT, TrialTexts.summary(participant.name()), payload, null);
+            // 身份帧真的落进事件列表后，才把「末尾身份」与线程归属都钉回这一位
+            turn.markFramed(participant.id());
             // flush 可能把上一路的正文先落地并改写归属；begin 写完后重新钉回这一位
             turn.markAttributed(participant.id());
         }
@@ -938,6 +1001,8 @@ public class TrialLiveBuffer {
                 return;
             }
             turn.append(EventType.PARTICIPANT, TrialTexts.summary(participant.name()), payload, null);
+            // 终态帧同样是「末尾身份」的依据：后续若还有这一位的正文，不必重复补归属帧
+            turn.markFramed(participant.id());
             turn.markAttributed(participant.id());
         }
 
@@ -968,7 +1033,9 @@ public class TrialLiveBuffer {
                 line = line + " · 失败";
             }
             String body = result == null || result.isBlank() ? line : line + "\n\n" + result;
-            turn.append(EventType.TOOL, TrialTexts.content(body, LIVE_TEXT_LIMIT), null);
+            // 工具结果必须跟着自己的参与者：并行时共享归属可能已被另一路 begin 改走，
+            // 回放只有末尾身份帧可认，走 appendOwned 才会在这条工具前补正确的归属帧
+            turn.appendOwned(EventType.TOOL, TrialTexts.content(body, LIVE_TEXT_LIMIT), currentOwner());
         }
 
         @Override

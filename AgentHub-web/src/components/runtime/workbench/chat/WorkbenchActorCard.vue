@@ -168,17 +168,19 @@
             可点选项：模型需要用户拍板时给的 chips（机器块已从正文里摘掉）。
             是否可点由壳层按整会话规则算好传入，本组件只回传被点的 option。
           -->
-          <ChoiceChips
-            v-if="card.choice && (card.choice.reply || card.choice.options.length)"
-            :extra-class="card.choice.reply ? 'wb-choice-replied' : ''"
-            :question="card.choice.question"
-            :options="card.choice.options"
-            :reply="card.choice.reply"
-            :waiting="card.choice.waiting && !card.choice.reply"
-            :disabled="!choiceEnabled"
-            @choose="emit('choose', $event, card.choice?.eventId)"
-            @other="emit('other')"
-          />
+          <template v-for="(choiceCard, choiceIndex) in choiceCards" :key="`choice-${choiceIndex}`">
+            <ChoiceChips
+              v-if="choiceCard.reply || (choiceCard.options?.length || 0) > 0"
+              :extra-class="choiceCard.reply ? 'wb-choice-replied' : ''"
+              :question="choiceCard.question"
+              :options="choiceCard.options"
+              :reply="choiceCard.reply"
+              :waiting="choiceCard.waiting && !choiceCard.reply"
+              :disabled="!choiceEnabled"
+              @choose="emit('choose', $event, choiceCard?.eventId)"
+              @other="emit('other')"
+            />
+          </template>
         </div>
         <!--
           这一步已经结束、但没有成文正文时，出处仍挂在原卡上。
@@ -339,13 +341,29 @@ const toolDetailOpen = reactive<Record<string, boolean>>({})
 /** 正文是否被用户展开：中间过程正文默认四行，点「展开全文」去掉限高 */
 const expanded = ref(false)
 /**
+ * 这张卡上要画的全部询问，按发生顺序。
+ *
+ * <p>同一访次里这位成员可能先问一次、得到内容后再问一次：两次都要留在卡上，
+ * 前面那张的「您的选择」回执不能被后一张顶掉。投影层把全部询问放进 card.choices；
+ * 单专家 / 入口直分只有一条 card.choice，这里统一成一张列表，渲染与点选共用同一条路径。
+ */
+const choiceCards = computed(() => {
+  const list = Array.isArray(props.card.choices) ? props.card.choices.filter((one) => !!one) : []
+  return list.length ? list : (props.card.choice ? [props.card.choice] : [])
+})
+/** 仍有一张询问在等用户点（决定正文按「询问中」还是「已收口」画） */
+const pendingChoice = computed(() => choiceCards.value.find(
+  (one) => (one.options?.length || 0) > 0 && !(one.reply || '').trim()
+))
+/**
  * 收口后结论一直留着，展开只在下面加正文。没有结论字段时 mode 恒为 body，单 Agent 仍走原来的正文。
  */
 const answerView = computed(() => memberAnswerView({
   answer: props.card.answer,
   conclusion: props.card.conclusion,
   pending: props.card.pending === true,
-  choice: props.card.choice,
+  // 「还在问人」按任意一张仍在等待的询问算：后一张已答复、前一张仍在等时不能当成收口
+  choice: pendingChoice.value || props.card.choice,
   expanded: expanded.value
 }))
 watch(
@@ -936,7 +954,7 @@ function bodyExpandActionOf() {
         answer: props.card.answer,
         conclusion: props.card.conclusion,
         pending: props.card.pending === true,
-        choice: props.card.choice,
+        choice: pendingChoice.value || props.card.choice,
         expanded: expanded.value
       })
     : null
@@ -983,7 +1001,7 @@ function actorHasBubble(): boolean {
     errors.length ||
     // 文件在框外单独一行，不因为有文件就再套一只空正文框
     // 只有一组可点选项、没有正文的块也是「本步结果」：不把它判成空壳，否则用户看不到按钮
-    (props.card.choice && props.card.choice.options.length)
+    choiceCards.value.some((one) => (one.options?.length || 0) > 0)
   )
 }
 

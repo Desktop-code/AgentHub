@@ -94,6 +94,38 @@ class PlanJsonTest {
     }
 
     /**
+     * 动态补人展示：重排路线与补人键随计划落库，回读后能画出规划条下面那一小行。
+     *
+     * <p>旧单 Agent 计划不写这两个字段，回放形状不变。
+     */
+    @Test
+    void replannedRouteAndAddedKeysRoundTripForDynamicAdd() {
+        MaRoundPlan plan = new MaRoundPlan("ma-10-0-root-12", 2,
+                List.of(new MaPlanMember("design", "游戏玩法设计", MaPlanMember.ROLE_WORK),
+                        new MaPlanMember("check", "游戏体验检查", MaPlanMember.ROLE_GATE),
+                        new MaPlanMember("implement", "游戏实现", MaPlanMember.ROLE_WORK)),
+                List.of(new MaPlanGate("check", "design", 2, MaPlanGate.ON_EXHAUST_STOP)),
+                MaPlanJoin.DEFAULT, null);
+        PlanView view = new PlanView("ma-10-0-root-12", PlanState.EXECUTING, List.of(), plan,
+                List.of(plan.members().get(0), plan.members().get(2), plan.members().get(1)),
+                List.of("implement"));
+
+        String payload = PlanJson.planPayload(view);
+        assertTrue(payload.contains("\"replannedRoute\""), payload);
+        assertTrue(payload.contains("\"addedKeys\":[\"implement\"]"), payload);
+        PlanView parsed = PlanJson.parsePlan(payload).orElseThrow();
+        assertEquals(List.of("design", "implement", "check"), parsed.replannedRoute().stream()
+                .map(MaPlanMember::key).toList(), "路线顺序要原样回读");
+        assertEquals("游戏实现", parsed.replannedRoute().get(1).title());
+        assertEquals(List.of("implement"), parsed.addedKeys());
+
+        PlanView plain = new PlanView("ma-10-0-root-13", PlanState.EXECUTING, List.of(), plan);
+        String plainPayload = PlanJson.planPayload(plain);
+        assertTrue(!plainPayload.contains("replannedRoute"), "未补人的计划不写路线字段");
+        assertTrue(!plainPayload.contains("addedKeys"), "未补人的计划不写补人键");
+    }
+
+    /**
      * 按依赖派工标记随计划卡落库：新计划回读仍是 true，旧计划 / 旧事件缺省 false。
      * 前端据此区分「画多路」与「按当时的一条队回放」。
      */

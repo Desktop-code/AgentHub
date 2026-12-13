@@ -162,7 +162,7 @@ final class TrialTimelineWriter {
     }
 
     /**
-     * 落一条方案主短交接：身份行 → 短句 → 判定思考。
+     * 落一条方案主短交接：身份行 → 短句（含判定依据）→ 判定思考。
      *
      * <p>只写这三样：不写路由卡、不写长审稿、不改写子 Agent 的正文。
      * 身份用与直播同一个参与者 id，刷新与直播投影读同一份块。
@@ -178,7 +178,8 @@ final class TrialTimelineWriter {
             return seq;
         }
         seq = appendParticipant(sessionId, seq, MaMainCorrection.noteParticipant(note), written);
-        written.add(writer.append(sessionId, seq++, EventType.ROUTE, note.line(), null, null));
+        // 严重偏离时短句后面带判定依据：与直播走同一段正文，刷新后依据仍在短句下面
+        written.add(writer.append(sessionId, seq++, EventType.ROUTE, note.displayLine(), null, null));
         if (note.reasoning() != null) {
             written.add(writer.append(sessionId, seq++, EventType.REASONING, note.reasoning(), null, null));
         }

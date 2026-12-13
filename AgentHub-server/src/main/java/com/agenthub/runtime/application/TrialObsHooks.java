@@ -43,6 +43,28 @@ public class TrialObsHooks {
     }
 
     /**
+     * 停等续跑：把停等时收口的那条 trace 重新打开并绑到当前线程。
+     *
+     * <p>选项卡点选 / 输入框回答询问仍是同一轮的继续，续跑的步骤要接在原来那条链路上，
+     * 不能在调用追踪里另开一条新问题。traceId 为空（老等待行）或行已不可续时返回 null，
+     * 由调用方按原口径新开一条，步骤不会丢。
+     *
+     * @param traceId 停等时记下的业务 traceId；可空
+     * @return 可继续开步的范围；不续跑时为 null
+     */
+    public ObsTraceScope resume(String traceId) {
+        if (traceId == null || traceId.isBlank()) {
+            return null;
+        }
+        return recorder.resumeConsole(traceId)
+                .map(scope -> {
+                    ObsTraceHolder.bind(scope);
+                    return scope;
+                })
+                .orElse(null);
+    }
+
+    /**
      * @param scope 本轮 trace，可空
      */
     public void finishOk(ObsTraceScope scope) {

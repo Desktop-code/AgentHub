@@ -41,6 +41,16 @@ public interface ObsTraceRepository {
                          Long operatorId, TraceFinishSummary summary);
 
     /**
+     * 把停等时已收口的 trace 重新置为 RUNNING，并清掉结束时间与耗时。
+     *
+     * <p>续跑仍是同一轮的继续：步骤要接在同一条 traceId 上，不能为续跑另开一条链路。
+     * 清 end_time / latency_ms 是为了最终收口时按完整跨度重算，不留下「已结束又续写」的矛盾行。
+     *
+     * @param traceId 业务 traceId
+     */
+    void reopen(String traceId);
+
+    /**
      * @param sessionId 试跑会话
      * @return 该会话下仍为 RUNNING 的 traceId
      */

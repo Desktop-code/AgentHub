@@ -4,9 +4,12 @@ import com.agenthub.runtime.domain.model.AgentChoice;
 import com.agenthub.runtime.domain.model.MaPlanMember;
 import com.agenthub.runtime.domain.model.MaRunSpec;
 
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
@@ -23,7 +26,7 @@ import java.util.Set;
  *       到顶后**先给用户一张确认卡**，确认前不改名单、不升版、不让新人上场；</li>
  *   <li>确认卡只问「要不要补这位」；同一位成员「再补一次」、闸门到顶「是否再判一次」
  *       仍走各自原卡片，不能借用本卡文案；</li>
- *   <li>只输出平台可校验的追加成员 JSON，不允许删改原有名单。</li>
+ *   <li>模型输出的是加人后的整份执行计划；平台只校验，不把新人接到原顺序末尾，也不自己重排。</li>
  * </ul>
  */
 final class MaDynamicAddTexts {
@@ -70,10 +73,10 @@ final class MaDynamicAddTexts {
     }
 
     /**
-     * 拼补人系统提示：在首次计划系统提示之后追加「只追加、不改已有名单」的覆盖契约。
+     * 拼补人系统提示：在首次计划系统提示之后，要求模型重新给出加人后的整份执行计划。
      *
-     * <p>首次提示里的「本轮最多 N 位成员」「整份重写」等口径被这里的最后一段覆盖，
-     * 模型只需输出追加成员；已有名单由平台保留，模型写不到。
+     * <p>要不要加人、加谁、加在哪一步都由模型思考后写进这份计划。平台只校验，
+     * 不把新人接到原顺序末尾，也不自己改 dependsOn。校验不通过时把原因交回模型重写。
      *
      * @param baseSystemPrompt 首次计划的系统提示（含候选目录与 Skill）
      * @param remaining        本次最多还能补几位
@@ -81,16 +84,22 @@ final class MaDynamicAddTexts {
      */
     static String systemPrompt(String baseSystemPrompt, int remaining) {
         StringBuilder prompt = new StringBuilder(baseSystemPrompt == null ? "" : baseSystemPrompt.trim());
-        prompt.append("\n\n【本步是动态补人，不是重排计划】\n");
-        prompt.append("本轮计划已执行到瓶颈：现有名单里没有能继续推进的人。现在只允许**追加**成员，")
-                .append("不能删、不能改、不能重排已有成员，也不能把已有成员写进输出。\n");
-        prompt.append("只能从【尚未上场的候选】里选；不要补检查 / 询问 / 委托目标角色，")
+        prompt.append("\n\n【本步是动态补人：重新给出加人后的整份执行计划】\n");
+        prompt.append("本轮计划已经执行到瓶颈。请思考要不要加人、加谁、加在哪一步，")
+                .append("并输出加人之后的整份计划，不要只输出新人。\n");
+        prompt.append("执行顺序只看 dependsOn。要把某人排在某一步之前，就让后面的人依赖他；")
+                .append("不要把数组末尾当成「等所有人做完再上场」。\n");
+        prompt.append("已有成员必须全部保留，而且彼此的相对顺序不要打乱；只能把新人插进依赖链。")
+                .append("不要删人，不要对调已有成员。\n");
+        prompt.append("新人只能从【尚未上场的候选】里选；不要新补检查 / 询问 / 委托目标，")
                 .append("这些必须在开跑计划里就排好。\n");
-        prompt.append("补进来的人只能依赖已经交卷的成员或更早补进来的成员，不要指向还没交卷的人。\n");
-        prompt.append("本次最多追加 ").append(Math.max(0, remaining)).append(" 位；没有合适的就输出空数组。\n");
+        prompt.append("方案里已配置的检查、验收、评审等闸门必须仍在计划里，")
+                .append("dependsOn 指向它所检查的那份交付，而且该交付必须出现在闸门前面。\n");
+        prompt.append("本次最多新增 ").append(Math.max(0, remaining))
+                .append(" 位。没有合适的人就原样输出当前计划，不要硬凑。\n");
         prompt.append("只输出一个 JSON 对象，不要解释：\n");
-        prompt.append("{\"members\":[{\"key\":\"候选 route_key\",\"task\":\"这一位要补上的那一句话\",")
-                .append("\"dependsOn\":[\"已交卷成员 key\"]}]}\n");
+        prompt.append("{\"members\":[{\"key\":\"候选 route_key\",\"task\":\"这一位本轮要做的一句话\",")
+                .append("\"dependsOn\":[\"前置成员 key\"]}]}\n");
         return prompt.toString();
     }
 
@@ -118,7 +127,7 @@ final class MaDynamicAddTexts {
         if (!why.isEmpty()) {
             payload.append("：").append(why);
         }
-        payload.append("\n\n【当前名单（已锁定，不能改）】\n");
+        payload.append("\n\n【当前计划（已有成员必须保留；可改 dependsOn，把新人插到他该在的依赖位置）】\n");
         if (members == null || members.isEmpty()) {
             payload.append("（暂无成员）\n");
         } else {
@@ -141,7 +150,7 @@ final class MaDynamicAddTexts {
                 payload.append(line).append('\n');
             }
         }
-        payload.append("\n请据此只输出要追加的成员。");
+        payload.append("\n请输出加人后的整份计划。没有合适的人就原样输出当前计划。");
         return payload.toString();
     }
 
@@ -180,19 +189,44 @@ final class MaDynamicAddTexts {
      * 这一版准备采用的名单（加人环节展示）：标出已完成、检查角色与准备补上的人。
      *
      * <p>它不是新人已经上场的成员卡：只随方案主的提议短句一起出现，确认后名单才真正升版；
-     * 顶部计划条仍停在第一版，不因为这次提议提前加上新人。
+     * 顶部规划条仍停在开跑那一版，不因为这次提议提前加上新人。
      *
-     * @param noteLine   方案主提议短句
-     * @param members    这一版完整成员（原名单 + 追加成员）
-     * @param addedKeys  本次准备追加的成员键
-     * @param doneKeys   已交卷成员键（小写无关）
-     * @param version    这一版版本号
+     * <p>名单顺序就是模型这次给出的执行计划。路线为空或与成员对不上时退回计划原顺序，
+     * 不在这里按文件能力或成员名字改顺序。
+     *
+     * @param noteLine       方案主提议短句
+     * @param members        这一版完整成员（原名单 + 追加成员，计划原顺序）
+     * @param replannedRoute 重排后的路线（展示顺序）；可空
+     * @param addedKeys      本次准备追加的成员键
+     * @param doneKeys       已交卷成员键（小写无关）
+     * @param version        这一版版本号
      * @return 可交给 Markdown 渲染的多行文本
      */
-    static String proposalText(String noteLine, List<MaPlanMember> members, List<String> addedKeys,
-                               Set<String> doneKeys, int version) {
+    static String proposalText(String noteLine, List<MaPlanMember> members, List<MaPlanMember> replannedRoute,
+                               List<String> addedKeys, Set<String> doneKeys, int version) {
         StringBuilder text = new StringBuilder(noteLine == null ? "" : noteLine.trim());
         text.append("\n\n**这一版准备采用的名单（第 ").append(Math.max(2, version)).append(" 版）**\n");
+        List<MaPlanMember> shown = new ArrayList<>();
+        if (members != null) {
+            for (MaPlanMember member : members) {
+                if (member != null) {
+                    shown.add(member);
+                }
+            }
+        }
+        /*
+         * 同一处名单与那一小行规划条同序：路线非空时按路线键重排；
+         * 路线缺人 / 多人 / 键重复时 orderByKeys 会整份退回计划原顺序，不漏人也不重复。
+         */
+        if (replannedRoute != null && !replannedRoute.isEmpty()) {
+            List<String> routeKeys = new ArrayList<>(replannedRoute.size());
+            for (MaPlanMember member : replannedRoute) {
+                if (member != null) {
+                    routeKeys.add(member.key());
+                }
+            }
+            shown = orderByKeys(shown, routeKeys);
+        }
         Set<String> added = new LinkedHashSet<>();
         if (addedKeys != null) {
             for (String key : addedKeys) {
@@ -201,37 +235,47 @@ final class MaDynamicAddTexts {
                 }
             }
         }
-        if (members != null) {
-            for (int i = 0; i < members.size(); i++) {
-                MaPlanMember member = members.get(i);
-                if (member == null) {
-                    continue;
-                }
-                String key = member.key() == null ? "" : member.key().trim();
-                boolean isAdded = added.contains(key.toLowerCase(Locale.ROOT));
-                boolean done = doneKeys != null && doneKeys.contains(key.toLowerCase(Locale.ROOT));
-                text.append(i + 1).append(". ");
-                // 准备补上的人加粗，一眼看出这一版与当前名单的差别
-                if (isAdded) {
-                    text.append("**");
-                }
-                text.append(member.title().isBlank() ? key : member.title());
-                if (MaPlanMember.ROLE_GATE.equals(member.role())) {
-                    text.append("（检查）");
-                }
-                if (isAdded) {
-                    text.append("（准备补上）**");
-                } else if (done) {
-                    text.append("（已完成）");
-                }
-                if (i < members.size() - 1) {
-                    text.append('\n');
-                }
+        for (int i = 0; i < shown.size(); i++) {
+            MaPlanMember member = shown.get(i);
+            String key = member.key() == null ? "" : member.key().trim();
+            boolean isAdded = added.contains(key.toLowerCase(Locale.ROOT));
+            boolean done = doneKeys != null && doneKeys.contains(key.toLowerCase(Locale.ROOT));
+            text.append(i + 1).append(". ");
+            // 准备补上的人加粗，一眼看出这一版与当前名单的差别
+            if (isAdded) {
+                text.append("**");
+            }
+            text.append(titleOf(member));
+            if (MaPlanMember.ROLE_GATE.equals(member.role())) {
+                text.append("（检查）");
+            }
+            if (isAdded) {
+                text.append("（准备补上）**");
+            } else if (done) {
+                text.append("（已完成）");
+            }
+            if (i < shown.size() - 1) {
+                text.append('\n');
             }
         }
         String value = text.toString().trim();
         return value.length() <= MAX_PROPOSAL_CHARS ? value
                 : value.substring(0, MAX_PROPOSAL_CHARS - 1) + "…";
+    }
+
+    /**
+     * 兼容入口：没有重排路线时按计划原顺序列名单。
+     *
+     * @param noteLine  方案主提议短句
+     * @param members   这一版完整成员
+     * @param addedKeys 本次准备追加的成员键
+     * @param doneKeys  已交卷成员键
+     * @param version   这一版版本号
+     * @return 可交给 Markdown 渲染的多行文本
+     */
+    static String proposalText(String noteLine, List<MaPlanMember> members, List<String> addedKeys,
+                               Set<String> doneKeys, int version) {
+        return proposalText(noteLine, members, List.of(), addedKeys, doneKeys, version);
     }
 
     /**
@@ -298,5 +342,66 @@ final class MaDynamicAddTexts {
             return value;
         }
         return value.substring(0, Math.max(0, limit - 1)) + "…";
+    }
+
+    /**
+     * 按路线键顺序重排名单。
+     *
+     * <p>路线与成员对不上（缺人 / 多人 / 键重复）时退回计划原顺序：展示宁可少一行路线，
+     * 也不能因为一份脏路线把哪位成员漏掉或画重。
+     *
+     * @param members 完整成员（计划原顺序）
+     * @param keys    路线键；可空
+     * @return 展示用成员顺序
+     */
+    private static List<MaPlanMember> orderByKeys(List<MaPlanMember> members, List<String> keys) {
+        List<MaPlanMember> original = new ArrayList<>();
+        if (members != null) {
+            for (MaPlanMember member : members) {
+                if (member != null) {
+                    original.add(member);
+                }
+            }
+        }
+        if (keys == null || keys.isEmpty() || keys.size() != original.size()) {
+            return original;
+        }
+        Map<String, MaPlanMember> byKey = new LinkedHashMap<>();
+        for (MaPlanMember member : original) {
+            String key = lower(member.key());
+            if (key.isEmpty() || byKey.containsKey(key)) {
+                // 空键 / 重复键无法唯一还原，整份退回原顺序
+                return original;
+            }
+            byKey.put(key, member);
+        }
+        List<MaPlanMember> reordered = new ArrayList<>(original.size());
+        for (String raw : keys) {
+            MaPlanMember member = byKey.remove(lower(raw));
+            if (member == null) {
+                return original;
+            }
+            reordered.add(member);
+        }
+        return byKey.isEmpty() ? reordered : original;
+    }
+
+    /**
+     * @param member 成员
+     * @return 展示名；缺失时用路由键
+     */
+    private static String titleOf(MaPlanMember member) {
+        if (member == null) {
+            return "";
+        }
+        return member.title().isBlank() ? member.key() : member.title();
+    }
+
+    /**
+     * @param text 原文本
+     * @return 去空白后的小写文本
+     */
+    private static String lower(String text) {
+        return text == null ? "" : text.trim().toLowerCase(Locale.ROOT);
     }
 }

@@ -43,9 +43,8 @@ import static org.mockito.Mockito.when;
 /**
  * 方案级「动态加人」的窄测。所属域：runtime（方案主补人）。
  *
- * <p>锁住四件事：缺字段 / 未触发时完全不补人；补人只追加、只来自本方案启用候选、
- * 同一 planId 版本 +1；非法名单被平台打回给方案主重写而不擅改名单；闸门补人后续跑
- * 必须先等新交付者交卷。
+ * <p>锁住：缺字段 / 未触发时不补人；模型给出整份计划，平台只校验、不重排、不接到末尾；
+ * 已有成员相对顺序不变，非法计划打回重写；确认前不改名单；确认后跳过已交卷步骤。
  */
 class MaDynamicAddTest {
 
@@ -99,13 +98,14 @@ class MaDynamicAddTest {
     }
 
     /**
-     * 触发成立且确有可用候选：只追加一位，planId 不变、版本 +1、原成员原样保留。
+     * 触发成立且模型给出整份新计划：新人插在模型选定的位置，planId 不变、版本 +1。
+     *
+     * <p>平台不把新人接到原顺序末尾。检查交回谁，跟着模型写的 dependsOn 走。
      */
     @Test
     void addsOneMemberKeepingPlanIdentity() {
         stubModel();
-        when(react.plan(any(), any(), anyString(), any(), any()))
-                .thenReturn("{\"members\":[{\"key\":\"qa2\",\"task\":\"补做兼容性验证\"}]}");
+        when(react.plan(any(), any(), anyString(), any(), any())).thenReturn(planInsertingQa2());
         MaPauseSnapshot pause = pause(MaDynamicAddTexts.TRIGGER_GATE_EXHAUSTED, "缺少兼容性验证",
                 List.of(member("impl", "实现", "已交卷")));
 
@@ -114,9 +114,12 @@ class MaDynamicAddTest {
                 .orElseThrow();
 
         assertEquals(List.of("qa2"), revision.addedKeys());
-        assertEquals(3, revision.members().size());
-        assertEquals(List.of("impl", "check"), revision.members().subList(0, 2).stream()
+        assertEquals(List.of("impl", "qa2", "check"), revision.members().stream()
                 .map(MaPlanMember::key).toList());
+        assertEquals(List.of("impl", "qa2", "check"), revision.replannedRoute().stream()
+                .map(MaPlanMember::key).toList());
+        assertEquals("qa2", revision.gates().get(0).reworkToKey());
+        assertEquals(1, revision.gates().get(0).maxRounds());
         // 同一 planId 版本 +1：计划卡原位升版，不另开时间线
         SchemeRoundPlanTracker tracker = tracker();
         String planId = tracker.planId();
@@ -125,8 +128,40 @@ class MaDynamicAddTest {
         assertEquals(2, version);
         assertEquals(3, tracker.plan().size());
         assertTrue(revision.noteLine().contains("第 2 版"), revision.noteLine());
-        // 闸门声明不因补人变化
-        assertEquals(1, revision.gates().size());
+    }
+
+    /**
+     * 模型原样交回当前计划、没有新人：按不补收口，不重试，也不改名单。
+     */
+    @Test
+    void skipsWhenModelKeepsCurrentPlan() {
+        stubModel();
+        when(react.plan(any(), any(), anyString(), any(), any())).thenReturn(currentPlan());
+        MaPauseSnapshot pause = pause(MaDynamicAddTexts.TRIGGER_GATE_EXHAUSTED, "缺少兼容性验证",
+                List.of(member("impl", "实现", "已交卷")));
+
+        assertTrue(add.attempt(pause, tracker(), spec(), runtime(), null, candidatesWithSpare(), roster(),
+                "做个井字棋", "上下文", 7L, 9L, deadline(), null, 5).isEmpty());
+        verify(react, times(1)).plan(any(), any(), anyString(), any(), any());
+    }
+
+    /**
+     * 确认后续跑：已交卷的步骤跳过，下一步从模型插进来的那位开始，检查仍排在后面。
+     */
+    @Test
+    void pendingAfterAddStartsAtInsertedMember() {
+        List<MaPlanMember> plan = List.of(
+                new MaPlanMember("impl", "游戏实现", MaPlanMember.ROLE_WORK, "实现游戏", List.of(), false),
+                new MaPlanMember("qa2", "兼容性验证", MaPlanMember.ROLE_WORK, "补做兼容性验证",
+                        List.of("impl"), false),
+                new MaPlanMember("check", "质量守门人", MaPlanMember.ROLE_GATE, "验收交付",
+                        List.of("qa2"), true));
+
+        List<MaPlanMember> pending = RouterThenSequenceTopology.pendingAfterAdd(plan, Set.of("impl"));
+
+        assertEquals(List.of("qa2", "check"), pending.stream().map(MaPlanMember::key).toList());
+        assertEquals(List.of("qa2"), RouterThenSequenceTopology.pendingAfterAdd(plan, Set.of("IMPL", "check"))
+                .stream().map(MaPlanMember::key).toList());
     }
 
     /**
@@ -136,7 +171,11 @@ class MaDynamicAddTest {
     void rejectsCandidateOutsideScheme() {
         stubModel();
         when(react.plan(any(), any(), anyString(), any(), any()))
-                .thenReturn("{\"members\":[{\"key\":\"ghost\",\"task\":\"方案外的人\"}]}");
+                .thenReturn("{\"members\":["
+                        + "{\"key\":\"impl\",\"task\":\"实现游戏\",\"dependsOn\":[]},"
+                        + "{\"key\":\"ghost\",\"task\":\"方案外的人\",\"dependsOn\":[\"impl\"]},"
+                        + "{\"key\":\"check\",\"task\":\"验收交付\",\"dependsOn\":[\"impl\"]}"
+                        + "]}");
         MaPauseSnapshot pause = pause(MaDynamicAddTexts.TRIGGER_GATE_EXHAUSTED, "缺少兼容性验证",
                 List.of(member("impl", "实现", "已交卷")));
 
@@ -145,7 +184,7 @@ class MaDynamicAddTest {
         ArgumentCaptor<String> payloads = ArgumentCaptor.forClass(String.class);
         verify(react, times(MaDynamicAddTexts.MAX_REVISIONS + 1))
                 .plan(any(), any(), payloads.capture(), any(), any());
-        assertTrue(payloads.getAllValues().get(1).contains("上一次补人不合法"),
+        assertTrue(payloads.getAllValues().get(1).contains("上一次计划不合法"),
                 payloads.getAllValues().get(1));
         assertTrue(payloads.getAllValues().get(1).contains("不在本轮启用候选内"),
                 payloads.getAllValues().get(1));
@@ -158,8 +197,12 @@ class MaDynamicAddTest {
     void rejectsMoreThanOneAddition() {
         stubModel();
         when(react.plan(any(), any(), anyString(), any(), any()))
-                .thenReturn("{\"members\":[{\"key\":\"qa2\",\"task\":\"补兼容\"},"
-                        + "{\"key\":\"perf\",\"task\":\"补性能\"}]}");
+                .thenReturn("{\"members\":["
+                        + "{\"key\":\"impl\",\"task\":\"实现游戏\",\"dependsOn\":[]},"
+                        + "{\"key\":\"qa2\",\"task\":\"补兼容\",\"dependsOn\":[\"impl\"]},"
+                        + "{\"key\":\"perf\",\"task\":\"补性能\",\"dependsOn\":[\"impl\"]},"
+                        + "{\"key\":\"check\",\"task\":\"验收交付\",\"dependsOn\":[\"qa2\"]}"
+                        + "]}");
         MaPauseSnapshot pause = pause(MaDynamicAddTexts.TRIGGER_GATE_EXHAUSTED, "缺少兼容性验证",
                 List.of(member("impl", "实现", "已交卷")));
 
@@ -168,19 +211,51 @@ class MaDynamicAddTest {
     }
 
     /**
-     * 追加成员不能等一个还没交卷的人：否则闸门等新交付者、新交付者又等闸门，续跑会死锁。
+     * 依赖指向更晚出现的成员：校验不通过，打回重写，平台不改顺序。
      */
     @Test
-    void rejectsDependencyOnMemberThatHasNotDelivered() {
+    void rejectsDependencyOnLaterMember() {
         stubModel();
         when(react.plan(any(), any(), anyString(), any(), any()))
-                .thenReturn("{\"members\":[{\"key\":\"qa2\",\"task\":\"补兼容\","
-                        + "\"dependsOn\":[\"perf\"]}]}");
+                .thenReturn("{\"members\":["
+                        + "{\"key\":\"impl\",\"task\":\"实现游戏\",\"dependsOn\":[]},"
+                        + "{\"key\":\"qa2\",\"task\":\"补兼容\",\"dependsOn\":[\"check\"]},"
+                        + "{\"key\":\"check\",\"task\":\"验收交付\",\"dependsOn\":[\"impl\"]}"
+                        + "]}");
         MaPauseSnapshot pause = pause(MaDynamicAddTexts.TRIGGER_GATE_EXHAUSTED, "缺少兼容性验证",
                 List.of(member("impl", "实现", "已交卷")));
 
         assertTrue(add.attempt(pause, tracker(), spec(), runtime(), null, candidatesWithSpare(), roster(),
                 "做个井字棋", "上下文", 7L, 9L, deadline(), null, 5).isEmpty());
+        ArgumentCaptor<String> payloads = ArgumentCaptor.forClass(String.class);
+        verify(react, times(MaDynamicAddTexts.MAX_REVISIONS + 1))
+                .plan(any(), any(), payloads.capture(), any(), any());
+        assertTrue(payloads.getAllValues().get(1).contains("必须指向计划中更早出现的成员"),
+                payloads.getAllValues().get(1));
+    }
+
+    /**
+     * 对调已有成员：校验不通过，打回重写，平台不把顺序改回去。
+     */
+    @Test
+    void rejectsShuffledOriginalOrder() {
+        stubModel();
+        when(react.plan(any(), any(), anyString(), any(), any()))
+                .thenReturn("{\"members\":["
+                        + "{\"key\":\"qa2\",\"task\":\"补兼容\",\"dependsOn\":[]},"
+                        + "{\"key\":\"check\",\"task\":\"验收交付\",\"dependsOn\":[\"qa2\"]},"
+                        + "{\"key\":\"impl\",\"task\":\"实现游戏\",\"dependsOn\":[]}"
+                        + "]}");
+        MaPauseSnapshot pause = pause(MaDynamicAddTexts.TRIGGER_GATE_EXHAUSTED, "缺少兼容性验证",
+                List.of(member("impl", "实现", "已交卷")));
+
+        assertTrue(add.attempt(pause, tracker(), spec(), runtime(), null, candidatesWithSpare(), roster(),
+                "做个井字棋", "上下文", 7L, 9L, deadline(), null, 5).isEmpty());
+        ArgumentCaptor<String> payloads = ArgumentCaptor.forClass(String.class);
+        verify(react, times(MaDynamicAddTexts.MAX_REVISIONS + 1))
+                .plan(any(), any(), payloads.capture(), any(), any());
+        assertTrue(payloads.getAllValues().get(1).contains("已有成员必须按原来的相对顺序保留"),
+                payloads.getAllValues().get(1));
     }
 
     /**
@@ -348,7 +423,9 @@ class MaDynamicAddTest {
 
         assertEquals(2, add.version());
         assertEquals(2, tracker.version());
-        assertEquals(3, tracker.plan().size());
+        assertEquals(List.of("impl", "qa2", "check"), tracker.plan().members().stream()
+                .map(MaPlanMember::key).toList());
+        assertEquals("qa2", tracker.plan().gates().get(0).reworkToKey());
         assertTrue(add.gateTrigger());
         assertEquals(List.of("qa2"), add.addedKeys());
         assertEquals(1, add.addedIntents().size());
@@ -473,17 +550,44 @@ class MaDynamicAddTest {
         MaDynamicAdd dynamicAdd = mock(MaDynamicAdd.class);
         MaPlanMember added = new MaPlanMember("qa2", "兼容性验证", MaPlanMember.ROLE_WORK,
                 "补做兼容性验证", List.of("impl"), false);
-        List<MaPlanMember> members = new java.util.ArrayList<>(tracker.plan().members());
+        List<MaPlanMember> current = tracker.plan().members();
+        List<MaPlanMember> members = new java.util.ArrayList<>();
+        members.add(current.get(0));
         members.add(added);
+        if (current.size() > 1) {
+            members.addAll(current.subList(1, current.size()));
+        }
+        List<MaPlanMember> plan = List.copyOf(members);
+        List<MaPlanGate> gates = List.of(new MaPlanGate("check", "qa2", 1, MaPlanGate.ON_EXHAUST_STOP));
         RoutedIntent intent = intent(candidate("qa2", 30, "兼容性验证", "补做兼容性验证", null));
         when(dynamicAdd.attempt(any(), any(), any(), any(), any(), anyList(), anyList(),
                 anyString(), anyString(), org.mockito.ArgumentMatchers.anyLong(),
                 org.mockito.ArgumentMatchers.anyLong(), org.mockito.ArgumentMatchers.anyLong(),
                 org.mockito.ArgumentMatchers.nullable(TrialProgress.class), anyInt()))
-                .thenReturn(Optional.of(new MaDynamicAdd.Revision(List.copyOf(members),
-                        tracker.plan().gates(), List.of(intent), List.of("qa2"),
-                        List.of("兼容性验证"), MaDynamicAddTexts.noteLine(List.of("兼容性验证"), 2), null)));
+                .thenReturn(Optional.of(new MaDynamicAdd.Revision(plan, gates, List.of(intent), List.of("qa2"),
+                        List.of("兼容性验证"), MaDynamicAddTexts.noteLine(List.of("兼容性验证"), 2), null, plan)));
         return dynamicAdd;
+    }
+
+    /**
+     * @return 模型把新人插在实现和检查之间的整份计划
+     */
+    private static String planInsertingQa2() {
+        return "{\"members\":["
+                + "{\"key\":\"impl\",\"task\":\"实现游戏\",\"dependsOn\":[]},"
+                + "{\"key\":\"qa2\",\"task\":\"补做兼容性验证\",\"dependsOn\":[\"impl\"]},"
+                + "{\"key\":\"check\",\"task\":\"验收交付\",\"dependsOn\":[\"qa2\"]}"
+                + "]}";
+    }
+
+    /**
+     * @return 与当前计划相同、没有新人的整份计划
+     */
+    private static String currentPlan() {
+        return "{\"members\":["
+                + "{\"key\":\"impl\",\"task\":\"实现游戏\",\"dependsOn\":[]},"
+                + "{\"key\":\"check\",\"task\":\"验收交付\",\"dependsOn\":[\"impl\"]}"
+                + "]}";
     }
 
     /**

@@ -10,6 +10,7 @@ import com.agenthub.runtime.application.router.RoutedIntent;
 import com.agenthub.runtime.domain.model.AgentChoice;
 import com.agenthub.runtime.domain.model.EventType;
 import com.agenthub.runtime.domain.model.GeneratedFile;
+import com.agenthub.runtime.domain.model.MaDynamicAddPending;
 import com.agenthub.runtime.domain.model.MaMainNote;
 import com.agenthub.runtime.domain.model.MaPauseMember;
 import com.agenthub.runtime.domain.model.MaPauseSnapshot;
@@ -51,6 +52,7 @@ class MaReplyResumerResumeIdentityTest {
 
     private MaReplyResumer resumer;
     private RouterTrialExecutor router;
+    private MaTrialSpecLoader specs;
     private RunSession session;
 
     @BeforeEach
@@ -71,7 +73,7 @@ class MaReplyResumerResumeIdentityTest {
         RunEventRepository events = mock(RunEventRepository.class);
         when(events.nextSeq(anyLong())).thenReturn(1);
         router = mock(RouterTrialExecutor.class);
-        MaTrialSpecLoader specs = mock(MaTrialSpecLoader.class);
+        specs = mock(MaTrialSpecLoader.class);
         when(specs.requireForWorkbench(anyLong())).thenReturn(null);
         AgentDefRepository agents = mock(AgentDefRepository.class);
         ReceptionSchemeResolver reception = mock(ReceptionSchemeResolver.class);
@@ -88,6 +90,98 @@ class MaReplyResumerResumeIdentityTest {
     @AfterEach
     void tearDown() {
         MaRoundOutcomeJournal.clear();
+    }
+
+    /**
+     * 回执写下之前就失败：仍先补一条「已答复」CHOICE，刷新后不能停在点不动的等待卡。
+     *
+     * <p>等待行已被 markDone 占掉；如果连回执都不写，库里最后一条仍是 waiting 的旧卡。
+     * 失败轮由调用方写 ERROR 收口，这里只锁入口先补回执、并把失败原因带回。
+     */
+    @Test
+    void failureBeforeReplyWritesRepliedReceiptAndClosesAsFailure() {
+        when(specs.requireForWorkbench(anyLong()))
+                .thenThrow(new IllegalStateException("方案已停用或删除"));
+
+        MaReplyResumer.Resumed resumed = resumer.resumeWaiting(session, askWaitingState(),
+                        "HTML/CSS/JavaScript 单页", null)
+                .orElseThrow();
+
+        assertTrue(resumed.failed(), "失败发生在回执前，仍要按失败轮收口");
+        RunEvent first = resumed.events().get(0);
+        assertEquals(EventType.CHOICE.code(), first.getEventType(), "先补已答复回执");
+        assertTrue(first.getContentText().contains("HTML/CSS/JavaScript 单页"),
+                "回执必须带用户这次真实选择：" + first.getContentText());
+        assertFalse(first.getContentText().contains("\"waiting\":true"),
+                "补写的回执不能仍是等待态");
+    }
+
+    /**
+     * 补人确认卡上点「不补」，而到顶卡还没被用户答过：把到顶卡原样交回。
+     *
+     * <p>补人提议可能直接顶替到顶卡，用户还没拿到最后一次选择机会；这时不能替用户
+     * 结束本轮，仍要让其在到顶卡上作一次选择。
+     */
+    @Test
+    void declineDynamicAddRestoresCapCardWhenCapNeverAnswered() {
+        MaPauseSnapshot state = capWaitingState(false);
+
+        MaReplyResumer.Resumed resumed = resumer.resumeWaiting(session, state, "不补", null)
+                .orElseThrow();
+
+        assertFalse(resumed.failed(), "到顶卡还没答过，不能直接结束本轮");
+        assertTrue(state.getChoice() != null && state.getChoice().find("recheck").isPresent(),
+                "应把到顶卡原样挂回：" + (state.getChoice() == null ? "null" : state.getChoice().options()));
+    }
+
+    /**
+     * 补人确认卡上点「不补」，且到顶卡已经用过：按当前结论结束，不再挂回第二张到顶卡。
+     */
+    @Test
+    void declineDynamicAddConcludesWhenCapAlreadyConsumed() {
+        MaPauseSnapshot state = capWaitingState(true);
+
+        MaReplyResumer.Resumed resumed = resumer.resumeWaiting(session, state, "不补", null)
+                .orElseThrow();
+
+        assertTrue(resumed.failed(), "到顶卡已用过且不补人，应按当前结论结束");
+        assertTrue(resumed.failure().contains("按当前结论结束"), resumed.failure());
+        assertTrue(state.getChoice() == null, "不能再留一张可点的到顶卡");
+        assertTrue(state.getMaDynamicAddPending() == null, "挂起的补人提议必须作废");
+    }
+
+    /**
+     * 造一个「补人确认卡等待回复」的快照；到顶卡作为原选择挂在提议里。
+     *
+     * @param capConsumed true 表示用户已经答过到顶卡
+     * @return 等待快照
+     */
+    private static MaPauseSnapshot capWaitingState(boolean capConsumed) {
+        AgentChoice cap = AgentChoice.of("已交回 2 次（上限 2 次）仍未通过，是否让检查再判一次？", List.of(
+                new AgentChoice.Option("recheck", "让检查再判一次"),
+                new AgentChoice.Option("adjust", "我补充要求后再判")));
+        MaPauseMember paused = new MaPauseMember();
+        paused.setRouteKey("game_experience_check");
+        paused.setStepKind("NORMAL");
+        MaPauseSnapshot state = new MaPauseSnapshot();
+        state.setMaDefId(9L);
+        state.setSchemeName("游戏研发团队");
+        state.setPausedMember(paused);
+        state.setPlanGates(List.of(new com.agenthub.runtime.domain.model.MaPlanGate(
+                "game_experience_check", "game_implement", 2,
+                com.agenthub.runtime.domain.model.MaPlanGate.ON_EXHAUST_STOP)));
+        state.setChoice(AgentChoice.of("现有名单补不上缺口，准备补上「文稿起草」。确认后计划升到第 2 版。", List.of(
+                new AgentChoice.Option("confirm_add", "补上并继续"),
+                new AgentChoice.Option("decline_add", "不补"))));
+        state.setMaDynamicAddPending(new MaDynamicAddPending("GATE_REWORK_EXHAUSTED", 2,
+                List.of(), List.of(), List.of("document_writer"), cap));
+        if (capConsumed) {
+            java.util.Map<String, Integer> counts = new java.util.LinkedHashMap<>();
+            counts.put(com.agenthub.runtime.application.router.SchemeRoundPlanTracker.CAP_RECHECK_PREFIX
+                    + "game_experience_check", 1);
+            state.setGateReworks(counts);
+        }
+        return state;
     }
 
     /**

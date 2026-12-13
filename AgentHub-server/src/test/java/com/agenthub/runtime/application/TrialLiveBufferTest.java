@@ -296,6 +296,76 @@ class TrialLiveBufferTest {
         assertThat(ParticipantJson.isBegin(snapshot.get(5).getContentText())).isTrue();
     }
 
+    /**
+     * 结束前一拍仍有思考：末尾身份帧必须是这位自己的，不能因为归属字段已切到他就漏写。
+     *
+     * <p>手测现象：游戏玩法设计直播时有思考，刷新中途回来过程没了，整轮结束回放又正常。
+     * 根因是 begin / end 先把共享归属切到当前成员，flush 看到「归属相同」就不补身份帧，
+     * 而末尾真正写下的身份帧还是上一位；回放只能把这段思考挂到上一位卡上。
+     */
+    @Test
+    void reasoningFlushedBeforeEndKeepsItsOwnAttributionFrame() {
+        TrialLiveBuffer buffer = new TrialLiveBuffer();
+        buffer.begin(20L, 1, "问");
+        TrialLiveBuffer.Recorder recorder = buffer.recorder(20L);
+        ParticipantView design = ParticipantView.agent(
+                "p-1-game_team-game_play_design", "游戏玩法设计", "game_play_design", 1);
+        ParticipantView implement = ParticipantView.agent(
+                "p-1-game_team-game_implement", "游戏实现", "game_implement", 1);
+        recorder.beginParticipant(design);
+        // 另一位先 begin：末尾真正写下的身份帧变成 implement
+        recorder.beginParticipant(implement);
+        // 设计这一路在 end 之前还有一段思考没落地
+        recorder.attributeParticipant(design.id());
+        recorder.reasoning("设计稿里先定验收项");
+        recorder.endParticipant(design, TrialProgress.PARTICIPANT_DONE, "");
+
+        List<EventResp> snapshot = buffer.snapshot(20L);
+        int reasoningAt = -1;
+        for (int i = 0; i < snapshot.size(); i++) {
+            if ("reasoning".equals(snapshot.get(i).getEventType())) {
+                reasoningAt = i;
+                break;
+            }
+        }
+        assertThat(reasoningAt).isGreaterThan(0);
+        EventResp before = snapshot.get(reasoningAt - 1);
+        assertThat(before.getEventType()).isEqualTo("participant");
+        assertThat(before.getContentText())
+                .contains("\"id\":\"p-1-game_team-game_play_design\"")
+                .contains("\"begin\":false");
+    }
+
+    /**
+     * 工具结果同样要带自己的身份帧：并行时共享归属可能已被另一路 begin 改走。
+     */
+    @Test
+    void toolKeepsItsOwnAttributionFrame() {
+        TrialLiveBuffer buffer = new TrialLiveBuffer();
+        buffer.begin(21L, 1, "问");
+        TrialLiveBuffer.Recorder recorder = buffer.recorder(21L);
+        ParticipantView design = ParticipantView.agent(
+                "p-1-game_team-game_play_design", "游戏玩法设计", "game_play_design", 1);
+        ParticipantView implement = ParticipantView.agent(
+                "p-1-game_team-game_implement", "游戏实现", "game_implement", 1);
+        recorder.beginParticipant(design);
+        recorder.beginParticipant(implement);
+        recorder.attributeParticipant(design.id());
+        recorder.tool("write_file", "{}", "写好了设计稿", true);
+
+        List<EventResp> snapshot = buffer.snapshot(21L);
+        EventResp tool = snapshot.stream()
+                .filter(item -> "tool".equals(item.getEventType()))
+                .findFirst()
+                .orElseThrow();
+        int toolAt = snapshot.indexOf(tool);
+        EventResp before = snapshot.get(toolAt - 1);
+        assertThat(before.getEventType()).isEqualTo("participant");
+        assertThat(before.getContentText())
+                .contains("\"id\":\"p-1-game_team-game_play_design\"")
+                .contains("\"begin\":false");
+    }
+
     @Test
     void participantEndKeepsFailureNote() {
         TrialLiveBuffer buffer = new TrialLiveBuffer();
@@ -313,5 +383,38 @@ class TrialLiveBufferTest {
                 .getContentText();
         // 失败说明随快照一起刷新可见：刷新后不应只看到一个还在转的空壳
         assertThat(end).contains("\"state\":\"failed\"").contains("撞限");
+    }
+
+    /**
+     * 同一张收口卡的综述更新：先撤旧的整份 JSON，再推新的，快照里只留一份合法 JSON。
+     *
+     * <p>不撤就会拼成 {@code {...}{...}}：刷新 / 续跑读到尾部不是合法 JSON，
+     * 综述正文与思考一起丢掉（手测现象正是「综述正文有、思考折叠没有」）。
+     */
+    @Test
+    void closingBodyReplacementLeavesSingleParsableJson() {
+        TrialLiveBuffer buffer = new TrialLiveBuffer();
+        buffer.begin(22L, 1, "问");
+        TrialLiveBuffer.Recorder recorder = buffer.recorder(22L);
+        ParticipantView closing = ParticipantView.schemeMain("ma-close-ma-1", "游戏研发团队", 0);
+        recorder.beginParticipant(closing);
+        String first = "{\"roundClosing\":true,\"planId\":\"ma-1\",\"text\":\"游戏实现：已写好\"}";
+        String updated = "{\"roundClosing\":true,\"planId\":\"ma-1\",\"text\":\"游戏实现：已写好\","
+                + "\"modelSummary\":\"本轮已交付实现。\",\"modelThinking\":\"先核对结论。\"}";
+        recorder.assistant(first);
+        // 与 RoundPlanClosing.pushUpdate 同一条顺序：声明归属 → 撤旧 → 推新
+        recorder.attributeParticipant(closing.id());
+        recorder.assistantRetracted(first);
+        recorder.assistant(updated);
+
+        List<EventResp> snapshot = buffer.snapshot(22L);
+        String body = snapshot.stream()
+                .filter(item -> "assistant".equals(item.getEventType()))
+                .map(EventResp::getContentText)
+                .reduce("", String::concat);
+        // 两段 JSON 拼在一起会解析失败；这里必须是单独一段、带综述与思考的收口
+        assertThat(body).isEqualTo(updated);
+        assertThat(body.startsWith("{")).isTrue();
+        assertThat(body.substring(1).contains("{\"roundClosing\"")).isFalse();
     }
 }

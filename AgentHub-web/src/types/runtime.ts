@@ -495,6 +495,20 @@ export interface TrialPlanMember {
   barrier?: boolean
 }
 
+/**
+ * 第一轮规划条的冻结快照：开场成员 + 确认补人那一刻的成员步骤状态。
+ *
+ * <p>由前端在计划帧到达时写入（{@code upsertPlan}）：名单取计划首帧，状态取成员表第一次
+ * 出现补上的人那一帧的 STEP 状态。之后补人 / 重排 / 继续执行都不再改写它，
+ * 方案头那条只读这份快照。只在内存里派生，不吃后端协议；刷新回放按同一串事件重算。
+ */
+export interface TrialPlanOpeningBar {
+  /** 开场成员：首帧名单与顺序，不含之后补上的人 */
+  members: TrialPlanMember[]
+  /** 成员 key → 确认补人那一刻的 STEP 状态；确认补人之前没有这一份 */
+  stepStates?: Record<string, string>
+}
+
 /** 闸门约定：本刀只落字段，回修执行器下一刀接。 */
 export interface TrialPlanGate {
   gateKey: string
@@ -545,6 +559,22 @@ export interface TrialPlanView {
    * 并行派工后光标只能代表最后开跑的一步，成员是否在跑要以这里为准。
    */
   stepStates?: Record<string, string>
+  /**
+   * 模型这次重新给出的执行计划（完整成员）；动态补人提议 / 确认时才有。
+   *
+   * <p>只挂在补人那句文字和它下面那一小行。顶部第一轮规划条不读这里。
+   * 缺省时不画第二行。
+   */
+  replannedRoute?: TrialPlanMember[]
+  /** 动态补上的成员 key：第一轮规划条据此把补上的人挡在外面 */
+  addedKeys?: string[]
+  /**
+   * 第一轮规划条的冻结快照：开场成员 + 确认补人那一刻的成员步骤状态。
+   *
+   * <p>确认补人之前没有这一份，规划条仍按开场计划自己的进度显示；
+   * 确认之后只读它，人数 / 顺序 / 序号 / 状态都不再跟着后面的执行改。
+   */
+  openingBar?: TrialPlanOpeningBar
   cursor?: TrialPlanCursor
 }
 

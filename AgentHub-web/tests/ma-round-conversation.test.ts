@@ -1041,6 +1041,137 @@ test('主及时纠错：判定思考挂在方案主短交接下，不建访次�
   assert.deepEqual(replay.progress, conversation.progress)
 })
 
+test('综述的思考与正文同源：有 modelThinking 就挂折叠，没有就不留空折叠', () => {
+  /*
+   * 收口 JSON 是同一张卡：平台汇总先出，综述随后更新同一份 JSON。
+   * 思考必须与综述同生同灭；旧回放把两个 JSON 首尾相接时，也要能从后一个对象补回思考。
+   */
+  const plan = threeMemberPlan()
+  const platform = JSON.stringify({
+    roundClosing: true,
+    planId: plan.planId,
+    text: '游戏玩法设计：已输出方案\n游戏实现：已完成页面',
+    lanes: [],
+    artifacts: []
+  })
+  const withThinking = JSON.stringify({
+    roundClosing: true,
+    planId: plan.planId,
+    text: '游戏玩法设计：已输出方案\n游戏实现：已完成页面',
+    lanes: [],
+    artifacts: [],
+    modelSummary: '本轮已完成井字棋页面，检查通过。',
+    modelThinking: '先核对成员结论，再写综述。'
+  })
+
+  const single = buildMaRoundConversation({
+    turn: assistantTurn(roundBlocks().concat([block({
+      kind: 'assistant',
+      text: withThinking,
+      participantId: `ma-close-${plan.planId}`,
+      participantName: '游戏研发团队'
+    })])),
+    plan
+  })
+  const closing = single?.messages.find((message) => message.card.kind === 'conclusion')
+  assert.ok(closing)
+  assert.equal(closing.modelSummary, '本轮已完成井字棋页面，检查通过。')
+  assert.ok(closing.card.steps.some((step) => step.type === 'reasoning'
+    && step.text.includes('先核对成员结论')), '综述思考要进同一张收口卡的折叠')
+
+  // 直播快照可能把平台 JSON 与综述 JSON 粘成一块：后一个对象的思考要补回来
+  const merged = buildMaRoundConversation({
+    turn: assistantTurn(roundBlocks().concat([block({
+      kind: 'assistant',
+      text: platform + withThinking,
+      participantId: `ma-close-${plan.planId}`,
+      participantName: '游戏研发团队'
+    })])),
+    plan
+  })
+  const mergedClosing = merged?.messages.find((message) => message.card.kind === 'conclusion')
+  assert.ok(mergedClosing)
+  assert.equal(mergedClosing.modelSummary, '本轮已完成井字棋页面，检查通过。')
+  assert.ok(mergedClosing.card.steps.some((step) => step.type === 'reasoning'
+    && step.text.includes('先核对成员结论')), '粘成一块的旧快照也不能丢综述思考')
+
+  // 模型这次没有返回思考：只留正文，不造 step、不画空折叠
+  const withoutThinking = buildMaRoundConversation({
+    turn: assistantTurn(roundBlocks().concat([block({
+      kind: 'assistant',
+      text: JSON.stringify({
+        roundClosing: true,
+        planId: plan.planId,
+        text: '',
+        lanes: [],
+        artifacts: [],
+        modelSummary: '本轮已完成。'
+      }),
+      participantId: `ma-close-${plan.planId}`,
+      participantName: '游戏研发团队'
+    })])),
+    plan
+  })
+  const plain = withoutThinking?.messages.find((message) => message.card.kind === 'conclusion')
+  assert.equal(plain?.card.steps.length, 0)
+})
+
+test('主及时纠错：严重偏离的判定依据直接显示在短句下面，思考仍进折叠', () => {
+  /*
+   * 后端把「存在严重偏离，交回 X」与判定原因放在同一段 route 正文里（空行分隔）。
+   * 短句仍用于落点与机械交接判定；原因只作为短句下面的一段文字展示，
+   * 判定思考仍由同一身份的 reasoning 块挂进「思考与工具执行过程」。
+   */
+  const plan = threeMemberPlan()
+  const id = 'p-0-root-main-game_play_design-1'
+  const reason = '交付物写成了俄罗斯方块，与用户要的井字棋不是同一件事。'
+  const blocks: AssistantBlock[] = [
+    block({ kind: 'route', text: '路由到 游戏研发团队', participantName: '游戏研发团队', participantKind: 'scheme' }),
+    block({ kind: 'route', text: '路由后串行 2/3 · 游戏玩法设计（game_play_design）', participantName: '游戏玩法设计' }),
+    block({ kind: 'assistant', text: '## 验收标准\n\n- 3×3 棋盘', participantName: '游戏玩法设计' }),
+    // 严重偏离：短句 + 空行 + 判定依据同一条 route；思考随后到达
+    block({
+      kind: 'route',
+      text: `存在严重偏离，交回游戏玩法设计\n\n${reason}`,
+      participantName: '游戏研发团队',
+      participantKind: 'scheme-main',
+      participantId: id
+    }),
+    block({
+      kind: 'reasoning',
+      text: '交付物主题完全跑偏，需要按原任务重写。',
+      participantName: '游戏研发团队',
+      participantKind: 'scheme-main',
+      participantId: id
+    })
+  ]
+
+  const conversation = buildMaRoundConversation({ turn: assistantTurn(blocks), plan })
+  assert.ok(conversation)
+  const handoff = conversation.messages.find((message) => message.kind === 'handoff'
+    && (message.card.answer || '').startsWith('存在严重偏离'))
+  assert.ok(handoff)
+  assert.equal(handoff.card.answer, `存在严重偏离，交回游戏玩法设计\n\n${reason}`,
+    '依据直接显示在短句下面，短句本身不被改写')
+  assert.ok(handoff.card.steps.some((step) => step.type === 'reasoning'
+    && step.text.includes('主题完全跑偏')), '判定思考仍挂在同一张卡的折叠里')
+
+  // 没有依据时只留短句，不补空段落
+  const withoutReason = buildMaRoundConversation({
+    turn: assistantTurn(blocks.slice(0, 3).concat([block({
+      kind: 'route',
+      text: '存在严重偏离，交回游戏玩法设计',
+      participantName: '游戏研发团队',
+      participantKind: 'scheme-main',
+      participantId: id
+    })])),
+    plan
+  })
+  const plain = withoutReason?.messages.find((message) => message.kind === 'handoff'
+    && (message.card.answer || '').startsWith('存在严重偏离'))
+  assert.equal(plain?.card.answer, '存在严重偏离，交回游戏玩法设计')
+})
+
 test('主及时纠错：交回短句后同一位成员再次上场，没有成员自己的上场行也另起一张卡', () => {
   /*
    * 手测现象：方案主说「存在严重偏离，交回 X」之后，X 的思考与正文仍并回上一张卡，
@@ -1464,6 +1595,88 @@ test('主及时纠错：计划帧丢了 dependsOn 时，晚到的「交给 X」�
     && (message.card.answer || '').includes('已完成，交给')), '同一处不能再补机械交接')
 })
 
+test('检查实际通过时，二次上场的机械短句不写「未通过」', () => {
+  /*
+   * 打回 / 复检的机械短句有时带着上一次检查的旧文案。若这一次检查正文是「通过」，
+   * 短句仍写「未通过检查，交回 X」就会同屏矛盾。短句以这一次检查的实际结论为准；
+   * 直播与回放读同一份块，改一处两边一致。
+   */
+  const plan = twoMemberPlan()
+  const turn = liveTurn()
+  appendRoute(turn, '路由到 游戏研发团队', 'p-scheme', '游戏研发团队', true, {
+    participantKind: 'scheme',
+    participantDepth: 0
+  })
+  appendRoute(turn, '本轮计划 1/2 · 游戏实现（game_implement）', 'p-impl', '游戏实现', true, {
+    participantKind: 'agent'
+  })
+  appendText(turn, 'assistant', '已写出可运行页面', 'p-impl', '游戏实现')
+  appendParticipantEnd(turn, { id: 'p-impl', name: '游戏实现', state: 'done', conclusion: '已写出可运行页面' })
+  appendRoute(turn, '本轮计划 2/2 · 质量守门人（game_check）', 'p-check', '质量守门人', true, {
+    participantKind: 'agent'
+  })
+  appendText(turn, 'assistant', '通过：规则齐全', 'p-check', '质量守门人')
+  appendParticipantEnd(turn, {
+    id: 'p-check',
+    name: '质量守门人',
+    state: 'done',
+    conclusion: '通过：规则齐全'
+  })
+  // 旧机械句仍写着未通过；这一次检查的实际结论是通过
+  appendRoute(turn, '未通过检查，交回游戏实现', 'p-impl-2', '游戏实现')
+  appendText(turn, 'assistant', '补了一处边界提示', 'p-impl-2', '游戏实现')
+
+  const conversation = buildMaRoundConversation({ turn, plan: { ...plan, state: 'DONE' } })
+  assert.ok(conversation)
+  const check = conversation.messages.find((message) => message.kind === 'member'
+    && message.title === '质量守门人')
+  assert.ok(check)
+  assert.match(check.card.answer, /通过/, '检查正文是通过')
+  const handoff = conversation.messages.find((message) => message.kind === 'handoff'
+    && (message.card.answer || '').includes('游戏实现')
+    && ((message.card.answer || '').includes('通过') || (message.card.answer || '').includes('未通过')))
+  assert.ok(handoff)
+  assert.equal(handoff.card.answer, '检查通过，交给游戏实现',
+    '短句按这一次检查的实际结论写，不能继续写未通过')
+})
+
+test('检查实际不通过时，二次上场的机械短句仍写「未通过检查」', () => {
+  const plan = twoMemberPlan()
+  const turn = liveTurn()
+  appendRoute(turn, '路由到 游戏研发团队', 'p-scheme', '游戏研发团队', true, {
+    participantKind: 'scheme',
+    participantDepth: 0
+  })
+  appendRoute(turn, '本轮计划 1/2 · 游戏实现（game_implement）', 'p-impl', '游戏实现', true, {
+    participantKind: 'agent'
+  })
+  appendText(turn, 'assistant', '第一版实现', 'p-impl', '游戏实现')
+  appendParticipantEnd(turn, { id: 'p-impl', name: '游戏实现', state: 'done', conclusion: '第一版实现' })
+  appendRoute(turn, '本轮计划 2/2 · 质量守门人（game_check）', 'p-check', '质量守门人', true, {
+    participantKind: 'agent'
+  })
+  appendText(turn, 'assistant', '不通过：缺平局判定', 'p-check', '质量守门人')
+  appendParticipantEnd(turn, {
+    id: 'p-check',
+    name: '质量守门人',
+    state: 'done',
+    conclusion: '不通过：缺平局判定'
+  })
+  appendRoute(turn, '未通过检查，交回游戏实现', 'p-impl-2', '游戏实现')
+  appendText(turn, 'assistant', '补上平局判定', 'p-impl-2', '游戏实现')
+
+  const conversation = buildMaRoundConversation({ turn, plan: { ...plan, state: 'DONE' } })
+  assert.ok(conversation)
+  const check = conversation.messages.find((message) => message.kind === 'member'
+    && message.title === '质量守门人')
+  assert.ok(check)
+  assert.match(check.card.answer, /不通过/, '检查正文是不通过')
+  const handoff = conversation.messages.find((message) => message.kind === 'handoff'
+    && (message.card.answer || '').includes('未通过检查'))
+  assert.ok(handoff, '不通过时短句仍写未通过检查')
+  assert.equal(handoff.card.answer, '未通过检查，交回游戏实现')
+})
+
 test('主及时纠错：交回短句与返工上场行同文时，短句仍夹在上一版与返工之间', () => {
   /*
    * 后端把「存在严重偏离，交回 X」同时当返工成员自己的路由行：直播里这两帧文案完全一样。
@@ -1515,6 +1728,40 @@ test('主及时纠错：交回短句与返工上场行同文时，短句仍夹�
     && message.card.answer === '存在严重偏离，交回游戏玩法设计').length, 1, '同一句判定只出一条')
   assert.ok(conversation.messages[noteAt].card.steps.some((step) => step.type === 'reasoning'
     && step.text.includes('分工重复')), '判定短句要认领自己的判定思考，不能只剩机械交回句')
+})
+
+test('主及时纠错：短句带判定依据时，打回兜底不重复写同一句', () => {
+  /*
+   * 手测现象：方案主短句「存在严重偏离，交回 X」下面已经带了判定依据，X 这次没再开口，
+   * 收尾的「打回句兜底」又按纯短句补了一条——同一句出现两次，第二张卡还没有思考。
+   * 锁：比较兜底文案时只取主短句，带依据的那条也算出现过；真正的第二次交回仍另出一条。
+   */
+  const plan = designThenImplementPlan()
+  const live = liveTurn()
+  appendRoute(live, '路由到 游戏研发团队', 'p-scheme', '游戏研发团队', true, {
+    participantKind: 'scheme',
+    participantDepth: 0
+  })
+  appendRoute(live, '本轮计划 1/2 · 游戏玩法设计（game_play_design）', 'p-design', '游戏玩法设计', true, {
+    participantKind: 'agent'
+  })
+  appendText(live, 'assistant', '第一版：写了别的模块', 'p-design', '游戏玩法设计')
+  const reason = '玩法范围与分工重复，需要交回重做。'
+  appendRoute(live, `存在严重偏离，交回游戏玩法设计\n\n${reason}`, 'p-main-1', '游戏研发团队', undefined, {
+    participantKind: 'scheme-main'
+  })
+  appendText(live, 'reasoning', reason, 'p-main-1', '游戏研发团队', undefined, {
+    participantKind: 'scheme-main'
+  })
+
+  const conversation = buildMaRoundConversation({ turn: live, plan })
+  assert.ok(conversation)
+  const notes = conversation.messages.filter((message) => message.kind === 'handoff'
+    && (message.card.answer || '').startsWith('存在严重偏离，交回游戏玩法设计'))
+  assert.equal(notes.length, 1, '同一句主短句只出现一次，打回兜底不能补第二条')
+  assert.equal((notes[0].card.answer || '').includes(reason), true, '保留短句下面的判定依据')
+  assert.ok(notes[0].card.steps.some((step) => step.type === 'reasoning' && step.text.includes('玩法范围')),
+    '这条短句自己的判定思考仍在')
 })
 
 test('主及时纠错：交回短句早于成员正文到达时，仍排在该成员交卷之后', () => {
@@ -1841,14 +2088,23 @@ test('刷新回放：同一句机械交接先后交回两次，后一次不能�
   assert.ok(conversation)
   const checks = conversation.messages.filter((message) => message.kind === 'member'
     && message.title === '游戏体验检查')
+  /*
+   * 检查先后上场四次：首次、第一次复检、方案主判定短句之后的那次复检、以及最后那次再复检。
+   *
+   * <p>第三条（判定短句之后紧跟的同文交接）以前被并进第二次复检那张旧卡：
+   * 回放给「机械交接行」继承了方案主身份，投影就把它当成方案主的又一句短句，
+   * 后面的正文自然回到上一张检查卡。补人之后的过程正是因为这一条并进了回执上面那张旧卡。
+   * 现在机械交接行不再继承方案主身份，四位各开一张卡，顺序与直播一致。
+   */
   assert.deepEqual(checks.map((message) => message.key),
-    ['ma-member:ma-plan-903:2', 'ma-member:ma-plan-903:2:v2', 'ma-member:ma-plan-903:2:v3'],
-    '检查先后上场三次，后两次交回各开一条新访次')
+    ['ma-member:ma-plan-903:2', 'ma-member:ma-plan-903:2:v2',
+      'ma-member:ma-plan-903:2:v3', 'ma-member:ma-plan-903:2:v4'],
+    '检查每次上场各开一条访次，后三次交回都不能并回旧卡')
   assert.equal(checks[1].choice?.question, undefined, '第二次上场的检查卡不挂最后那张到顶选项卡')
-  assert.equal(checks[2].choice?.question, '已交回 2 次（上限 2 次）仍未通过，是否让检查再判一次？',
+  assert.equal(checks[3].choice?.question, '已交回 2 次（上限 2 次）仍未通过，是否让检查再判一次？',
     '选项卡跟着最后一次上场的检查')
-  assert.equal(conversation.messages[conversation.messages.length - 1].key, checks[2].key,
-    '最后一条消息就是第 3 次上场的检查，选项卡跟着它')
+  assert.equal(conversation.messages[conversation.messages.length - 1].key, checks[3].key,
+    '最后一条消息就是最后一次上场的检查，选项卡跟着它')
 
   // 刷新回放再投影一次：同一批事件得到同一批消息 key，不因为重复投影多切访次
   const again = turnsFromEvents(events).find((turn) => turn.role === 'assistant')
@@ -1862,7 +2118,8 @@ test('刷新回放：同一句机械交接先后交回两次，后一次不能�
 test('直播与重复帧：没有事件主键时，同文机械交接仍按重复帧去重', () => {
   /*
    * 直播回调不传落库事件主键（sourceEventId 为空）：同一句交回被重连 / 重复推送两次，
-   * 必须仍只留一块。这刀只放宽「回放里两条不同事件」的同文交回，不能影响直播条数。
+   * 必须仍只留一块。直播只在「上一次交接点名的成员已经交过卷」时放宽（见下一条用例），
+   * 没有交卷记录的同文帧一律按重复帧吞掉。
    * 同一条事件（主键相同）重复处理两次，也仍按重复帧吞掉。
    */
   const handoffText = '修复完成，交给游戏体验检查复检'
@@ -1872,6 +2129,14 @@ test('直播与重复帧：没有事件主键时，同文机械交接仍按重�
   appendRoute(live, handoffText, 'p-check', '游戏体验检查', undefined, { participantKind: 'agent' })
   assert.equal(live.blocks.filter((block) => block.kind === 'route' && block.text === handoffText).length, 1,
     '直播同一个人重复推送同文交回：仍只留一块')
+
+  // 中间只夹了同一位的推理 / 工具（同一次上场的流式过程）：仍是重复帧，不能放大成第二次上场
+  const noisy = liveTurn()
+  appendRoute(noisy, handoffText, 'p-check', '游戏体验检查', undefined, { participantKind: 'agent' })
+  appendText(noisy, 'reasoning', '正在复核落子判定…', 'p-check', '游戏体验检查')
+  appendRoute(noisy, handoffText, 'p-check', '游戏体验检查', undefined, { participantKind: 'agent' })
+  assert.equal(noisy.blocks.filter((block) => block.kind === 'route' && block.text === handoffText).length, 1,
+    '同一次上场中间只有推理时，同文路由仍是重复帧')
 
   /*
    * 直播既有例外保持不变：上一条是方案主判定短句、这一条带了成员身份（会话 903 的形状）。
@@ -1896,6 +2161,197 @@ test('直播与重复帧：没有事件主键时，同文机械交接仍按重�
   appendRoute(plain, '无严重偏离，交给游戏体验检查', '', '', undefined, undefined, 9)
   assert.equal(plain.blocks.filter((block) => block.kind === 'route'
     && block.text === '无严重偏离，交给游戏体验检查').length, 1, '只放宽机械交接，其它同文路由继续去重')
+})
+
+/**
+ * 两位成员的本轮计划：实现 + 检查，检查承担闸门。
+ *
+ * @return 计划视图
+ */
+function checkReworkPlan(): TrialPlanView {
+  return {
+    planId: 'ma-plan-1250',
+    state: 'DONE',
+    version: 1,
+    summary: '计划共 2 步 · 已完成',
+    members: [
+      { key: 'game_implement', title: '游戏实现', role: 'WORK' },
+      { key: 'game_experience_check', title: '游戏体验检查', role: 'GATE' }
+    ],
+    steps: [
+      { seq: 1, title: '游戏实现', detail: '按所选语言写代码' },
+      { seq: 2, title: '游戏体验检查', detail: '验收交付' }
+    ],
+    cursor: { stepIndex: 2, currentKey: 'game_experience_check', round: 1, state: 'DONE' }
+  }
+}
+
+/**
+ * 记一条检查在直播里的成文结论。
+ *
+ * @param turn 助手轮
+ * @param text 检查这一版的成文结论
+ */
+function liveCheckAnswer(turn: ChatTurn, text: string) {
+  appendText(turn, 'assistant', text, 'p-check', '游戏体验检查')
+}
+
+test('直播：两次同文机械复检之间交过卷时，第二条必须留下并另开检查卡', () => {
+  /*
+   * 现象：第二次复检写的是同一句「修复完成，交给游戏体验检查复检」。落库是两条事件，
+   * 回放按主键各留一块；直播 / 内存快照没有主键，旧口径按正文去重把第二条吞掉，
+   * 检查只上场一次，也不出现第二张检查卡。
+   * 锁：上一条同文交接点名的成员已经交过卷，这一条就是又一次上场，必须留下；
+   * 中间只有推理 / 工具时仍按重复帧吞掉（上一条用例已锁）。
+   */
+  const handoff = '修复完成，交给游戏体验检查复检'
+  const live = liveTurn()
+  appendRoute(live, '路由到 游戏研发团队', 'p-scheme', '游戏研发团队', true, { participantKind: 'scheme' })
+  appendRoute(live, '本轮计划 2/2 · 游戏体验检查（game_experience_check）', 'p-check', '游戏体验检查', true, {
+    participantKind: 'agent'
+  })
+  liveCheckAnswer(live, '第一次复核：不通过，缺先后手条款')
+  // 第一次复检：上一条路由不是同一句，直接留下
+  appendRoute(live, handoff, 'p-check', '游戏体验检查', undefined, { participantKind: 'agent' })
+  liveCheckAnswer(live, '第二次复核：不通过，仍缺验收标准')
+  // 第二次同文复检：中间这位已经交过卷，必须留下，投影才会另开一张检查卡
+  appendRoute(live, handoff, 'p-check', '游戏体验检查', undefined, { participantKind: 'agent' })
+  liveCheckAnswer(live, '第三次复核：通过')
+
+  assert.equal(live.blocks.filter((block) => block.kind === 'route' && block.text === handoff).length, 2,
+    '两次复检的同文路由都要留在直播时间线上')
+
+  const conversation = buildMaRoundConversation({ turn: live, plan: checkReworkPlan() })
+  assert.ok(conversation)
+  const checks = conversation.messages.filter((message) => message.kind === 'member'
+    && message.title === '游戏体验检查')
+  assert.deepEqual(checks.map((message) => message.card.answer), [
+    '第一次复核：不通过，缺先后手条款',
+    '第二次复核：不通过，仍缺验收标准',
+    '第三次复核：通过'
+  ], '第二次同文复检另开一张检查卡，新结论不并回上一张')
+  assert.equal(conversation.messages[conversation.messages.length - 1].key, checks[checks.length - 1].key,
+    '最后一条消息是最后一次上场的检查')
+})
+
+test('刷新后续上的直播：已有路由带落库主键、新帧不带主键时，交过卷的同文复检仍要留下', () => {
+  /*
+   * 刷新后页面先用回放重建这一轮：已有路由块带数字主键，之后再到的直播帧不带主键。
+   * 旧口径两道例外都不成立（laterHandoff 要求两边都有主键且不同，liveReworkAgain 要求两边都没有），
+   * 第二次同文复检被当成重复帧吞掉；再刷新一次走纯回放，两条又都在，两边不一致。
+   * 锁：两边主键不成对时仍按「被点名成员是否已交卷」判断——交过卷就留下，
+   * 投影据此另开一次检查访次，与再刷新后的回放一致。
+   */
+  const plan = checkReworkPlan()
+  const handoff = '修复完成，交给游戏体验检查复检'
+  const events: TrialEvent[] = [
+    { id: 1, sessionId: 9, seq: 1, eventType: 'plan', contentText: JSON.stringify(plan), summary: plan.summary },
+    {
+      id: 2,
+      sessionId: 9,
+      seq: 2,
+      eventType: 'participant',
+      contentText: JSON.stringify({
+        id: 'p-check', name: '游戏体验检查', kind: 'agent', routeKey: 'game_experience_check', depth: 1, begin: true
+      })
+    },
+    { id: 3, sessionId: 9, seq: 3, eventType: 'assistant', contentText: '第一次复核：不通过，缺先后手条款' },
+    // 第一次复检：已落库，回放块带数字主键
+    { id: 4, sessionId: 9, seq: 4, eventType: 'route', contentText: handoff },
+    { id: 5, sessionId: 9, seq: 5, eventType: 'assistant', contentText: '第二次复核：不通过，仍缺验收标准' }
+  ]
+  const turn = turnsFromEvents(events).find((item) => item.role === 'assistant')
+  assert.ok(turn)
+  assert.equal(turn.blocks.filter((block) => block.kind === 'route' && block.text === handoff).length, 1,
+    '回放重建时只有一条已落库的同文复检')
+
+  // 刷新后直播续上：同文复检没有落库主键，但被点名成员在已有路由之后已经交过卷
+  appendRoute(turn, handoff, 'p-check', '游戏体验检查', undefined, { participantKind: 'agent' })
+  assert.equal(turn.blocks.filter((block) => block.kind === 'route' && block.text === handoff).length, 2,
+    '混合情况下交过卷的同文复检必须留下')
+  liveCheckAnswer(turn, '第三次复核：通过')
+
+  const conversation = buildMaRoundConversation({ turn, plan })
+  assert.ok(conversation)
+  const checks = conversation.messages.filter((message) => message.kind === 'member'
+    && message.title === '游戏体验检查')
+  assert.deepEqual(checks.map((message) => message.card.answer), [
+    '第一次复核：不通过，缺先后手条款',
+    '第二次复核：不通过，仍缺验收标准',
+    '第三次复核：通过'
+  ], '留下的第二条按新访次投影，检查卡不会并回旧卡')
+  assert.equal(conversation.messages[conversation.messages.length - 1].key, checks[checks.length - 1].key,
+    '最后一条消息是最后一次上场的检查')
+})
+
+test('刷新后续上的直播：混合情况但被点名成员还没交卷时，同文重复帧仍吞掉', () => {
+  /*
+   * 与上一条同形，只是回放停在交接句上：上一条路由之后没有这位成员的正文。
+   * 说明这一条直播帧仍是同一句被重复推送（刷新后重连补发），不能放大成又一次检查上场。
+   */
+  const plan = checkReworkPlan()
+  const handoff = '修复完成，交给游戏体验检查复检'
+  const events: TrialEvent[] = [
+    { id: 1, sessionId: 9, seq: 1, eventType: 'plan', contentText: JSON.stringify(plan), summary: plan.summary },
+    {
+      id: 2,
+      sessionId: 9,
+      seq: 2,
+      eventType: 'participant',
+      contentText: JSON.stringify({
+        id: 'p-check', name: '游戏体验检查', kind: 'agent', routeKey: 'game_experience_check', depth: 1, begin: true
+      })
+    },
+    { id: 3, sessionId: 9, seq: 3, eventType: 'assistant', contentText: '第一次复核：不通过，缺先后手条款' },
+    { id: 4, sessionId: 9, seq: 4, eventType: 'route', contentText: handoff }
+  ]
+  const turn = turnsFromEvents(events).find((item) => item.role === 'assistant')
+  assert.ok(turn)
+
+  appendRoute(turn, handoff, 'p-check', '游戏体验检查', undefined, { participantKind: 'agent' })
+  assert.equal(turn.blocks.filter((block) => block.kind === 'route' && block.text === handoff).length, 1,
+    '被点名成员还没交卷，混合情况下的同文帧仍是重复推送')
+})
+
+test('内存快照：同文复检的两条路由都要留下，刷新后与直播一致', () => {
+  /*
+   * 跑到一半刷新读的是内存快照：事件没有落库主键（id 为空），必须和直播走同一套判断，
+   * 不能因为进了 turnsFromEvents 又把第二条同文复检按重复帧吞掉。
+   */
+  const handoff = '修复完成，交给游戏体验检查复检'
+  const plan = checkReworkPlan()
+  const snapshot = [
+    { id: null, sessionId: 9, seq: 1, eventType: 'plan', contentText: JSON.stringify(plan), summary: plan.summary },
+    {
+      id: null,
+      sessionId: 9,
+      seq: 2,
+      eventType: 'participant',
+      contentText: JSON.stringify({
+        id: 'p-check', name: '游戏体验检查', kind: 'agent', routeKey: 'game_experience_check', depth: 1, begin: true
+      })
+    },
+    { id: null, sessionId: 9, seq: 3, eventType: 'assistant', contentText: '第一次复核：不通过，缺先后手条款' },
+    { id: null, sessionId: 9, seq: 4, eventType: 'route', contentText: handoff },
+    { id: null, sessionId: 9, seq: 5, eventType: 'assistant', contentText: '第二次复核：不通过，仍缺验收标准' },
+    { id: null, sessionId: 9, seq: 6, eventType: 'route', contentText: handoff },
+    { id: null, sessionId: 9, seq: 7, eventType: 'assistant', contentText: '第三次复核：通过' }
+  ] as unknown as TrialEvent[]
+
+  const turn = turnsFromEvents(snapshot).find((item) => item.role === 'assistant')
+  assert.ok(turn)
+  assert.equal(turn.blocks.filter((block) => block.kind === 'route' && block.text === handoff).length, 2,
+    '内存快照里的两条同文复检都要留下')
+
+  const conversation = buildMaRoundConversation({ turn, plan })
+  assert.ok(conversation)
+  const checks = conversation.messages.filter((message) => message.kind === 'member'
+    && message.title === '游戏体验检查')
+  assert.deepEqual(checks.map((message) => message.card.answer), [
+    '第一次复核：不通过，缺先后手条款',
+    '第二次复核：不通过，仍缺验收标准',
+    '第三次复核：通过'
+  ], '刷新读快照时第二次复检同样另开检查卡')
 })
 
 test('主及时纠错关闭：中栏只留机械交接，不出判定短句，也不出派工进度句', () => {
@@ -2734,6 +3190,69 @@ test('动态补人：确认卡挂在方案主提议短句下，名单标出准�
     '顶部名单仍是第一版，不因为这次提议提前加上新人')
 })
 
+test('动态补人：重排路线小行挂在提议短句上，不挂开场方案头', () => {
+  /*
+   * 补人提议到达时，重排后的顺序只跟着那句「准备补上…」走：
+   * 开场方案头仍只有第一轮规划条；提议短句自己那一小行按后端路线顺序画。
+   */
+  const plan = twoMemberPlan({
+    replannedRoute: [
+      { key: 'game_implement', title: '游戏实现', role: 'WORK' },
+      { key: 'game_writer', title: '文稿起草', role: 'WORK' },
+      { key: 'game_check', title: '质量守门人', role: 'GATE' }
+    ],
+    addedKeys: ['game_writer']
+  })
+  const noteId = 'ma-9-1-game_team-2-add-propose-2'
+  const blocks: AssistantBlock[] = [
+    block({ kind: 'route', text: '路由到 游戏研发团队', participantName: '游戏研发团队', participantKind: 'scheme' }),
+    block({ kind: 'route', text: '路由后串行 1/2 · 游戏实现（game_implement）', participantName: '游戏实现' }),
+    block({ kind: 'assistant', text: '已交付第一版井字棋', participantName: '游戏实现' }),
+    block({ kind: 'route', text: '路由后串行 2/2 · 质量守门人（game_check）', participantName: '质量守门人' }),
+    block({ kind: 'assistant', text: '规则文本截断，不通过', participantName: '质量守门人' }),
+    block({
+      kind: 'route',
+      text: '现有名单补不上缺口，准备补上「文稿起草」。确认后计划升到第 2 版。\n\n'
+        + '**这一版准备采用的名单（第 2 版）**\n'
+        + '1. 游戏实现（已完成）\n2. **文稿起草（准备补上）**\n3. 质量守门人（检查）',
+      participantName: '游戏研发团队',
+      participantKind: 'scheme-main',
+      participantId: noteId
+    }),
+    block({
+      kind: 'choice',
+      text: '',
+      participantName: '游戏研发团队',
+      participantKind: 'scheme-main',
+      participantId: noteId,
+      choice: {
+        question: '是否补上「文稿起草」并继续？',
+        options: [
+          { id: 'dynamic_add', label: '补上「文稿起草」并继续' },
+          { id: 'dynamic_skip', label: '不补' }
+        ],
+        reply: '',
+        waiting: true,
+        eventId: 501
+      }
+    })
+  ]
+
+  const conversation = buildMaRoundConversation({ turn: assistantTurn(blocks), plan })
+  assert.ok(conversation)
+  const head = conversation.messages.find((message) => message.head === true)
+  assert.ok(head)
+  assert.equal(head.replannedProgress, undefined, '开场方案头不挂第二条规划条')
+  const note = conversation.messages.find((message) => message.card.answer.includes('这一版准备采用的名单'))
+  assert.ok(note, '提议短句仍在')
+  assert.deepEqual(note.replannedProgress?.map((step) => step.title),
+    ['游戏实现', '文稿起草', '质量守门人'], '重排路线挂在提议短句处，写文件的成员排在检查前面')
+  assert.equal(conversation.messages.filter((message) => (message.replannedProgress?.length || 0) > 0).length, 1,
+    '重排路线只在提议短句那一处出现一次')
+  assert.deepEqual(conversation.progress.map((step) => step.title), ['游戏实现', '质量守门人'],
+    '第一轮规划条仍只读开跑成员')
+})
+
 test('动态补人：确认后回执留在同一条短句上，名单标成已补上', () => {
   const plan = twoMemberPlan()
   const noteId = 'p-0-root-main-check-ready-add-propose-2'
@@ -2773,6 +3292,94 @@ test('动态补人：确认后回执留在同一条短句上，名单标成已�
   assert.ok(note.card.answer.includes('（已补上）'), '确认后名单标成已补上')
   assert.ok(!note.card.answer.includes('（准备补上）'))
   assert.equal(note.choice?.reply, '补上「兼容性验证」并继续', '回执留在同一条短句上')
+})
+
+test('确认补人之后不再按新计划依赖拼机械交接，真正的判定和复检句仍在', () => {
+  /*
+   * 回执已经说明下一位。新计划里文稿的前驱在补人之前就交付了，
+   * 投影不能再补「前驱已完成，交给文稿」。后面方案主自己写下的交接，
+   * 以及修复完成后的复检句，仍留在它们发生的那一拍。
+   */
+  const plan: TrialPlanView = {
+    planId: 'ma-plan-add-resume',
+    state: 'DONE',
+    version: 2,
+    summary: '计划共 3 步 · 已完成',
+    dependencyDispatch: true,
+    addedKeys: ['copy_draft'],
+    members: [
+      { key: 'play_design', title: '游戏玩法设计', role: 'WORK', dependsOn: [] },
+      { key: 'copy_draft', title: '文稿起草', role: 'WORK', dependsOn: ['play_design'] },
+      { key: 'play_check', title: '游戏体验检查', role: 'GATE', dependsOn: ['copy_draft'] }
+    ],
+    steps: [
+      { seq: 1, title: '游戏玩法设计', detail: '输出玩法' },
+      { seq: 2, title: '文稿起草', detail: '起草说明' },
+      { seq: 3, title: '游戏体验检查', detail: '验收' }
+    ],
+    stepStates: { play_design: 'DONE', copy_draft: 'DONE', play_check: 'DONE' },
+    cursor: { stepIndex: 3, currentKey: 'play_check', round: 1, state: 'DONE' }
+  }
+  const noteId = 'ma-plan-add-resume-add-propose-2'
+  const blocks: AssistantBlock[] = [
+    block({ kind: 'route', text: '路由到 测试方案', participantName: '测试方案', participantKind: 'scheme' }),
+    block({ kind: 'route', text: '本轮计划 1/3 · 游戏玩法设计（play_design）', participantName: '游戏玩法设计' }),
+    block({ kind: 'assistant', text: '玩法方案：3×3 棋盘', participantName: '游戏玩法设计' }),
+    block({
+      kind: 'route',
+      text: '现有名单补不上缺口，准备补上「文稿起草」。\n\n1. 游戏玩法设计（准备补上）',
+      participantName: '测试方案',
+      participantKind: 'scheme-main',
+      participantId: noteId
+    }),
+    block({
+      kind: 'choice',
+      text: '',
+      participantName: '测试方案',
+      participantKind: 'scheme-main',
+      participantId: noteId,
+      choice: {
+        question: '是否补上「文稿起草」并继续？',
+        options: [],
+        reply: '补上「文稿起草」并继续',
+        waiting: false,
+        eventId: 880
+      }
+    }),
+    block({ kind: 'route', text: '动态补人 2/3 · 文稿起草（copy_draft）', participantName: '文稿起草' }),
+    block({ kind: 'assistant', text: '已写入规则说明', participantName: '文稿起草' }),
+    block({
+      kind: 'route',
+      text: '无严重偏离，交给游戏体验检查',
+      participantName: '测试方案',
+      participantKind: 'scheme-main',
+      participantId: 'p-main-judge'
+    }),
+    block({ kind: 'route', text: '本轮计划 3/3 · 游戏体验检查（play_check）', participantName: '游戏体验检查' }),
+    block({ kind: 'assistant', text: '不通过：九项都未满足', participantName: '游戏体验检查' }),
+    block({ kind: 'route', text: '未通过检查，交回文稿起草' }),
+    block({ kind: 'assistant', text: '已按九项改完', participantName: '文稿起草' }),
+    block({ kind: 'route', text: '修复完成，交给游戏体验检查复检' }),
+    block({ kind: 'assistant', text: '通过：九项都已补齐', participantName: '游戏体验检查' })
+  ]
+  const conversation = buildMaRoundConversation({ turn: assistantTurn(blocks), plan })
+  assert.ok(conversation)
+  const answers = conversation.messages.map((message) => message.card.answer)
+  const noteAt = answers.findIndex((text) => text.includes('（已补上）'))
+  const draftAt = answers.indexOf('已写入规则说明')
+  const judgeAt = answers.indexOf('无严重偏离，交给游戏体验检查')
+  const failAt = answers.indexOf('不通过：九项都未满足')
+  const backAt = answers.indexOf('未通过检查，交回文稿起草')
+  const fixedAt = answers.indexOf('已按九项改完')
+  const recheckAt = answers.indexOf('修复完成，交给游戏体验检查复检')
+  const passAt = answers.indexOf('通过：九项都已补齐')
+  assert.ok(noteAt >= 0 && draftAt > noteAt, '回执后面直接是文稿起草')
+  assert.equal(answers.includes('游戏玩法设计已完成，交给文稿起草'), false,
+    '确认之后不再按依赖拼机械交接')
+  assert.ok(judgeAt > draftAt && failAt > judgeAt, '方案主后来的判定留在这次交付之后')
+  assert.ok(backAt > failAt && fixedAt > backAt && recheckAt > fixedAt && passAt > recheckAt,
+    '交回、复检句和后一次检查仍按发生顺序')
+  assert.equal(answers.filter((text) => text === '修复完成，交给游戏体验检查复检').length, 1)
 })
 
 test('动态补人：拒绝后回执仍留在短句上，重新挂回的到顶询问落回被停住的成员', () => {
@@ -3091,4 +3698,116 @@ test('动态补人：借到父方案身份的回执不另挂一张待选卡', ()
   const cards = conversation.messages.filter((message) => !!message.choice)
   assert.equal(cards.length, 1, '只有提议短句那一张确认卡')
   assert.equal(cards[0].choice?.options.length, 2, '待选卡不被回执顶掉')
+})
+
+
+/**
+ * 打回重做的两成员计划：玩法设计 → 玩法检查（闸门）。
+ *
+ * @return 计划视图
+ */
+function reworkPlan(): TrialPlanView {
+  return {
+    planId: 'ma-plan-rework',
+    state: 'DONE',
+    version: 1,
+    summary: '计划共 2 步 · 已完成',
+    members: [
+      { key: 'game_design', title: '游戏玩法设计', role: 'WORK' },
+      { key: 'design_check', title: '玩法检查', role: 'GATE' }
+    ],
+    steps: [
+      { seq: 1, title: '游戏玩法设计', detail: '写玩法规则' },
+      { seq: 2, title: '玩法检查', detail: '验收玩法规则' }
+    ],
+    cursor: { stepIndex: 2, currentKey: 'design_check', round: 1, state: 'DONE' }
+  }
+}
+
+/** 打回之前的公共块：方案 → 设计 → 检查不通过 → 交回设计者。 */
+function reworkPrefix(): AssistantBlock[] {
+  return [
+    block({ kind: 'route', text: '路由到 游戏研发团队', participantName: '游戏研发团队', participantKind: 'scheme' }),
+    block({ kind: 'route', text: '路由后串行 1/2 · 游戏玩法设计（game_design）', participantName: '游戏玩法设计' }),
+    block({ kind: 'assistant', text: '玩法规则：三连即胜，无平局规则', participantName: '游戏玩法设计' }),
+    block({ kind: 'route', text: '路由后串行 2/2 · 玩法检查（design_check）', participantName: '玩法检查' }),
+    block({ kind: 'assistant', text: '不通过：缺少平局判定', participantName: '玩法检查' }),
+    block({ kind: 'route', text: '未通过检查，交回游戏玩法设计', participantName: '游戏玩法设计' })
+  ]
+}
+
+test('打回后返工内容还没到：不出只剩头像的空卡，交回句直接跟在检查后面', () => {
+  /*
+   * 手测现象：「未通过检查，交回游戏玩法设计」之后立刻多出一张只有头像和名字的卡，
+   * 因为直播里交回句一到就先开了新访次，而返工正文还在路上（或被中断再没来）。
+   * 现在按「这位成员真的有内容到达」才开新访次：没有内容就一张空卡都不出。
+   */
+  const conversation = buildMaRoundConversation({
+    turn: assistantTurn(reworkPrefix()),
+    plan: reworkPlan()
+  })
+  assert.ok(conversation)
+  const members = conversation.messages.filter((message) => message.kind === 'member')
+  assert.deepEqual(members.map((message) => message.title), ['游戏玩法设计', '玩法检查'],
+    '返工内容没到就没有第二版成员卡，不能只剩头像')
+  const handoff = conversation.messages.find((message) => message.card.answer === '未通过检查，交回游戏玩法设计')
+  assert.ok(handoff, '交回句仍要在时间线上')
+  // 空白交接（只有头像和「方案」标签）一律不出
+  for (const message of conversation.messages.filter((item) => item.kind === 'handoff')) {
+    assert.ok((message.card.answer || '').trim().length > 0, '交接卡必须有正文')
+  }
+})
+
+test('打回后返工正文与思考到达：新卡带正文和「思考与工具执行过程」，不与交回句抢位', () => {
+  /*
+   * 同一份块在直播里是「交回句先到、返工正文后到」。新访次必须等正文 / 思考到达才建，
+   * 建出来要能同时带正文和折叠；顺序仍是「检查 → 交回句 → 返工卡」。
+   */
+  const blocks: AssistantBlock[] = [
+    ...reworkPrefix(),
+    block({ kind: 'reasoning', text: '只补平局判定，三连规则不动。', participantName: '游戏玩法设计' }),
+    block({ kind: 'assistant', text: '已补平局判定：棋盘填满即平局', participantName: '游戏玩法设计' })
+  ]
+  const conversation = buildMaRoundConversation({ turn: assistantTurn(blocks), plan: reworkPlan() })
+  assert.ok(conversation)
+  const members = conversation.messages.filter((message) => message.kind === 'member')
+  assert.deepEqual(members.map((message) => message.title),
+    ['游戏玩法设计', '玩法检查', '游戏玩法设计'], '返工是同一成员的第二次上场')
+  const rework = members[2]
+  assert.equal(rework.key, 'ma-member:ma-plan-rework:1:v2', '按访次区分消息')
+  assert.match(rework.card.answer, /已补平局判定/, '返工正文要显示')
+  assert.ok(rework.card.steps.some((step) => step.type === 'reasoning'
+    && step.text.includes('只补平局判定')), '返工思考进「思考与工具执行过程」')
+
+  const order = conversation.messages.map((message) => message.card.answer || message.title)
+  const checkAt = order.indexOf('玩法检查')
+  const noteAt = order.indexOf('未通过检查，交回游戏玩法设计')
+  const reworkAt = order.indexOf('已补平局判定：棋盘填满即平局')
+  assert.ok(checkAt < noteAt && noteAt < reworkAt, '顺序是「检查 → 交回句 → 返工卡」')
+
+  // 刷新回放读同一份块：切分与顺序完全一致
+  const replay = buildMaRoundConversation({ turn: assistantTurn(blocks), plan: reworkPlan() })
+  assert.ok(replay)
+  assert.deepEqual(replay.messages.map((message) => message.key),
+    conversation.messages.map((message) => message.key))
+  assert.deepEqual(replay.messages.map((message) => message.card.steps.length),
+    conversation.messages.map((message) => message.card.steps.length))
+})
+
+test('打回后返工只到思考、没有正文：折叠照样出现，也不补假正文', () => {
+  /*
+   * 思考先到、正文还没吐完就刷新：这一版已经有真实内容（思考），要显示折叠；
+   * 正文没到就是空的，不编一段，也不因为没正文就退化成只剩头像。
+   */
+  const blocks: AssistantBlock[] = [
+    ...reworkPrefix(),
+    block({ kind: 'reasoning', text: '先复核棋盘填满的条件。', participantName: '游戏玩法设计' })
+  ]
+  const conversation = buildMaRoundConversation({ turn: assistantTurn(blocks), plan: reworkPlan() })
+  assert.ok(conversation)
+  const rework = conversation.messages.filter((message) => message.kind === 'member')[2]
+  assert.ok(rework, '有思考就有这一版')
+  assert.equal((rework.card.answer || '').trim(), '', '正文没到就保持空，不编造')
+  assert.ok(rework.card.steps.some((step) => step.type === 'reasoning'
+    && step.text.includes('棋盘填满')), '真实思考要放出折叠')
 })

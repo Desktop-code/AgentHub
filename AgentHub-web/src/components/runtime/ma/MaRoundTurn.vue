@@ -45,7 +45,7 @@
             :page-active="pageActive"
             :before-attachments="NO_ATTACHMENTS"
             :renames="renames"
-            @choose="onChoose($event, message.card.choice?.eventId)"
+            @choose="onChoose"
             @other="emit('other')"
           >
         <!--
@@ -67,6 +67,29 @@
             <li
               v-for="step in conversation.progress"
               :key="step.seq"
+              class="ma-round-progress-step"
+              :class="`is-${step.state}`"
+              :aria-current="step.state === 'current' ? 'step' : undefined"
+            >
+              <span class="ma-round-progress-dot" aria-hidden="true">
+                <span v-if="step.state === 'done'">✓</span>
+                <span v-else>{{ step.seq }}</span>
+              </span>
+              <span class="ma-round-progress-title">{{ step.title }}</span>
+            </li>
+          </ol>
+          <!--
+            重排后的路线：只挂在动态补人的提议短句那一条上，与第一轮规划条同一份样式。
+            开场方案头不再画第二条，避免它跟第一条叠在方案卡上。
+          -->
+          <ol
+            v-if="(message.replannedProgress?.length || 0) > 0"
+            class="ma-round-progress"
+            :aria-label="`重排后的路线：${progressTextOf(message.replannedProgress)}`"
+          >
+            <li
+              v-for="step in message.replannedProgress"
+              :key="`replan-${step.seq}`"
               class="ma-round-progress-step"
               :class="`is-${step.state}`"
               :aria-current="step.state === 'current' ? 'step' : undefined"
@@ -172,6 +195,7 @@ import type {
   MaRoundArtifact,
   MaRoundConversation,
   MaRoundMessage,
+  MaRoundProgressStep,
   MaRoundSection
 } from '@/components/runtime/ma/maRoundConversation'
 import FileCard from '@/components/runtime/FileCard.vue'
@@ -213,9 +237,17 @@ const emit = defineEmits<{
 const NO_ATTACHMENTS: UserAttachmentView[] = []
 
 /** 进度行的无障碍文案：按名单顺序拼成一句 */
-const progressText = computed(() =>
-  props.conversation.progress.map((step) => step.title).join(' → ')
-)
+const progressText = computed(() => progressTextOf(props.conversation.progress))
+
+/**
+ * 进度行 / 重排路线共用的无障碍文案。
+ *
+ * @param steps 进度步骤；可空
+ * @return 用箭头连接的名字串；空数组为空串
+ */
+function progressTextOf(steps?: MaRoundProgressStep[]): string {
+  return (steps || []).map((step) => step.title).join(' → ')
+}
 
 /**
  * 方案段的渲染分段。
@@ -258,9 +290,23 @@ function showsProgress(message: MaRoundMessage): boolean {
  * @return true 表示这一块要撑开到选项完整可见
  */
 function hasPendingChoice(section: MaRoundSection): boolean {
-  return section.messages.some((message) =>
-    (message.choice?.options?.length || 0) > 0 && !(message.choice?.reply || '').trim()
-  )
+  return section.messages.some((message) => awaitingChoice(message))
+}
+
+/**
+ * 这条消息上是否挂着可点选项（同一访次可能挂了不止一张询问）。
+ *
+ * <p>单条 card.choice 只代表最后一次询问；上一张仍在等待、后面又冒出别的询问时，
+ * 只按最后一次判断会把那张卡判成不可点。这里把全部询问一起看。
+ *
+ * @param message 当前署名消息
+ * @return true 表示至少有一张仍在等待的询问
+ */
+function awaitingChoice(message: MaRoundMessage): boolean {
+  const cards = Array.isArray(message.card.choices) && message.card.choices.length
+    ? message.card.choices
+    : (message.choice ? [message.choice] : [])
+  return cards.some((one) => (one.options?.length || 0) > 0 && !(one.reply || '').trim())
 }
 
 /**
@@ -273,7 +319,7 @@ function hasPendingChoice(section: MaRoundSection): boolean {
  * @return true 表示把选项画成可点
  */
 function choiceOn(message: MaRoundMessage): boolean {
-  return message.kind === 'member' || (message.choice?.options?.length || 0) > 0
+  return message.kind === 'member' || awaitingChoice(message)
 }
 
 /**
@@ -490,6 +536,11 @@ function fileCardOf(file: MaRoundArtifact): TrialFileView {
   line-height: 1.6;
   max-width: calc(100% - 48px);
 }
+
+/*
+ * 重排后的路线与第一轮规划条共用同一份样式：在提议短句卡片的名称下面
+ * 单独占一小行，缩进、字号、步骤圆点都与第一条一致。
+ */
 
 .ma-round-progress-step {
   display: inline-flex;

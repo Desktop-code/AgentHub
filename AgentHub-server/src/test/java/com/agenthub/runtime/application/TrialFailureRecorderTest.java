@@ -256,6 +256,60 @@ class TrialFailureRecorderTest {
     }
 
     /**
+     * 停等前同文去重：只压掉紧挨着的重复帧，不能把后来出现的同文正文一起吞掉。
+     *
+     * <p>直播里同一位成员先交卷、再被交回并写出与上一版相同的一段话时，这段正文仍是
+     * 新访次的内容，刷新回放必须保留；真正重复推送的同一帧（中间没有别的事件）只留一次。
+     */
+    @Test
+    void persistBeforePauseKeepsRepeatedTextAcrossVisitsButDropsExactDuplicateFrame() {
+        /*
+         * 快照按直播顺序：同一条正文被推了两次（紧挨着），随后一段思考隔开，
+         * 再出现一次同样的正文（新访次）。前两条只留一条，最后一条必须留下。
+         */
+        TrialLiveBuffer live = new TrialLiveBuffer() {
+            @Override
+            public List<com.agenthub.runtime.api.dto.EventResp> snapshot(Long sessionId) {
+                return List.of(
+                        liveEvent(EventType.ASSISTANT, "规则稿保持不变"),
+                        liveEvent(EventType.ASSISTANT, "规则稿保持不变"),
+                        liveEvent(EventType.REASONING, "检查后又交回，按新要求重写"),
+                        liveEvent(EventType.ASSISTANT, "规则稿保持不变"));
+            }
+
+            @Override
+            public boolean cancelled(Long sessionId) {
+                return false;
+            }
+        };
+        FakeRunEventRepository repository = new FakeRunEventRepository();
+        repository.seed(1, EventType.USER, "只要游戏玩法设计写一段井字棋规则", "只要游戏玩法设计写一段井字棋规则");
+        TrialFailureRecorder failure = new TrialFailureRecorder(live, repository,
+                new TrialEventWriter(repository, new TrialProperties()));
+
+        failure.persistBeforePause(SESSION_ID, new ArrayList<>(repository.rows));
+
+        assertEquals(2, countType(repository.rows, EventType.ASSISTANT, "规则稿保持不变"),
+                "紧挨着的同一帧只留一次，后面新访次的同文正文仍要保留：" + repository.rows.stream()
+                        .map(row -> row.getEventType() + "=" + row.getContentText()).toList());
+        assertEquals(1, countType(repository.rows, EventType.REASONING, "检查后又交回，按新要求重写"),
+                "中间的过程不能被正文去重带走");
+    }
+
+    /**
+     * @param type 事件类型
+     * @param text 正文
+     * @return 直播快照里的一条事件（只带补写需要的字段）
+     */
+    private static com.agenthub.runtime.api.dto.EventResp liveEvent(EventType type, String text) {
+        com.agenthub.runtime.api.dto.EventResp event = new com.agenthub.runtime.api.dto.EventResp();
+        event.setEventType(type.code());
+        event.setSummary(text);
+        event.setContentText(text);
+        return event;
+    }
+
+    /**
      * 用户已停止时走取消封口，本类不再补写，避免同一段过程出现两份。
      */
     @Test

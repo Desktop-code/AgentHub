@@ -96,6 +96,25 @@ public final class PlanJson {
         if (plan.maPlan() != null) {
             writeRoundPlan(root, plan.maPlan(), text);
         }
+        // 动态补人展示：重排后的路线与本次补上的成员；没有补人时不写，旧形状不变
+        if (!plan.replannedRoute().isEmpty()) {
+            ArrayNode route = JSON.createArrayNode();
+            for (MaPlanMember member : plan.replannedRoute()) {
+                route.add(memberNode(member, text));
+            }
+            root.set("replannedRoute", route);
+        }
+        if (!plan.addedKeys().isEmpty()) {
+            ArrayNode added = JSON.createArrayNode();
+            for (String key : plan.addedKeys()) {
+                if (key != null && !key.isBlank()) {
+                    added.add(key.trim());
+                }
+            }
+            if (!added.isEmpty()) {
+                root.set("addedKeys", added);
+            }
+        }
         return root;
     }
 
@@ -188,7 +207,10 @@ public final class PlanJson {
                 }
             }
             MaRoundPlan maPlan = readRoundPlan(root, planId);
-            return Optional.of(new PlanView(planId, state, steps, maPlan));
+            // 动态补人展示字段：旧事件没有这两个键，读回空表，形状与改前一致
+            List<MaPlanMember> replannedRoute = readMembers(root.path("replannedRoute"));
+            List<String> addedKeys = readStringList(root.path("addedKeys"));
+            return Optional.of(new PlanView(planId, state, steps, maPlan, replannedRoute, addedKeys));
         } catch (Exception ex) {
             return Optional.empty();
         }
@@ -215,29 +237,7 @@ public final class PlanJson {
         root.put("version", maPlan.version());
         ArrayNode members = JSON.createArrayNode();
         for (MaPlanMember member : maPlan.members()) {
-            ObjectNode one = JSON.createObjectNode();
-            one.put("key", member.key());
-            one.put("title", text.apply(member.title()));
-            one.put("role", member.role());
-            if (member.task() != null && !member.task().isBlank()) {
-                one.put("task", text.apply(member.task()));
-            }
-            // 屏障标记只在新计划出现：前端开场交接据此只点名真正会先上场的那一位
-            if (member.barrier()) {
-                one.put("barrier", true);
-            }
-            if (member.dependsOn() != null && !member.dependsOn().isEmpty()) {
-                ArrayNode deps = JSON.createArrayNode();
-                for (String dep : member.dependsOn()) {
-                    if (dep != null && !dep.isBlank()) {
-                        deps.add(dep.trim());
-                    }
-                }
-                if (!deps.isEmpty()) {
-                    one.set("dependsOn", deps);
-                }
-            }
-            members.add(one);
+            members.add(memberNode(member, text));
         }
         root.set("members", members);
         ArrayNode gates = JSON.createArrayNode();
@@ -281,16 +281,7 @@ public final class PlanJson {
             return null;
         }
         int version = root.path("version").asInt(1);
-        List<MaPlanMember> members = new ArrayList<>();
-        JsonNode memberArray = root.path("members");
-        if (memberArray.isArray()) {
-            for (JsonNode one : memberArray) {
-                members.add(new MaPlanMember(one.path("key").asText(""),
-                        one.path("title").asText(""), one.path("role").asText(MaPlanMember.ROLE_WORK),
-                        one.path("task").asText(""), readStringList(one.path("dependsOn")),
-                        one.path("barrier").asBoolean(false)));
-            }
-        }
+        List<MaPlanMember> members = readMembers(root.path("members"));
         List<MaPlanGate> gates = new ArrayList<>();
         JsonNode gateArray = root.path("gates");
         if (gateArray.isArray()) {
@@ -314,6 +305,60 @@ public final class PlanJson {
                 : null;
         boolean dependencyDispatch = root.path("dependencyDispatch").asBoolean(false);
         return new MaRoundPlan(planId, version, members, gates, join, cursor, dependencyDispatch);
+    }
+
+    /**
+     * 把一位计划成员写到 JSON 节点。members / replannedRoute 共用这一份字段口径，
+     * 避免路线里的成员少了 task / dependsOn 让前端进度条与名单对不上。
+     *
+     * @param member 成员
+     * @param text   文本映射（SSE 脱敏）；只改字面值，不增删字段
+     * @return 成员节点
+     */
+    private static ObjectNode memberNode(MaPlanMember member, UnaryOperator<String> text) {
+        ObjectNode one = JSON.createObjectNode();
+        one.put("key", member.key());
+        one.put("title", text.apply(member.title()));
+        one.put("role", member.role());
+        if (member.task() != null && !member.task().isBlank()) {
+            one.put("task", text.apply(member.task()));
+        }
+        // 屏障标记只在新计划出现：前端开场交接据此只点名真正会先上场的那一位
+        if (member.barrier()) {
+            one.put("barrier", true);
+        }
+        if (member.dependsOn() != null && !member.dependsOn().isEmpty()) {
+            ArrayNode deps = JSON.createArrayNode();
+            for (String dep : member.dependsOn()) {
+                if (dep != null && !dep.isBlank()) {
+                    deps.add(dep.trim());
+                }
+            }
+            if (!deps.isEmpty()) {
+                one.set("dependsOn", deps);
+            }
+        }
+        return one;
+    }
+
+    /**
+     * 读成员数组；members 与 replannedRoute 共用同一份解析，缺失时返回空列表。
+     *
+     * @param node 成员数组节点
+     * @return 成员列表；非数组按空处理
+     */
+    private static List<MaPlanMember> readMembers(JsonNode node) {
+        if (node == null || !node.isArray()) {
+            return List.of();
+        }
+        List<MaPlanMember> members = new ArrayList<>();
+        for (JsonNode one : node) {
+            members.add(new MaPlanMember(one.path("key").asText(""),
+                    one.path("title").asText(""), one.path("role").asText(MaPlanMember.ROLE_WORK),
+                    one.path("task").asText(""), readStringList(one.path("dependsOn")),
+                    one.path("barrier").asBoolean(false)));
+        }
+        return members;
     }
 
     /**

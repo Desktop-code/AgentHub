@@ -397,3 +397,250 @@ test('祖先链：脏数据成环时不死循环', () => {
   const chain = ancestorIdsOf(1, tree)
   assert.ok(chain.size <= 2)
 })
+
+test('根先停等结束：中途挂在根上的非成员步留在发生的那一拍，收口综述仍在最后并标汇总', () => {
+  /*
+   * 根上的成员在第一次停等时就结束。之后父步骤为空、开工更晚的非成员步，
+   * 不能因为晚于这个结束时刻就被排到成员子树右边并标成汇总。
+   * 发生在成员还在继续时的那一拍，按执行序留在相邻成员之间；
+   * 全部成员结束后才开工的那一步，仍是收口综述。
+   */
+  const gateway = span({
+    id: 1,
+    parentId: null,
+    stepNo: '1',
+    seq: 1,
+    spanType: 'AGENT',
+    name: '智能网关',
+    startTime: '2026-12-13 20:20:00',
+    endTime: '2026-12-13 20:24:12'
+  })
+  const writer = span({
+    id: 46,
+    parentId: gateway.id,
+    stepNo: '46',
+    seq: 46,
+    spanType: 'AGENT',
+    name: '文稿',
+    startTime: '2026-12-13 20:29:26',
+    endTime: '2026-12-13 20:29:56'
+  })
+  const judgment = span({
+    id: 47,
+    parentId: null,
+    stepNo: '47',
+    seq: 47,
+    spanType: 'LLM',
+    name: '偏离判定',
+    startTime: '2026-12-13 20:29:56',
+    endTime: '2026-12-13 20:29:57'
+  })
+  const check = span({
+    id: 48,
+    parentId: gateway.id,
+    stepNo: '48',
+    seq: 48,
+    spanType: 'AGENT',
+    name: '检查',
+    startTime: '2026-12-13 20:29:57',
+    endTime: '2026-12-13 20:30:56'
+  })
+  const checkAgain = span({
+    id: 70,
+    parentId: gateway.id,
+    stepNo: '70',
+    seq: 70,
+    spanType: 'AGENT',
+    name: '检查',
+    startTime: '2026-12-13 20:32:01',
+    endTime: '2026-12-13 20:32:29'
+  })
+  const closing = span({
+    id: 72,
+    parentId: null,
+    stepNo: '72',
+    seq: 72,
+    spanType: 'LLM',
+    name: '收口综述',
+    startTime: '2026-12-13 20:32:29',
+    endTime: '2026-12-13 20:32:30'
+  })
+  const spans = [gateway, writer, judgment, check, checkAgain, closing]
+  const tree = buildTraceTree(spans)
+
+  // 不改调用方手里的父步骤：落库仍是空
+  assert.equal(judgment.parentId, null)
+  assert.equal(closing.parentId, null)
+
+  const rootIds = treeBlocksOf(null, tree).map((item) => {
+    assert.equal(item.kind, 'single')
+    return item.kind === 'single' ? item.span.id : -1
+  })
+  assert.deepEqual(rootIds, [gateway.id, closing.id], '收口综述留在根上、排在最后')
+  const closingBlock = treeBlocksOf(null, tree).at(-1)
+  assert.ok(closingBlock && closingBlock.kind === 'single' && closingBlock.aggregate === true,
+    '收口综述仍标汇总')
+
+  const childBlocks = treeBlocksOf(gateway, tree)
+  assert.deepEqual(
+    childBlocks.map((item) => (item.kind === 'single' ? item.span.id : -1)),
+    [writer.id, judgment.id, check.id, checkAgain.id],
+    '偏离判定夹在它发生的前后两位成员之间，不排到子树右边'
+  )
+  const judgmentBlock = childBlocks.find((item) => item.kind === 'single' && item.span.id === judgment.id)
+  assert.ok(judgmentBlock && judgmentBlock.kind === 'single' && judgmentBlock.aggregate !== true,
+    '偏离判定不标汇总')
+  assert.deepEqual([...ancestorIdsOf(judgment.id, tree)], [gateway.id])
+})
+
+test('续跑入口的下一位成员挂在它自己下面：入口留在根上，续跑和收口都能从根走到', () => {
+  /*
+   * 根上的成员在停等时已经结束。确认补人之后的续跑入口父步骤是空的，
+   * 下一位成员的落库父步骤却是这个入口自己。改挂到它自己会把整段续跑从根上拿掉。
+   * 入口留在根上；发生在成员还没结束前的偏离判定仍插回入口下面；收口综述仍在最后并标汇总。
+   */
+  const gateway = span({
+    id: 1,
+    parentId: null,
+    stepNo: '1',
+    seq: 1,
+    spanType: 'AGENT',
+    name: '智能网关',
+    startTime: '2026-12-13 21:40:00',
+    endTime: '2026-12-13 21:50:20'
+  })
+  const earlyMember = span({
+    id: 20,
+    parentId: gateway.id,
+    stepNo: '20',
+    seq: 20,
+    spanType: 'AGENT',
+    name: '玩法设计',
+    startTime: '2026-12-13 21:48:00',
+    endTime: '2026-12-13 21:49:40'
+  })
+  const resume = span({
+    id: 34,
+    parentId: null,
+    stepNo: '34',
+    seq: 34,
+    spanType: 'ROUTE',
+    name: 'resume-sequence',
+    startTime: '2026-12-13 21:50:34',
+    endTime: '2026-12-13 21:52:32'
+  })
+  const added = span({
+    id: 35,
+    parentId: resume.id,
+    stepNo: '35',
+    seq: 35,
+    spanType: 'AGENT',
+    name: '文稿起草',
+    startTime: '2026-12-13 21:50:40',
+    endTime: '2026-12-13 21:51:10'
+  })
+  const addedLlm = span({
+    id: 36,
+    parentId: added.id,
+    stepNo: '36',
+    seq: 36,
+    spanType: 'LLM',
+    name: '起草',
+    startTime: '2026-12-13 21:50:40',
+    endTime: '2026-12-13 21:50:55'
+  })
+  const addedTool = span({
+    id: 37,
+    parentId: addedLlm.id,
+    stepNo: '37',
+    seq: 37,
+    spanType: 'TOOL',
+    name: 'writeFile',
+    startTime: '2026-12-13 21:50:56',
+    endTime: '2026-12-13 21:51:00'
+  })
+  const judgment = span({
+    id: 43,
+    parentId: null,
+    stepNo: '43',
+    seq: 43,
+    spanType: 'LLM',
+    name: '偏离判定',
+    startTime: '2026-12-13 21:51:10',
+    endTime: '2026-12-13 21:51:11'
+  })
+  const check = span({
+    id: 44,
+    parentId: resume.id,
+    stepNo: '44',
+    seq: 44,
+    spanType: 'AGENT',
+    name: '体验检查',
+    startTime: '2026-12-13 21:51:12',
+    endTime: '2026-12-13 21:51:40'
+  })
+  const addedAgain = span({
+    id: 52,
+    parentId: resume.id,
+    stepNo: '52',
+    seq: 52,
+    spanType: 'AGENT',
+    name: '文稿起草',
+    startTime: '2026-12-13 21:51:41',
+    endTime: '2026-12-13 21:52:00'
+  })
+  const checkAgain = span({
+    id: 61,
+    parentId: resume.id,
+    stepNo: '61',
+    seq: 61,
+    spanType: 'AGENT',
+    name: '体验检查',
+    startTime: '2026-12-13 21:52:01',
+    endTime: '2026-12-13 21:52:32'
+  })
+  const closing = span({
+    id: 69,
+    parentId: null,
+    stepNo: '69',
+    seq: 69,
+    spanType: 'LLM',
+    name: '收口综述',
+    startTime: '2026-12-13 21:52:32',
+    endTime: '2026-12-13 21:52:33'
+  })
+  const spans = [gateway, earlyMember, resume, added, addedLlm, addedTool, judgment, check, addedAgain, checkAgain, closing]
+  const tree = buildTraceTree(spans)
+
+  assert.equal(resume.parentId, null, '落库父步骤仍是空')
+  assert.equal(judgment.parentId, null, '偏离判定的落库父步骤仍是空')
+  assert.equal(added.parentId, resume.id)
+  assert.equal(tree.byId.get(resume.id)?.parentId ?? null, null, '展示父也不能改成它自己')
+
+  const rootBlocks = treeBlocksOf(null, tree)
+  assert.deepEqual(
+    rootBlocks.map((item) => (item.kind === 'single' ? item.span.id : -1)),
+    [gateway.id, resume.id, closing.id],
+    '续跑入口留在根上，收口综述仍在最后'
+  )
+  const resumeBlock = rootBlocks.find((item) => item.kind === 'single' && item.span.id === resume.id)
+  assert.ok(resumeBlock && resumeBlock.kind === 'single' && resumeBlock.aggregate !== true,
+    '续跑入口不标汇总')
+  const closingBlock = rootBlocks.at(-1)
+  assert.ok(closingBlock && closingBlock.kind === 'single' && closingBlock.aggregate === true,
+    '收口综述仍标汇总')
+
+  const resumeNodes = treeBlocksOf(resume, tree)
+  assert.deepEqual(
+    resumeNodes.map((item) => (item.kind === 'single' ? item.span.id : -1)),
+    [added.id, judgment.id, check.id, addedAgain.id, checkAgain.id],
+    '补进来的成员、两次检查和偏离判定都在续跑下面'
+  )
+  const judgmentBlock = resumeNodes.find((item) => item.kind === 'single' && item.span.id === judgment.id)
+  assert.ok(judgmentBlock && judgmentBlock.kind === 'single' && judgmentBlock.aggregate !== true,
+    '偏离判定不标汇总')
+  assert.deepEqual([...ancestorIdsOf(addedTool.id, tree)].sort((a, b) => a - b), [resume.id, added.id, addedLlm.id])
+  assert.deepEqual([...ancestorIdsOf(checkAgain.id, tree)], [resume.id])
+  assert.deepEqual(treeBlocksOf(gateway, tree).map((item) => (item.kind === 'single' ? item.span.id : -1)),
+    [earlyMember.id], '停等前的成员仍挂在原来的根上')
+})

@@ -97,4 +97,53 @@ public class MaWaitStopJudge {
         log.info("等待卡回复判定完成 sessionId={} stop={}", sessionId, stop);
         return stop;
     }
+
+    /**
+     * 判断用户点选的选项是否只是承诺在下一条消息里再提供所需内容。
+     *
+     * <p>只看这次选择本身有没有带来内容，不按选项文案里的字样做特例。
+     * 模型不可用 / 失败 / 超时一律 false（按已带来内容继续），保持原有续跑口径，
+     * 不能因为判定失败把用户卡在等待里。
+     *
+     * @param parent    编排根；旧 Agent 固定串行时可能为空
+     * @param spec      方案执行来源；可空
+     * @param userId    会话归属人（计量归属）
+     * @param sessionId 会话主键
+     * @param question  当前等待的问句；可空
+     * @param options   当前可点选项文案；可空
+     * @param reply     用户这次选择原文（服务端权威选项文案）
+     * @return true 表示等待用户的下一条消息再继续
+     */
+    public boolean awaitsNextMessage(AgentDef parent, MaRunSpec spec, long userId, long sessionId,
+                                     String question, List<String> options, String reply) {
+        if (reply == null || reply.isBlank()) {
+            return false;
+        }
+        Optional<Long> model = router.resolveRouterModel(parent, spec);
+        if (model.isEmpty()) {
+            log.info("回答内容判定跳过：方案未绑定可用判路由 / 汇总模型 sessionId={}", sessionId);
+            return false;
+        }
+        EffectiveLimits limits = new EffectiveLimits(JUDGE_TIMEOUT_MS, 1, 10_000L, 0, 0,
+                JUDGE_TIMEOUT_MS, 1, 1, 4_000);
+        Long rootId = parent == null ? null : parent.getId();
+        String text;
+        try {
+            text = react.evaluateAnswerReady(
+                    MeterScope.console(rootId, model.get(), sessionId, userId),
+                    MaWaitStopTexts.answerReadySystemPrompt(),
+                    MaWaitStopTexts.answerReadyInput(question, options, reply),
+                    limits);
+        } catch (TrialFailure ex) {
+            log.info("回答内容判定失败，按已带来内容继续 sessionId={} reason={}", sessionId, ex.getMessage());
+            return false;
+        } catch (RuntimeException ex) {
+            log.warn("回答内容判定异常，按已带来内容继续 sessionId={} type={}", sessionId,
+                    ex.getClass().getSimpleName());
+            return false;
+        }
+        boolean waits = MaWaitStopTexts.awaitsNextMessage(text);
+        log.info("回答内容判定完成 sessionId={} awaitsNextMessage={}", sessionId, waits);
+        return waits;
+    }
 }

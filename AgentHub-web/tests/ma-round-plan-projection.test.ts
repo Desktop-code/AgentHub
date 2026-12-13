@@ -32,6 +32,7 @@ import {
 import { buildMaRunGroups } from '../src/components/runtime/ma/maRunView.ts'
 import type { MaTurnTrace } from '../src/components/runtime/ma/maRunView.ts'
 import { buildMaRoundConversation, isMaRoundConversation } from '../src/components/runtime/ma/maRoundConversation.ts'
+import { alignTurnsAfterRun } from '../src/components/runtime/trialMerge.ts'
 import { lastRoundPlanOf } from '../src/components/runtime/chatRowModel.ts'
 import { buildOrchestrationLane } from '../src/utils/orchestrationLane.ts'
 
@@ -121,6 +122,72 @@ test('plan / step 事件落成计划块，turnSections 切出唯一 plan 与光�
   assert.deepEqual(sections.plan.members?.map((member) => member.key), ['game_ask_language', 'game_play_design'])
   // 方案本轮计划的 STEP 是派工坐标，不应在计划卡下再铺一排空的执行步桶
   assert.equal(sections.execution.length, 0)
+})
+
+test('动态补人：重排路线与补人键随 plan 事件落块，第一轮规划条不混进补上的人', () => {
+  const route = [
+    { key: 'game_play_design', title: '游戏玩法设计', role: 'WORK' },
+    { key: 'game_implement', title: '游戏实现', role: 'WORK' },
+    { key: 'game_ask_language', title: '询问实现语言', role: 'WORK' }
+  ]
+  // 提议帧：成员仍是开跑那两人，只有路线与补人键先到
+  const turns = turnsFromEvents([
+    event(1, 'user', '做一个井字棋小游戏'),
+    event(2, 'plan', planJson({ addedKeys: ['game_implement'], replannedRoute: route }))
+  ])
+  const assistant = turns.find((turn) => turn.role === 'assistant') as ChatTurn
+  const plan = turnSections(assistant.blocks).plan
+  assert.deepEqual(plan?.replannedRoute?.map((member) => member.title),
+    ['游戏玩法设计', '游戏实现', '询问实现语言'], '路线要按展示顺序回读')
+  assert.deepEqual(plan?.addedKeys, ['game_implement'])
+
+  const proposed = buildMaRoundConversation({ turn: assistant, plan })
+  assert.ok(proposed)
+  assert.deepEqual(proposed.progress.map((step) => step.title),
+    ['询问实现语言', '游戏玩法设计'], '第一轮规划条只读开跑成员')
+  assert.equal(proposed.messages.filter((message) => (message.replannedProgress?.length || 0) > 0).length, 0,
+    '没有提议短句时不把重排路线挂到方案头')
+
+  // 确认帧：新人进名单，补人键与路线都在；第一轮规划条仍只画开跑两人
+  upsertPlan(assistant, {
+    ...plan!,
+    version: 2,
+    members: [...(plan?.members || []), { key: 'game_implement', title: '游戏实现', role: 'WORK' }],
+    addedKeys: ['game_implement'],
+    replannedRoute: route
+  })
+  const confirmed = turnSections(assistant.blocks).plan
+  const after = buildMaRoundConversation({ turn: assistant, plan: confirmed })
+  assert.ok(after)
+  assert.deepEqual(after.progress.map((step) => step.title),
+    ['询问实现语言', '游戏玩法设计'], '补上的人不画进第一轮规划条')
+  assert.equal(after.messages.filter((message) => (message.replannedProgress?.length || 0) > 0).length, 0,
+    '重排路线不挂方案头，只在提议短句处出现')
+})
+
+test('直播 plan 帧：两个页面的映射都把重排路线与补人键交给计划块（源码契约）', () => {
+  /*
+   * 后端已把 replannedRoute / addedKeys 随 SSE 帧与落库一起给出；直播映射若只挑
+   * members / cursor，补人提议那一刻的计划卡就少「重排后的路线」，确认后第一轮
+   * 规划条也会把新人画进去——正好与刷新回放不一致。
+   */
+  const liveMappings = [
+    ['对话页', readSrc('src/components/runtime/workbench/useWorkbenchChat.ts')],
+    ['方案调试页', readSrc('src/components/runtime/TrialPanel.vue')]
+  ] as const
+  for (const [page, src] of liveMappings) {
+    assert.match(
+      src,
+      /onPlan: \(plan\) => \{[\s\S]*?replannedRoute: plan\.replannedRoute,[\s\S]*?addedKeys: plan\.addedKeys,/,
+      `${page}直播的 onPlan 必须带上 replannedRoute 与 addedKeys`
+    )
+  }
+  // 直播帧类型与落库字段同名，避免只在回放解析里有、直播对象上却没有
+  const api = readSrc('src/api/runtime.ts')
+  assert.match(
+    api,
+    /export interface TrialPlanChunk \{[\s\S]*?replannedRoute\?: TrialPlanMember\[\][\s\S]*?addedKeys\?: string\[\]/
+  )
 })
 
 test('同一 planId 的状态推进原位合并，不堆第二张计划卡', () => {
@@ -947,4 +1014,82 @@ test('lastRoundPlanOf 只认最后一轮助手消息，且必须有成员名单'
     }
   ]
   assert.equal(lastRoundPlanOf(trailingFlow), undefined, '没有名单的轮次不得套用本刀')
+})
+
+/* ------------------------------------------------------------------ *
+ * 收尾对齐：本地多一句没落库的提问时，规划条仍取回放
+ * ------------------------------------------------------------------ */
+
+test('收尾对齐：回放少一句用户提问时，第一轮规划条与补人后的新规划仍取回放', () => {
+  /*
+   * 场景：本地这一轮之外还夹着一句在落库前失败的提问（库里没有 USER 事件），
+   * 收尾对齐时回放里的用户提问比本地少。旧逻辑整份跳过合并，页面停在直播投影上：
+   * 直播那一拍的规划条 / 补人后的新规划与刷新回放不一致。这里钉住「仍取回放」。
+   */
+  const route = [
+    { key: 'game_play_design', title: '游戏玩法设计', role: 'WORK' },
+    { key: 'game_implement', title: '游戏实现', role: 'WORK' },
+    { key: 'game_ask_language', title: '询问实现语言', role: 'WORK' }
+  ]
+  // 回放：提议帧带着重排路线与补人键（后端随落库一起给出）
+  const replay = turnsFromEvents([
+    event(1, 'user', '做一个井字棋小游戏'),
+    event(2, 'plan', planJson({ addedKeys: ['game_implement'], replannedRoute: route }))
+  ])
+  // 直播：同一轮旧口径（不带重排路线 / 补人键），模拟直播那一拍与回放的差异
+  const live = turnsFromEvents([
+    event(1, 'user', '做一个井字棋小游戏'),
+    event(2, 'plan', planJson())
+  ])
+  const replayAssistant = replay.find((turn) => turn.role === 'assistant') as ChatTurn
+  const liveAssistant = live.find((turn) => turn.role === 'assistant') as ChatTurn
+  const liveUser = live.find((turn) => turn.role === 'user') as ChatTurn
+
+  const liveRound = buildMaRoundConversation({
+    turn: liveAssistant,
+    plan: turnSections(liveAssistant.blocks).plan
+  })
+  assert.ok(liveRound)
+  assert.equal(liveRound.messages.filter((message) => (message.replannedProgress?.length || 0) > 0).length, 0,
+    '直播那一拍缺重排路线，补人后的新规划此时还看不见')
+
+  // 本地时间线多出那句落库前失败的提问（以及它带出的失败轮）
+  const local: ChatTurn[] = [
+    liveUser,
+    liveAssistant,
+    {
+      key: 'wb-u-lost',
+      role: 'user',
+      text: '这句在落库前失败',
+      blocks: [],
+      phase: 'done',
+      status: 'done',
+      startTime: 0
+    }
+  ]
+
+  const merged = alignTurnsAfterRun(local, replay, true)
+  const mergedAssistant = merged.find((turn) => turn.role === 'assistant') as ChatTurn
+  const mergedRound = buildMaRoundConversation({
+    turn: mergedAssistant,
+    plan: turnSections(mergedAssistant.blocks).plan
+  })
+  const replayRound = buildMaRoundConversation({
+    turn: replayAssistant,
+    plan: turnSections(replayAssistant.blocks).plan
+  })
+  assert.ok(mergedRound)
+  assert.ok(replayRound)
+
+  // 规划条与补人后的新规划逐项与刷新回放一致
+  assert.deepEqual(mergedRound.progress, replayRound.progress, '第一轮规划条取回放')
+  assert.deepEqual(
+    mergedRound.messages.map((message) => message.replannedProgress?.map((step) => step.title)),
+    replayRound.messages.map((message) => message.replannedProgress?.map((step) => step.title)),
+    '补人后挂在提议正文处的新规划取回放'
+  )
+  assert.deepEqual(mergedRound.progress.map((step) => step.title), ['询问实现语言', '游戏玩法设计'],
+    '第一轮规划条仍只画开跑成员')
+  assert.equal(merged.some((turn) => turn.text === '这句在落库前失败'), false,
+    '没落库的那句不保留，也不作为留整份直播的理由')
 })

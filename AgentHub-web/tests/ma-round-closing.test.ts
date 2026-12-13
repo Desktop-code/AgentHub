@@ -572,6 +572,86 @@ test('综述成功时思考折叠仍在正文上面，与成员卡同一处；�
   assert.match(card, /思考与工具执行过程/)
   // 折叠只画推理正文；没有思考文本时投影不塞 step，这里也就不会画空折叠
   assert.match(card, /v-if="actorThinkingText\(card\)"/)
+  // 思考来源：JSON 的 modelThinking 优先，没有时用收口身份自己到达的推理块兜底
   assert.match(readSrc('src/components/runtime/ma/maRoundConversation.ts'),
-    /steps: thinking \? \[\{ type: 'reasoning',/)
+    /const steps: ProcessStep\[\] = thinking\s*\n\s*\? \[\{ type: 'reasoning',/)
+})
+
+test('综述 JSON 没带思考文本时，收口身份自己的推理块仍要放出折叠', () => {
+  /*
+   * 直播里综述的思考可能先以 reasoning 增量块到达，收口 JSON 只带 modelSummary；
+   * 旧数据同样可能没有 modelThinking 字段。这两种情况都要靠同一位收口身份真实到达的
+   * 推理块补出「思考与工具执行过程」，否则正文有、折叠永远没有。
+   */
+  const json = JSON.stringify({
+    roundClosing: true,
+    planId: 'ma-plan-740',
+    text: '游戏实现：已写好',
+    lanes: [{ members: [{ name: '游戏实现', conclusion: '已写好' }] }],
+    artifacts: [],
+    modelSummary: '本轮已交付实现。'
+  })
+  const turn = turnOf([
+    block({ kind: 'route', text: '路由到 游戏研发团队', participantName: '游戏研发团队', participantKind: 'scheme' }),
+    block({ kind: 'route', text: '路由到 游戏实现', participantName: '游戏实现', participantId: 'p-impl' }),
+    // 综述这次调用的思考：身份就是收口身份，先于收口 JSON 到达
+    block({
+      kind: 'reasoning',
+      text: '先核对各成员结论，再写综述。',
+      participantId: 'ma-close-ma-plan-740',
+      participantName: '游戏研发团队'
+    }),
+    block({
+      kind: 'assistant',
+      text: json,
+      participantId: 'ma-close-ma-plan-740',
+      participantName: '游戏研发团队'
+    })
+  ])
+  const conversation = buildMaRoundConversation({ turn, plan: plan() })
+  assert.ok(conversation)
+  const closing = conversation.messages.find((message) => message.key.startsWith('ma-closing:'))
+  assert.ok(closing)
+  assert.equal(closing.modelThinking, undefined, 'JSON 里没有思考文本就保持没有')
+  assert.equal(closing.card.answer, '本轮已交付实现。')
+  assert.equal(closing.card.steps.length, 1, '真实到达的推理块兜底成折叠')
+  assert.equal(closing.card.steps[0].type, 'reasoning')
+  assert.equal(closing.card.steps[0].text, '先核对各成员结论，再写综述。')
+
+  // 刷新回放读同一份块：折叠仍在
+  const replay = buildMaRoundConversation({ turn, plan: plan() })
+  assert.ok(replay)
+  const replayClosing = replay.messages.find((message) => message.key.startsWith('ma-closing:'))
+  assert.deepEqual(replayClosing?.card.steps, closing.card.steps)
+})
+
+test('收口身份没有推理块时不留空折叠；别人的推理块也不搬进收口卡', () => {
+  const json = JSON.stringify({
+    roundClosing: true,
+    planId: 'ma-plan-740',
+    text: '游戏实现：已写好',
+    lanes: [{ members: [{ name: '游戏实现', conclusion: '已写好' }] }],
+    artifacts: [],
+    modelSummary: '本轮已交付实现。'
+  })
+  const turn = turnOf([
+    block({ kind: 'route', text: '路由到 游戏研发团队', participantName: '游戏研发团队', participantKind: 'scheme' }),
+    block({ kind: 'route', text: '路由到 游戏实现', participantName: '游戏实现', participantId: 'p-impl' }),
+    // 成员自己的思考：不能因为「收口没思考」就被搬到收口卡上
+    block({ kind: 'reasoning', text: '实现思路。', participantId: 'p-impl', participantName: '游戏实现' }),
+    block({ kind: 'assistant', text: '完整源码在文件里', participantId: 'p-impl', participantName: '游戏实现' }),
+    block({
+      kind: 'assistant',
+      text: json,
+      participantId: 'ma-close-ma-plan-740',
+      participantName: '游戏研发团队'
+    })
+  ])
+  const conversation = buildMaRoundConversation({ turn, plan: plan() })
+  assert.ok(conversation)
+  const closing = conversation.messages.find((message) => message.key.startsWith('ma-closing:'))
+  assert.ok(closing)
+  assert.equal(closing.card.steps.length, 0, '这次没有思考就一张空折叠都不留')
+  const member = conversation.messages.find((message) => message.kind === 'member' && message.title === '游戏实现')
+  assert.ok(member?.card.steps.some((step) => step.text.includes('实现思路')), '成员自己的思考仍在他自己的卡上')
 })

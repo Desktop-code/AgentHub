@@ -51,6 +51,22 @@ public interface TraceRecorder {
     }
 
     /**
+     * 停等续跑：把「停等时已按本轮收口」的 trace 重新打开，继续在同一条链路上写步骤。
+     *
+     * <p>为什么需要：方案停在子专家询问处时这一轮已经收尾，用户点完选项卡 / 回答询问后
+     * 仍是同一轮的继续。续跑若新建一条 trace，一个对话在调用追踪里就会显示成多条链路。
+     * 实现了「重开」语义后，续跑步骤接在原来那条 traceId 上，库里仍只有一行。
+     *
+     * <p>默认空实现，理由同 {@link #resumeWorkflow(String)}。
+     *
+     * @param traceId 停等时记下的业务 traceId
+     * @return 可继续开步的范围；traceId 为空、行不存在或实现未接线时为空（调用方新开一条）
+     */
+    default Optional<ObsTraceScope> resumeConsole(String traceId) {
+        return Optional.empty();
+    }
+
+    /**
      * 追加一个 RUNNING 步骤。工作流编排节点用 TASK。
      *
      * @param scope 当前 trace

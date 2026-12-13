@@ -151,6 +151,25 @@ public final class GateReworkPolicy {
      * @return 动作；闸门不存在时按通过处理（没有闸门就没有回修）
      */
     public Decision decide(String gateKey, MaGateResult result, int reworkCount, int missingRetries) {
+        return decide(gateKey, result, reworkCount, missingRetries, false);
+    }
+
+    /**
+     * 把一次闸门结论翻成可执行动作；额外认「到顶卡是否已经用过」。
+     *
+     * <p>到顶卡是同一闸门的最后一次选择机会：用户已经在上面点过「让检查再判一次」后，
+     * 这次复检仍不通过时不能再弹同一张卡。已用过的到顶卡按当前结论收束；
+     * 若本轮计划还漏着已启用的交付候选，调用方会先尝试动态补人（提议仍要确认）。
+     *
+     * @param gateKey           闸门路由键
+     * @param result            本次闸门结论；没有调用工具时为空
+     * @param reworkCount       该闸门已经发生的回修轮次
+     * @param missingRetries    同一处缺结论已经「重新检查」过的次数
+     * @param capRecheckUsed    true 表示这张到顶卡已经用过「再判一次」
+     * @return 动作；闸门不存在时按通过处理
+     */
+    public Decision decide(String gateKey, MaGateResult result, int reworkCount, int missingRetries,
+                           boolean capRecheckUsed) {
         MaPlanGate gate = gateOf(gateKey);
         if (gate == null) {
             // 没有声明就没有回修：保持既有「正常跑完」语义，不把普通成员误当闸门
@@ -177,6 +196,11 @@ public final class GateReworkPolicy {
         if (result.failedWithUnmet()) {
             int limit = gate.maxRounds();
             if (reworkCount >= limit) {
+                if (capRecheckUsed) {
+                    // 到顶卡只能用一次：已经再判过仍不通过，按当前结论收束，不再出选择卡
+                    return Decision.conclude(exhaustedChoice(reworkCount, limit),
+                            "回修到顶后已再判一次仍未通过，按当前结论收束");
+                }
                 return Decision.pause(exhaustedChoice(reworkCount, limit),
                         MaDynamicAddTexts.TRIGGER_GATE_EXHAUSTED_NOTE);
             }
@@ -329,10 +353,12 @@ public final class GateReworkPolicy {
     public enum Action {
         /** 通过：继续名单下一位，或本轮收成完成 */
         PASS,
-        /** 不通过且未到上限：交回交付者补课，再回闸门复检 */
+        /** 不通过且未到上限：交回交付者修复，再回闸门复检 */
         REWORK,
         /** 停等问用户：缺结论 / 任务可能理解有误 / 回修到顶 */
-        PAUSE
+        PAUSE,
+        /** 到顶卡已用过且仍不通过：按当前结论收束，不再出选择卡 */
+        CONCLUDE
     }
 
     /**
@@ -352,10 +378,10 @@ public final class GateReworkPolicy {
         }
 
         /**
-         * @return 交回补课动作
+         * @return 交回修复动作
          */
         static Decision rework() {
-            return new Decision(Action.REWORK, null, "检查不通过，交回交付者补课");
+            return new Decision(Action.REWORK, null, "检查不通过，交回交付者修复");
         }
 
         /**
@@ -365,6 +391,15 @@ public final class GateReworkPolicy {
          */
         static Decision pause(AgentChoice choice, String note) {
             return new Decision(Action.PAUSE, choice, note);
+        }
+
+        /**
+         * @param choice 原始到顶选项（只作动态补人提议的挂起来源，不再推给用户）
+         * @param note   收束说明
+         * @return 按当前结论收束动作
+         */
+        static Decision conclude(AgentChoice choice, String note) {
+            return new Decision(Action.CONCLUDE, choice, note);
         }
     }
 }

@@ -582,12 +582,13 @@ public class RouterTrialExecutor {
             List<FixedSequenceContext.PriorStep> prior = new ArrayList<>();
             for (MaPauseMember member : state.getDone()) {
                 prior.add(new FixedSequenceContext.PriorStep(member.getParticipantName(),
-                        member.getAnswer(), member.isFailed()));
+                        member.getAnswer(), member.isFailed(), filesOf(member.getTurn())));
             }
             if (handOffToNext) {
                 // 交接给下一位时，询问者的成文结论必须进摘要：下一位要知道前面已经问清了什么
                 prior.add(new FixedSequenceContext.PriorStep(handOffLabel(paused),
-                        state.getPausedAnswer(), false));
+                        state.getPausedAnswer(), false,
+                        paused == null ? List.of() : filesOf(paused.getTurn())));
             }
             String firstModelText = handOffToNext
                     ? resumeHandoffText(state, prior, intents.get(0), reply)
@@ -667,9 +668,9 @@ public class RouterTrialExecutor {
             List<MaPauseMember> stepSources = resumeStepSources(handOffToNext, paused, state.getRemaining(),
                     intents.size());
             /*
-             * 动态加人已确认：全链路只有这里真正改名单——同一 planId 升版、新人追加进队列，
-             * 已交卷成员不重跑。闸门触发先跑新人、随后复检同一闸门；主纠错触发用新人接替
-             * 刚被交回的那位（它已交过 N 版，不再重派），并把上一版产物带进前置摘要。
+             * 动态加人已确认：全链路只有这里真正改名单。续跑按模型给出的新计划顺序走，
+             * 已经交卷的步骤不重跑。闸门触发时，排在新人后面的检查会再跑；
+             * 主纠错触发时，刚被交回的那位已经跑过，不再重派，上一版产物带进前置摘要。
              * 未确认（用户在确认卡上选了「不补」）在上层就已经交回到顶询问，走不到这里。
              */
             Optional<RouterThenSequenceTopology.ConfirmedAdd> confirmed = roundPlan == null
@@ -680,43 +681,76 @@ public class RouterTrialExecutor {
             boolean resumePassFirst = true;
             if (confirmed.isPresent()) {
                 RouterThenSequenceTopology.ConfirmedAdd add = confirmed.get();
-                List<RoutedIntent> nextIntents = new ArrayList<>(add.addedIntents());
-                List<MaPauseMember> nextSources = new ArrayList<>(add.addedIntents().size());
-                for (int i = 0; i < add.addedIntents().size(); i++) {
-                    nextSources.add(null);
+                Set<String> finished = new LinkedHashSet<>();
+                for (MaPauseMember doneMember : state.getDone() == null ? List.<MaPauseMember>of() : state.getDone()) {
+                    if (doneMember != null && doneMember.getRouteKey() != null && !doneMember.getRouteKey().isBlank()) {
+                        finished.add(doneMember.getRouteKey().trim());
+                    }
                 }
-                if (add.gateTrigger()) {
-                    // 闸门仍在队列首位：新人交卷后必须再复检同一闸门
-                    nextIntents.addAll(intents);
-                    nextSources.addAll(stepSources);
-                } else {
-                    // 主纠错：刚被交回的那位由新人接替，不再重派
-                    if (!intents.isEmpty()) {
-                        nextIntents.addAll(intents.subList(1, intents.size()));
-                        nextSources.addAll(stepSources.subList(1, stepSources.size()));
+                if (!add.gateTrigger()) {
+                    // 主纠错：刚被交回的那位已经交过卷，由新计划里还没跑的人接上
+                    if (paused != null && paused.getRouteKey() != null && !paused.getRouteKey().isBlank()) {
+                        finished.add(paused.getRouteKey().trim());
                     }
                     String replacedAnswer = state.getPausedAnswer();
                     MaPauseMember replaced = state.getPausedMember();
                     if (replaced != null && replacedAnswer != null && !replacedAnswer.isBlank()) {
-                        // 新人要看到上一版偏离产物，才能补上缺口
                         prior.add(new FixedSequenceContext.PriorStep(replaced.getParticipantName(),
-                                replacedAnswer, replaced.isFailed()));
+                                replacedAnswer, replaced.isFailed(), filesOf(replaced.getTurn())));
+                    }
+                }
+                Map<String, RoutedIntent> intentByKey = new LinkedHashMap<>();
+                for (RoutedIntent intent : gatePool) {
+                    String key = intentKeyOf(intent);
+                    if (!key.isEmpty()) {
+                        intentByKey.putIfAbsent(key, intent);
                     }
                 }
                 for (RoutedIntent addedIntent : add.addedIntents()) {
-                    gatePool.add(addedIntent);
+                    String key = intentKeyOf(addedIntent);
+                    if (!key.isEmpty()) {
+                        intentByKey.put(key, addedIntent);
+                        gatePool.add(addedIntent);
+                    }
+                }
+                List<RoutedIntent> nextIntents = new ArrayList<>();
+                List<MaPauseMember> nextSources = new ArrayList<>();
+                List<MaPlanMember> pendingMembers = RouterThenSequenceTopology.pendingAfterAdd(
+                        roundPlan.plan().members(), finished);
+                // 新计划里的序号按整份名单算：普通上场句与开场规划条上的 1、2、3 同源
+                List<MaPlanMember> planMembers = roundPlan.plan().members();
+                for (MaPlanMember member : pendingMembers) {
+                    RoutedIntent intent = intentByKey.get(member.key().trim().toLowerCase(java.util.Locale.ROOT));
+                    if (intent == null) {
+                        throw new TrialFailure("补人后的计划成员「" + member.key()
+                                + "」已停用或被移出方案，无法继续这条运行");
+                    }
+                    String task = member.task() == null ? "" : member.task().trim();
+                    /*
+                     * 这些步骤在新计划里都是普通上台：路由文案按新计划的派工口径重新生成，
+                     * 不能沿用停等快照里那条意图的路由句——它可能是补课 / 复检的机械句
+                     * （「修复完成，交给 X 复检」），前端按机械词认访次，普通上场会被读成又一次复检。
+                     * 真正的复检仍由执行侧在回修时单独给出那句文案，不受这里影响。
+                     */
+                    String routeLine = RouterTexts.serialRouteLine("本轮计划 ", intent.candidate(),
+                            planPositionOf(planMembers, member), planMembers.size());
+                    nextIntents.add(new RoutedIntent(intent.candidate(),
+                            task.isEmpty() ? intent.subQuery() : task, intent.reason(), routeLine));
+                    // 按新计划的普通步上场：不沿用停等前的补课 / 复检步骤类型
+                    nextSources.add(null);
+                }
+                if (nextIntents.isEmpty()) {
+                    throw new TrialFailure("补人后的计划里没有还要执行的步骤");
                 }
                 gatePolicy = GateReworkPolicy.ofLocked(roundPlan.gates(), gatePool);
                 resumeScope = resumeScope.withPlanVersion(add.version());
-                // 第一位已是新人：不能再套用「刚被询问那位」的覆盖输入，也不再放行到顶
+                // 第一位已是新计划里还没跑的人：不能再套用「刚被询问那位」的覆盖输入，也不再放行到顶
                 firstModelText = null;
                 resumePassFirst = false;
                 intents = List.copyOf(nextIntents);
                 /*
-                 * 新人的步骤来源按设计就是 null（它没有停等来源，按普通步上场），
-                 * 不能用 List.copyOf 拷贝——那会因 null 元素直接抛 NPE，续跑在
-                 * 新人上场前就整段失败。这里保留 null，交给 ChildRunner.buildResumeQueue
-                 * 按普通步处理。
+                 * 步骤来源按设计就是 null（按普通步上场），不能用 List.copyOf 拷贝——
+                 * 那会因 null 元素直接抛 NPE。这里保留 null，交给 ChildRunner.buildResumeQueue。
                  */
                 stepSources = new ArrayList<>(nextSources);
             }
@@ -797,6 +831,62 @@ public class RouterTrialExecutor {
             MaRoundPlanScope.clear();
             RouteSpan.unbind(trace);
         }
+    }
+
+    /**
+     * @param intent 成员意图
+     * @return 小写路由键；缺失时为空串
+     */
+    private static String intentKeyOf(RoutedIntent intent) {
+        if (intent == null || intent.candidate() == null || intent.candidate().route() == null
+                || intent.candidate().route().getRouteKey() == null) {
+            return "";
+        }
+        return intent.candidate().route().getRouteKey().trim().toLowerCase(java.util.Locale.ROOT);
+    }
+
+    /**
+     * 成员在新计划里的执行序号（1 起）。
+     *
+     * <p>补人确认后的普通上场句要和开场规划条读同一份序号（1、2、3），
+     * 不能按「还剩几步」重新编号，否则同一位成员在计划卡与派工句上的序号会对不上。
+     *
+     * @param members 新计划整份名单
+     * @param member  待定位的成员
+     * @return 1 起的执行序号；找不到时按第 1 位兜底（成员必然来自同一份名单，正常不会发生）
+     */
+    private static int planPositionOf(List<MaPlanMember> members, MaPlanMember member) {
+        if (members == null || member == null || member.key() == null) {
+            return 1;
+        }
+        String key = member.key().trim();
+        for (int i = 0; i < members.size(); i++) {
+            MaPlanMember one = members.get(i);
+            if (one != null && one.key() != null && one.key().trim().equalsIgnoreCase(key)) {
+                return i + 1;
+            }
+        }
+        return 1;
+    }
+
+    /**
+     * 从停等快照里的成员终态取产物文件名。
+     *
+     * <p>续跑时前面成员的产物路径只留在快照的 turn 里；前置摘要带上文件名，
+     * 后面按计划上场的成员才能沿用原文件。
+     *
+     * @param turn 成员完整终态；可空
+     * @return 去重后的产物文件名；没有时为空列表
+     */
+    private static List<String> filesOf(TrialTurn turn) {
+        if (turn == null || turn.getFiles() == null) {
+            return List.of();
+        }
+        return turn.getFiles().stream()
+                .map(file -> file == null || file.fileName() == null ? "" : file.fileName().trim())
+                .filter(name -> !name.isEmpty())
+                .distinct()
+                .toList();
     }
 
     /**

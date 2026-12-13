@@ -272,7 +272,7 @@ public final class RoundPlanClosing {
             Document updated = new Document(doc.planId(), doc.schemeName(), doc.depth(), doc.text(), body,
                     doc.participantId(), doc.artifacts());
             list.set(index, updated);
-            pushUpdate(progress, updated);
+            pushUpdate(progress, doc.bodyJson(), updated);
             return true;
         }
         return false;
@@ -308,20 +308,36 @@ public final class RoundPlanClosing {
     }
 
     /**
-     * 同一张收口卡上的综述更新：只推正文，不重新 begin（避免「参与者 begin 撞车」告警）。
+     * 同一张收口卡上的综述更新：先摘掉旧的一份，再推新的，不重新 begin（避免「参与者 begin 撞车」告警）。
      *
      * <p>正文仍走当前归属；先显式声明归属，确保并行 / 续跑后这段附加文字不会落到别人卡上。
      * 推送失败不回滚已经替换的待落库文档。
      *
-     * @param progress 直播出口；可空
-     * @param doc      已带综述的收口
+     * <p>为什么要先摘：同一参与者再推一段 JSON 会在直播镜像里拼成 {@code {...}{...}}。
+     * 刷新 / 续跑读这份镜像时尾部不是合法 JSON，综述正文与思考会一起丢掉
+     * （看起来就是「正文有、思考折叠没有」）。摘掉后只留最新一份，直播与回放同源。
+     *
+     * @param progress     直播出口；可空
+     * @param previousBody 上一次推出去的收口 JSON；空则只追加
+     * @param doc          已带综述的收口
      */
-    private static void pushUpdate(TrialProgress progress, Document doc) {
+    private static void pushUpdate(TrialProgress progress, String previousBody, Document doc) {
         if (progress == null) {
             return;
         }
         try {
             progress.attributeParticipant(doc.participantId());
+            /*
+             * 摘旧推新：两份正文同一张卡，留最新的一份即可；摘不到时（体积被截断）仍追加，前端按最后一份解析。
+             * 撤回单独兜住异常：它失败最多退回「追加两份」，不能让新的一份也推不出去。
+             */
+            try {
+                if (previousBody != null && !previousBody.isBlank() && !previousBody.equals(doc.bodyJson())) {
+                    progress.assistantRetracted(previousBody);
+                }
+            } catch (RuntimeException ex) {
+                log.warn("方案收口综述旧正文撤回失败 planId={} type={}", doc.planId(), ex.getClass().getSimpleName());
+            }
             progress.assistant(doc.bodyJson());
         } catch (RuntimeException ex) {
             // 直播失败不推翻已成功的收口；刷新后仍从落库 JSON 读到综述

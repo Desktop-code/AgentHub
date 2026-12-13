@@ -36,11 +36,11 @@ import java.util.Set;
  *
  * <p>硬边界（不靠提示词自觉）：
  * <ul>
- *   <li>只追加、不删改：合并名单必须保留原有成员前缀（key 与依赖逐项相同）；</li>
- *   <li>只从「本轮尚未上场、且不是检查 / 询问 / 委托目标」的候选里选；</li>
+ *   <li>模型输出加人后的整份计划；平台只校验，不把新人接到原顺序末尾，也不自己改顺序；</li>
+ *   <li>已有成员必须保留且相对顺序不变，新人从「尚未上场、且不是检查 / 询问 / 委托目标」的候选里选；</li>
  *   <li>同一落定点最多补 {@value MaDynamicAddTexts#MAX_ADDITIONS_PER_POINT} 位，
  *       整轮最多 {@value MaDynamicAddTexts#MAX_ADDITIONS_PER_PLAN} 位；</li>
- *   <li>追加成员的依赖只能指向<b>已交卷</b>成员或更早追加的成员，避免与闸门互相等成死锁。</li>
+ *   <li>校验与开跑计划同一套：闸门必须在计划里，并排在它所检查的交付之后。不通过就把原因交回模型重写。</li>
  * </ul>
  *
  * <p>降级：没有方案主模型、没有规划 Skill、模型超时、输出不可解析、校验不过——
@@ -64,7 +64,7 @@ public class MaDynamicAdd {
     /**
      * @param react     单轮模型调用（同一套 AgentScope 出站）
      * @param prompts   计划提示装配（补人复用候选目录与 Skill）
-     * @param validator 平台计划校验
+     * @param validator 平台计划校验（与开跑计划同一套）
      * @param skills    协调规划 Skill 正文
      * @param answers   模型解析（方案判路由 / 汇总模型优先）
      */
@@ -82,17 +82,18 @@ public class MaDynamicAdd {
      * 一次合法的补人结果。成员 / 闸门是**整份新版本**，可直接交给
      * {@link SchemeRoundPlanTracker#revise(List, List)}；intents 只含追加成员。
      *
-     * @param members     新版本完整成员（原成员前缀 + 追加成员）
-     * @param gates       新版本闸门声明（与旧版相同）
-     * @param intents     追加成员的执行意图（顺序与 members 尾部一致）
-     * @param addedKeys   追加成员路由键
-     * @param addedTitles 追加成员展示名
-     * @param noteLine    方案主短交接句
-     * @param reasoning   补人模型的思考；没有时为空串
+     * @param members        模型给出的整份新计划（已有成员相对顺序不变，新人插在模型选定的位置）
+     * @param gates          按新计划校验出来的闸门声明（回修轮次沿用旧闸门）
+     * @param intents        追加成员的执行意图
+     * @param addedKeys      追加成员路由键
+     * @param addedTitles    追加成员展示名
+     * @param noteLine       方案主短交接句
+     * @param reasoning      补人模型的思考；没有时为空串
+     * @param replannedRoute 模型这次给出的执行计划（补人文字与下面那一小行用它展示）
      */
     public record Revision(List<MaPlanMember> members, List<MaPlanGate> gates, List<RoutedIntent> intents,
                            List<String> addedKeys, List<String> addedTitles, String noteLine,
-                           String reasoning) {
+                           String reasoning, List<MaPlanMember> replannedRoute) {
     }
 
     /**
@@ -216,11 +217,17 @@ public class MaDynamicAdd {
                         ex.getClass().getSimpleName());
                 return Optional.empty();
             }
-            Outcome outcome = read(reply, members, doneKeys, available, roster, room, cap);
+            Outcome outcome = read(reply, members, tracker.plan().gates(), available, roster, candidates, room, cap);
+            if (outcome.declined()) {
+                // 模型看过候选后决定不加人：按现有停等收口，不改名单
+                log.info("动态加人：模型没有追加成员，按现有停等路径收口 planId={}", tracker.planId());
+                return Optional.empty();
+            }
             if (outcome.errors().isEmpty()) {
                 List<RoutedIntent> intents = new ArrayList<>(outcome.added().size());
                 List<String> titles = new ArrayList<>(outcome.added().size());
                 List<String> keys = new ArrayList<>(outcome.added().size());
+                int total = outcome.plan().size();
                 for (MaPlanMember added : outcome.added()) {
                     Candidate candidate = candidateOf(available, added.key());
                     if (candidate == null) {
@@ -230,27 +237,26 @@ public class MaDynamicAdd {
                     keys.add(added.key());
                     intents.add(new RoutedIntent(candidate,
                             added.task().isBlank() ? userText : added.task(), "方案主动态补人",
-                            RouterTexts.serialRouteLine("动态补人 ", candidate, members.size() + intents.size() + 1,
-                                    members.size() + outcome.added().size())));
+                            RouterTexts.serialRouteLine("动态补人 ", candidate,
+                                    indexOf(outcome.plan(), added.key()), total)));
                 }
                 if (intents.isEmpty()) {
                     return Optional.empty();
                 }
-                List<MaPlanMember> merged = new ArrayList<>(members);
-                merged.addAll(outcome.added());
                 int nextVersion = tracker.version() + 1;
+                // 补人文字处展示模型这次给出的整份计划；确认前不改名单、不升版本
                 log.info("动态加人通过平台校验 planId={} version={} added={} trigger={}",
                         tracker.planId(), nextVersion, keys, trigger);
-                return Optional.of(new Revision(List.copyOf(merged), tracker.plan().gates(), List.copyOf(intents),
+                return Optional.of(new Revision(outcome.plan(), outcome.gates(), List.copyOf(intents),
                         List.copyOf(keys), List.copyOf(titles),
-                        MaDynamicAddTexts.noteLine(titles, nextVersion), thinking.toString()));
+                        MaDynamicAddTexts.noteLine(titles, nextVersion), thinking.toString(), outcome.plan()));
             }
             lastErrors = outcome.errors();
             log.warn("动态加人输出不合法 planId={} attempt={}/{} errors={}", tracker.planId(),
                     attempt + 1, MaDynamicAddTexts.MAX_REVISIONS + 1, lastErrors);
             // 只把失败原因交回模型重写；平台不改名单、不补人、不重排
-            payload = basePayload + "\n\n【上一次补人不合法，请只重写要追加的成员】\n- "
-                    + String.join("\n- ", lastErrors) + "\n只输出 JSON，不要解释。";
+            payload = basePayload + "\n\n【上一次计划不合法，请整份重写】\n- "
+                    + String.join("\n- ", lastErrors) + "\n只输出完整 JSON，不要解释。";
         }
         log.info("动态加人连续 {} 次不合法，按现有停等路径收口 planId={} errors={}",
                 MaDynamicAddTexts.MAX_REVISIONS + 1, tracker.planId(), lastErrors);
@@ -260,130 +266,197 @@ public class MaDynamicAdd {
     /**
      * 一次解析结果。
      *
-     * @param added  通过校验的追加成员（姓名 / 角色已由校验器归一）
-     * @param errors 不合法原因；空表示可用
+     * @param plan     模型给出的整份计划；不合法或决定不加人时为空
+     * @param added    相对当前计划新出现的成员
+     * @param gates    按新计划算出的闸门声明
+     * @param errors   不合法原因；空表示可用或模型决定不加人
+     * @param declined true 表示计划合法，但模型没有加人
      */
-    private record Outcome(List<MaPlanMember> added, List<String> errors) {
+    private record Outcome(List<MaPlanMember> plan, List<MaPlanMember> added, List<MaPlanGate> gates,
+                           List<String> errors, boolean declined) {
+
+        /** @param errors 失败原因 @return 不合法结果 */
+        private static Outcome invalid(List<String> errors) {
+            return new Outcome(List.of(), List.of(), List.of(), errors, false);
+        }
+
+        /** @return 模型决定维持当前计划、不加人 */
+        private static Outcome noAddition() {
+            return new Outcome(List.of(), List.of(), List.of(), List.of(), true);
+        }
     }
 
     /**
-     * 解析模型输出并做平台校验。
+     * 解析模型输出的整份计划，并按开跑计划那一套做平台校验。
      *
-     * <p>把「原名单 + 追加成员」拼成整份计划交给 {@link SchemePlanValidator}：
-     * 候选启用、非空、无环、依赖指向更早成员、人数上限、显式闸门仍在——
-     * 全部沿用首次计划那一套，不另立一套校验口径。
+     * <p>不把原名单前缀拼回去，也不把新人接到末尾。模型少了已有成员、对调了已有成员、
+     * 或闸门没排在它所检查的交付之后，都把原因交回模型重写。
      *
-     * @param raw       模型正文
-     * @param members   当前计划成员
-     * @param doneKeys  已交卷成员键（追加成员的依赖只能落在这里或更早的追加成员上）
-     * @param available 可补候选
-     * @param roster    当前名单的执行意图（提供原成员候选）
-     * @param room      本次最多补几位
-     * @param cap       平台人数上限
+     * @param raw        模型正文
+     * @param members    当前计划成员
+     * @param gates      当前闸门声明（回修轮次与收口方式沿用，交回目标按新计划重算）
+     * @param available  可补候选
+     * @param roster     当前名单的执行意图（提供原成员候选）
+     * @param candidates 本方案本轮已启用候选
+     * @param room       本次最多补几位
+     * @param cap        平台人数上限
      * @return 解析结果
      */
-    private Outcome read(String raw, List<MaPlanMember> members, Set<String> doneKeys,
-                         List<Candidate> available, List<RoutedIntent> roster, int room, int cap) {
+    private Outcome read(String raw, List<MaPlanMember> members, List<MaPlanGate> gates,
+                         List<Candidate> available, List<RoutedIntent> roster, List<Candidate> candidates,
+                         int room, int cap) {
         JsonNode root = readJson(raw);
         if (root == null) {
-            return new Outcome(List.of(), List.of("补人输出不是可解析的 JSON 对象"));
+            return Outcome.invalid(List.of("补人输出不是可解析的 JSON 对象"));
         }
         JsonNode array = root.isArray() ? root : root.path("members");
-        if (!array.isArray()) {
-            return new Outcome(List.of(), List.of("补人输出缺少 members 数组"));
-        }
-        if (array.isEmpty()) {
-            return new Outcome(List.of(), List.of("没有可追加的成员，请只输出确实能补上缺口的成员"));
-        }
-        if (array.size() > room) {
-            return new Outcome(List.of(), List.of("本次最多补 " + room + " 位，请只挑最关键的一位"));
-        }
-        // 合并名单：原成员原样在前，追加成员按模型顺序在后；平台只校验、不重排
-        List<Map<String, Object>> merged = new ArrayList<>(members.size() + array.size());
-        Set<String> existingKeys = new LinkedHashSet<>();
-        for (MaPlanMember member : members) {
-            Map<String, Object> one = new LinkedHashMap<>();
-            one.put("key", member.key());
-            one.put("task", member.task());
-            one.put("dependsOn", member.dependsOn());
-            merged.add(one);
-            existingKeys.add(member.key().toLowerCase(Locale.ROOT));
-        }
-        int addedFrom = merged.size();
-        for (JsonNode item : array) {
-            String key = item == null ? "" : item.path("key").asText("").trim();
-            if (key.isEmpty()) {
-                return new Outcome(List.of(), List.of("追加成员缺少 key"));
-            }
-            if (existingKeys.contains(key.toLowerCase(Locale.ROOT))) {
-                return new Outcome(List.of(), List.of("成员「" + key + "」已在名单里，不能重复补人"));
-            }
-            Map<String, Object> one = new LinkedHashMap<>();
-            one.put("key", key);
-            one.put("task", item.path("task").asText(""));
-            one.put("dependsOn", nodeToList(item.path("dependsOn")));
-            merged.add(one);
-            existingKeys.add(key.toLowerCase(Locale.ROOT));
-        }
-        // 追加成员的依赖只能指向已交卷成员或更早的追加成员：避免与闸门互相等成死锁
-        List<String> dependencyErrors = new ArrayList<>();
-        Set<String> allowed = new LinkedHashSet<>();
-        for (String key : doneKeys) {
-            allowed.add(key.toLowerCase(Locale.ROOT));
-        }
-        for (int i = addedFrom; i < merged.size(); i++) {
-            String key = String.valueOf(merged.get(i).get("key"));
-            for (Object dep : (List<?>) merged.get(i).get("dependsOn")) {
-                String text = dep == null ? "" : String.valueOf(dep).trim();
-                if (!text.isEmpty() && !allowed.contains(text.toLowerCase(Locale.ROOT))) {
-                    dependencyErrors.add("成员「" + key + "」的依赖「" + text
-                            + "」必须指向已交卷或更早追加的成员，不能等一个还没交卷的人");
-                }
-            }
-            allowed.add(key.toLowerCase(Locale.ROOT));
-        }
-        if (!dependencyErrors.isEmpty()) {
-            return new Outcome(List.of(), dependencyErrors);
-        }
-        String json;
-        try {
-            json = JSON.writeValueAsString(Map.of("members", merged));
-        } catch (Exception ex) {
-            return new Outcome(List.of(), List.of("补人 JSON 组装失败：" + ex.getClass().getSimpleName()));
+        if (!array.isArray() || array.isEmpty()) {
+            return Outcome.invalid(List.of("计划不能为空，必须输出加人后的完整 members 数组"));
         }
         // 校验用候选 = 本轮已启用候选 + 原成员候选（原成员即使中途被停用也不能因此判非法）
         List<Candidate> forValidation = new ArrayList<>();
         Set<String> seen = new LinkedHashSet<>();
-        for (Candidate candidate : available) {
-            String key = keyOf(candidate).toLowerCase(Locale.ROOT);
-            if (!key.isEmpty() && seen.add(key)) {
-                forValidation.add(candidate);
-            }
+        for (Candidate candidate : candidates == null ? List.<Candidate>of() : candidates) {
+            addCandidate(forValidation, seen, candidate);
         }
         for (Candidate candidate : candidatesOf(members, roster)) {
-            String key = keyOf(candidate).toLowerCase(Locale.ROOT);
-            if (!key.isEmpty() && seen.add(key)) {
-                forValidation.add(candidate);
-            }
+            addCandidate(forValidation, seen, candidate);
         }
-        SchemePlanValidator.PlanResult result = validator.validate(json, forValidation, cap);
+        for (Candidate candidate : available == null ? List.<Candidate>of() : available) {
+            addCandidate(forValidation, seen, candidate);
+        }
+        // 原样把模型正文交给开跑计划那套校验：不在这里改 key、task 或 dependsOn
+        SchemePlanValidator.PlanResult result = validator.validate(raw, forValidation, cap);
         if (!result.ok()) {
-            return new Outcome(List.of(), result.errors());
+            return Outcome.invalid(result.errors());
         }
-        if (result.members().size() <= addedFrom) {
-            return new Outcome(List.of(), List.of("补人后名单没有变长，请输出确实要追加的成员"));
+        List<String> orderErrors = originalOrderErrors(members, result.members());
+        if (!orderErrors.isEmpty()) {
+            return Outcome.invalid(orderErrors);
         }
-        // 前缀必须原样保留：平台不允许借补人删改已有成员
-        for (int i = 0; i < addedFrom; i++) {
-            MaPlanMember before = members.get(i);
-            MaPlanMember after = result.members().get(i);
-            if (!before.key().equalsIgnoreCase(after.key())
-                    || !before.dependsOn().equals(after.dependsOn())) {
-                return new Outcome(List.of(), List.of("补人输出改动了已有成员，只能追加、不能删改或重排"));
+        Set<String> originalKeys = new LinkedHashSet<>();
+        for (MaPlanMember member : members) {
+            originalKeys.add(member.key().toLowerCase(Locale.ROOT));
+        }
+        List<MaPlanMember> added = new ArrayList<>();
+        for (MaPlanMember member : result.members()) {
+            if (!originalKeys.contains(member.key().toLowerCase(Locale.ROOT))) {
+                added.add(member);
             }
         }
-        return new Outcome(List.copyOf(result.members().subList(addedFrom, result.members().size())),
-                List.of());
+        if (added.isEmpty()) {
+            return Outcome.noAddition();
+        }
+        if (added.size() > room) {
+            return Outcome.invalid(List.of("本次最多补 " + room + " 位，请只挑最关键的一位"));
+        }
+        List<String> poolErrors = new ArrayList<>();
+        for (MaPlanMember member : added) {
+            if (candidateOf(available, member.key()) == null) {
+                poolErrors.add("成员「" + member.key() + "」不在本次可补候选内，不能补检查 / 询问 / 委托目标或方案外的人");
+            }
+        }
+        if (!poolErrors.isEmpty()) {
+            return Outcome.invalid(poolErrors);
+        }
+        return new Outcome(result.members(), List.copyOf(added),
+                gatesOf(result.gateReworkTargets(), gates), List.of(), false);
+    }
+
+    /**
+     * 已有成员必须还在，而且相对顺序不变。新人可以插在任意位置。
+     *
+     * <p>这里只报错，不把人补回去、也不把顺序改回去。
+     *
+     * @param before 当前计划成员
+     * @param after  模型给出的计划成员
+     * @return 失败原因；顺序合法时为空
+     */
+    private static List<String> originalOrderErrors(List<MaPlanMember> before, List<MaPlanMember> after) {
+        List<String> expected = new ArrayList<>();
+        for (MaPlanMember member : before == null ? List.<MaPlanMember>of() : before) {
+            if (member != null && member.key() != null && !member.key().isBlank()) {
+                expected.add(member.key().trim().toLowerCase(Locale.ROOT));
+            }
+        }
+        Set<String> original = new LinkedHashSet<>(expected);
+        List<String> actual = new ArrayList<>();
+        for (MaPlanMember member : after == null ? List.<MaPlanMember>of() : after) {
+            if (member == null || member.key() == null) {
+                continue;
+            }
+            String key = member.key().trim().toLowerCase(Locale.ROOT);
+            if (original.contains(key)) {
+                actual.add(key);
+            }
+        }
+        if (actual.equals(expected)) {
+            return List.of();
+        }
+        return List.of("已有成员必须按原来的相对顺序保留，只能把新人插进计划，不能删人，也不能对调已有成员");
+    }
+
+    /**
+     * 按新计划的交回目标生成闸门声明，回修轮次与收口方式沿用旧闸门。
+     *
+     * <p>交回目标来自校验器，不在这里改成「原交付者」或「会写文件的人」。
+     *
+     * @param targets  闸门 key → 它所检查的交付者 key
+     * @param previous 当前闸门声明
+     * @return 新计划的闸门声明
+     */
+    private static List<MaPlanGate> gatesOf(Map<String, String> targets, List<MaPlanGate> previous) {
+        Map<String, MaPlanGate> old = new LinkedHashMap<>();
+        for (MaPlanGate gate : previous == null ? List.<MaPlanGate>of() : previous) {
+            if (gate != null && gate.gateKey() != null && !gate.gateKey().isBlank()) {
+                old.putIfAbsent(gate.gateKey().trim().toLowerCase(Locale.ROOT), gate);
+            }
+        }
+        if (targets == null || targets.isEmpty()) {
+            return List.of();
+        }
+        List<MaPlanGate> gates = new ArrayList<>();
+        for (Map.Entry<String, String> entry : targets.entrySet()) {
+            if (entry.getKey() == null || entry.getKey().isBlank()
+                    || entry.getValue() == null || entry.getValue().isBlank()) {
+                continue;
+            }
+            MaPlanGate before = old.get(entry.getKey().trim().toLowerCase(Locale.ROOT));
+            int rounds = before == null ? SchemePlanRoster.DEFAULT_GATE_REWORK_ROUNDS : before.maxRounds();
+            String exhaust = before == null ? MaPlanGate.ON_EXHAUST_STOP : before.onExhaust();
+            gates.add(new MaPlanGate(entry.getKey().trim(), entry.getValue().trim(), rounds, exhaust));
+        }
+        return List.copyOf(gates);
+    }
+
+    /**
+     * @param plan 计划成员
+     * @param key  成员键
+     * @return 从 1 开始的位置；找不到时为 1
+     */
+    private static int indexOf(List<MaPlanMember> plan, String key) {
+        if (plan == null || key == null) {
+            return 1;
+        }
+        for (int i = 0; i < plan.size(); i++) {
+            MaPlanMember member = plan.get(i);
+            if (member != null && key.equalsIgnoreCase(member.key())) {
+                return i + 1;
+            }
+        }
+        return 1;
+    }
+
+    /**
+     * @param target 候选收集目标
+     * @param seen   已收入的小写键
+     * @param candidate 候选
+     */
+    private static void addCandidate(List<Candidate> target, Set<String> seen, Candidate candidate) {
+        String key = keyOf(candidate).toLowerCase(Locale.ROOT);
+        if (!key.isEmpty() && seen.add(key)) {
+            target.add(candidate);
+        }
     }
 
     /**
@@ -482,23 +555,6 @@ public class MaDynamicAdd {
         } catch (Exception ex) {
             return null;
         }
-    }
-
-    /**
-     * @param node 依赖节点
-     * @return 依赖键列表；非数组按空处理
-     */
-    private static List<String> nodeToList(JsonNode node) {
-        if (node == null || !node.isArray()) {
-            return List.of();
-        }
-        List<String> deps = new ArrayList<>();
-        for (JsonNode item : node) {
-            if (item != null && item.isTextual() && !item.asText("").isBlank()) {
-                deps.add(item.asText("").trim());
-            }
-        }
-        return List.copyOf(deps);
     }
 
     /**

@@ -195,6 +195,14 @@ export interface ParticipantCard {
    * 多专家并行、串行交接、方案目标都不出 chips。
    */
   choice?: ParticipantChoiceView
+  /**
+   * 这一访次里先后出现的全部询问（含已答复回执），按发生顺序。
+   *
+   * <p>为什么单独一份：同一位成员在一次上场里可能先问范围、再问风格，
+   * 只用 {@link choice} 会只剩最后一次，前面已经选过的回执被顶掉。
+   * 只有方案投影会填这一项；为空时各渲染处退回单条 {@link choice}，单 Agent 不变。
+   */
+  choices?: ParticipantChoiceView[]
   /** 归到这个人气泡里的工具失败说明和 error 块 */
   errors: string[]
   /** 归到这个人气泡里的文件卡 */

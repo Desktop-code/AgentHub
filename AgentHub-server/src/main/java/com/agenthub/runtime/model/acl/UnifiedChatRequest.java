@@ -42,4 +42,43 @@ public class UnifiedChatRequest {
      */
     @Builder.Default
     private Map<String, Object> extensions = new LinkedHashMap<>();
+
+    /** 扩展键：本次出站要求模型返回思考（值为 {@link Boolean#TRUE}）；不支持的厂商按忽略处理 */
+    public static final String EXT_THINKING = "runtime.thinking";
+
+    /** 扩展键：本次思考预算（值为 {@link Integer} 或 null）；与 {@link #EXT_THINKING} 同时出现 */
+    public static final String EXT_THINKING_BUDGET = "runtime.thinkingBudget";
+
+    /**
+     * 标记本次出站要求思考。适配器按各自厂商语义翻译；不认识的厂商不得因此报错。
+     *
+     * @param budget 思考预算，可空；空表示只要开关、不指定上限
+     */
+    public void enableThinking(Integer budget) {
+        if (extensions == null) {
+            extensions = new LinkedHashMap<>();
+        }
+        extensions.put(EXT_THINKING, Boolean.TRUE);
+        if (budget != null) {
+            extensions.put(EXT_THINKING_BUDGET, budget);
+        }
+    }
+
+    /**
+     * @return 本次是否要求模型返回思考
+     */
+    public boolean wantsThinking() {
+        return extensions != null && Boolean.TRUE.equals(extensions.get(EXT_THINKING));
+    }
+
+    /**
+     * @return 本次思考预算；未指定或非法时为 null
+     */
+    public Integer thinkingBudget() {
+        if (extensions == null) {
+            return null;
+        }
+        Object value = extensions.get(EXT_THINKING_BUDGET);
+        return value instanceof Integer budget && budget > 0 ? budget : null;
+    }
 }

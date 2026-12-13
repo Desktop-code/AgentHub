@@ -12,7 +12,9 @@
  *    （用户 2026-11-04 拍板取消同轮短并）；
  * 4) 同挂在 AGENT 下的 LLM 与 TOOL 永远串行，禁止当两翼扇开；
  * 5) 汇总类（晚于全部 AGENT 结束的非 AGENT 步）统一排到所有 AGENT 之后，并带 aggregate 标记：
- *    拓扑要有分叉时画 N 路汇合，禁止当某个 AGENT 最后一步的兄弟续跑；
+ *    拓扑要有分叉时画 N 路汇合，禁止当某个 AGENT 最后一步的兄弟续跑。
+ *    根步骤在第一次停等就结束、之后挂在根上的非成员步，只有开工不早于全部成员结束才算汇总；
+ *    发生在成员子树还在继续时的那一拍，按执行序插回成员链，不排到子树右边，也不标汇总；
  * 6) 每个 AGENT 子树单独按自己的子节点分组，不用根层算法扫叶节点。
  *
  * 本文件不改 span 落库 parent_id、不改 MA 执行语义，也不参与右栏瀑布流。
@@ -48,6 +50,15 @@ export interface TraceLayoutContext {
   agentParallel: boolean
   /** 整条 trace 全部 AGENT 的最晚结束时刻；用于识别挂在 ROUTE 下的汇总 LLM */
   agentEndMs: number | null
+  /**
+   * 展示树的父子表。
+   *
+   * <p>{@link buildTraceTree} 在改挂之后填上。同层判断「是不是汇总」时，
+   * 非成员兄弟下面还在跑的成员也要算进结束时刻，否则续跑入口留在根上时
+   * 会被根上已经结束的成员提前标成汇总。直接调用 {@link groupSiblingSpans}
+   * 的旧用例不带这张表，仍只看同层 AGENT。
+   */
+  childMap?: Map<number, ObsSpan[]>
 }
 
 /** 布局的一项：单个步骤或一个并行组 */
@@ -90,6 +101,17 @@ export function resolveTraceLayoutContext(spans: ObsSpan[]): TraceLayoutContext 
  * <p>优先读任意 ROUTE 的 attrs `ma.template`；没有 attrs 时按 ROUTE 名称兜底。
  * 多个 ROUTE（嵌套编排）取写入序最早、且能识别出模板的那个。
  *
+ * <p>名称兜底分两档，顺序不能反：
+ * 1) 名称能点出具体编排（`router-then-sequence` / `critic-loop` / …）的 ROUTE；
+ * 2) 只有名称里带 `judge`、点不出具体编排的 ROUTE，才按判路由并行基线处理。
+ *
+ * <p>为什么分档：MA 一轮的 trace 里通常有两条 ROUTE——入口判路由的 `judge`，
+ * 和方案内部真正的编排（如 `router-then-sequence`）。两条都没写 attrs 时，
+ * 逐条按名称取「第一条认得出的」，会先在 `judge` 上落到并行基线，
+ * 把方案内部本来串行上场的成员画成并列。具体编排名比 `judge` 兜底更可信，
+ * 所以先找具体编排；一条都点不出来时才退回并行基线。真并行的 trace
+ * 只有 `judge` 一条 ROUTE，仍按并行画，不受这次影响。
+ *
  * @param spans 同一条 trace 的步骤
  * @return 模板码；无法识别返回 null（调用方按「多 AGENT 默认串」处理）
  */
@@ -98,13 +120,21 @@ export function resolveTraceTemplate(spans: ObsSpan[]): string | null {
     .filter((span) => span.spanType === 'ROUTE')
     .slice()
     .sort((a, b) => a.seq - b.seq || a.id - b.id)
+  // 1) 显式模板优先：写入序最早的那条为准
   for (const route of routes) {
     const raw = parseAttrs(route.attrsJson)['ma.template']
     if (typeof raw === 'string' && raw.trim()) {
       return raw.trim().toUpperCase()
     }
   }
-  // attrs 全缺（旧 trace）：用 ROUTE 名称兜底，名称也认不出则返回 null
+  // 2) attrs 全缺（旧 trace）：先找名称能点出具体编排的 ROUTE
+  for (const route of routes) {
+    const specific = specificTemplateFromRouteName(route.name)
+    if (specific) {
+      return specific
+    }
+  }
+  // 3) 只有 judge 这类点不出具体编排的名称：按判路由并行基线兜底
   for (const route of routes) {
     const inferred = templateFromRouteName(route.name)
     if (inferred) {
@@ -271,7 +301,64 @@ function orderSiblings(siblings: ObsSpan[], ctx: TraceLayoutContext): ObsSpan[] 
  * @return epoch 毫秒；都取不到时 null
  */
 function resolveAgentEndMs(siblings: ObsSpan[], ctx: TraceLayoutContext): number | null {
-  return latestAgentEndMs(siblings) ?? ctx.agentEndMs
+  const direct = latestAgentEndMs(siblings)
+  // 非成员兄弟（续跑入口）下面的成员结束得更晚：只用同层 AGENT 会把入口提前标成汇总
+  const nested = latestAgentEndBelowNonAgents(siblings, ctx.childMap)
+  if (direct == null) {
+    return nested ?? ctx.agentEndMs
+  }
+  if (nested == null) {
+    return direct
+  }
+  return Math.max(direct, nested)
+}
+
+/**
+ * 非成员兄弟的子树里，AGENT 的最晚结束时刻。
+ *
+ * <p>只往非成员下面走：同层 AGENT 自己的结束时刻已经由 {@link latestAgentEndMs} 计入。
+ * 再走进 AGENT 子树会把「兄弟 AGENT 已经结束、它内部还有更晚的模型步」误当成同层还没结束，
+ * 真正的汇总就被留在成员中间。
+ *
+ * @param siblings 同层兄弟
+ * @param childMap 展示树；没有时返回 null，调用方退回同层 AGENT
+ * @return epoch 毫秒；子树里没有 AGENT 时 null
+ */
+function latestAgentEndBelowNonAgents(
+  siblings: ObsSpan[],
+  childMap: Map<number, ObsSpan[]> | undefined
+): number | null {
+  if (!childMap) {
+    return null
+  }
+  let latest: number | null = null
+  const seen = new Set<number>()
+  const stack: ObsSpan[] = []
+  for (const span of siblings) {
+    if (isAgent(span)) {
+      continue
+    }
+    for (const child of childMap.get(span.id) ?? []) {
+      stack.push(child)
+    }
+  }
+  while (stack.length) {
+    const span = stack.pop()
+    if (!span || seen.has(span.id)) {
+      continue
+    }
+    seen.add(span.id)
+    if (isAgent(span)) {
+      const end = endMsOf(span)
+      if (end != null) {
+        latest = latest == null ? end : Math.max(latest, end)
+      }
+    }
+    for (const child of childMap.get(span.id) ?? []) {
+      stack.push(child)
+    }
+  }
+  return latest
 }
 
 /**
@@ -390,7 +477,149 @@ export function buildTraceTree(spans: ObsSpan[]): TraceTreeIndex {
       roots.push(span)
     }
   }
-  return { childMap, roots, ctx: resolveTraceLayoutContext(sorted), byId }
+  // 根上停等提前结束时，中途挂在根上的非成员步按发生时间回到成员链；真正的收口仍留在根上
+  const placedRoots = rehomeMidRunRootSteps(roots, childMap, byId, sorted)
+  const ctx = resolveTraceLayoutContext(sorted)
+  // 改挂已经写进这张表：汇总判定要看到续跑入口下面还在跑的成员
+  ctx.childMap = childMap
+  return { childMap, roots: placedRoots, ctx, byId }
+}
+
+/**
+ * 根步骤已经结束、但成员子树还在继续时，把挂在根上的中途非成员步插回成员链。
+ *
+ * <p>为什么要改挂展示父：根上的编排步骤常在第一次停等时就结束，之后的偏离判定
+ * 父步骤是空的，开工又晚于这个结束时刻。同层汇总口径会把它们排到全部成员右边并标成汇总。
+ * 它们不是收口：成员子树在它们之后还在跑。按执行序插到「下一位成员」的同层，
+ * 发生时间就落在那一拍附近。下一位成员的父步骤就是这一步自己、或这一步的子孙时，
+ * 这一步是续跑入口，留在根上——改挂进去会断掉从根走到后续成员的路径。
+ * 开工不早于全部成员结束的那一步才是收口综述，留在根上，
+ * 仍由 {@link isAggregateSibling} 标汇总并排到最后。
+ *
+ * <p>只改这份布局索引里的父子关系，不改调用方持有的 span，也不改落库 parent_id。
+ *
+ * @param roots    父步骤为空的顶层步骤
+ * @param childMap 父 id → 子步骤
+ * @param byId     id → 步骤；改挂的那一步换成带展示父的副本，祖先链才能跟着展开
+ * @param ordered  整条 trace 的执行序
+ * @return 仍留在根上的步骤
+ */
+function rehomeMidRunRootSteps(
+  roots: ObsSpan[],
+  childMap: Map<number, ObsSpan[]>,
+  byId: Map<number, ObsSpan>,
+  ordered: ObsSpan[]
+): ObsSpan[] {
+  const rootEnd = latestAgentEndMs(roots)
+  const allAgentEnd = latestAgentEndMs(ordered)
+  // 没有「根上的成员先结束、子树里的成员还在继续」时，原树就是发生顺序
+  if (rootEnd == null || allAgentEnd == null || allAgentEnd <= rootEnd + CAUSAL_EPS_MS) {
+    return roots
+  }
+  const kept: ObsSpan[] = []
+  for (const span of roots) {
+    if (!isMidRunRootStep(span, rootEnd, allAgentEnd)) {
+      kept.push(span)
+      continue
+    }
+    const hostId = hostParentIdAfter(span, ordered, byId)
+    if (hostId == null) {
+      kept.push(span)
+      continue
+    }
+    // 副本只带展示父：原对象的 parentId 仍是空，列表和拓扑读索引才看得到这一拍
+    const placed: ObsSpan = { ...span, parentId: hostId }
+    byId.set(span.id, placed)
+    const list = childMap.get(hostId) ?? []
+    list.push(placed)
+    childMap.set(hostId, list)
+  }
+  return kept
+}
+
+/**
+ * 这一步是不是「根已结束、成员还没跑完」的中途非成员步。
+ *
+ * <p>成员步骤本身不是汇总。拼接综答已经标明是收口，不靠时间再猜。
+ * 开工不早于全部成员结束的，是真正的收口综述，留在根上。
+ *
+ * @param span        父步骤为空的步骤
+ * @param rootEnd     根上 AGENT 的结束时刻
+ * @param allAgentEnd 整条 trace 全部 AGENT 的结束时刻
+ * @return true 表示应按发生时间插回成员链
+ */
+function isMidRunRootStep(span: ObsSpan, rootEnd: number, allAgentEnd: number): boolean {
+  if (isAgent(span) || isConcatSummary(span)) {
+    return false
+  }
+  const start = parseTime(span.startTime)
+  if (start == null) {
+    return false
+  }
+  // 根还没结束就开工的，本来就在根上的发生顺序里，不用改挂
+  if (start < rootEnd - CAUSAL_EPS_MS) {
+    return false
+  }
+  // 全部成员都结束后才开工：收口综述，不插进成员链
+  return start < allAgentEnd - CAUSAL_EPS_MS
+}
+
+/**
+ * 中途步骤该插到哪一层：下一位成员 AGENT 的父步骤。
+ *
+ * <p>下一位成员和它前面的成员是同一层时，按执行序排序就会夹在这一拍该在的位置。
+ * 后面没有成员、那位成员自己也挂在根上、或它的父步骤就是这一步（含这一步的子孙）时，不改挂。
+ * 父步骤用落库的 parentId 往上走，不用展示父：展示父是这份索引里刚写上的，走它会把续跑入口认成自己的子孙。
+ *
+ * @param span    要改挂的步骤
+ * @param ordered 整条 trace 的执行序（仍是落库父步骤）
+ * @param byId    id → 步骤
+ * @return 展示父 id；没有合适的层时 null
+ */
+function hostParentIdAfter(
+  span: ObsSpan,
+  ordered: ObsSpan[],
+  byId: Map<number, ObsSpan>
+): number | null {
+  const index = ordered.findIndex((item) => item.id === span.id)
+  for (let i = index + 1; i < ordered.length; i += 1) {
+    const next = ordered[i]
+    if (!isAgent(next)) {
+      continue
+    }
+    const parentId = next.parentId
+    // 下一位挂在自己或自己的子孙上：这一步就是他们的入口，留在根上才能走得到
+    if (parentId != null && byId.has(parentId) && !storedChainReaches(parentId, span.id, ordered)) {
+      return parentId
+    }
+    return null
+  }
+  return null
+}
+
+/**
+ * 从落库父步骤往上走，看会不会走到目标步骤。
+ *
+ * <p>会走到，说明候选父步骤就是目标自己，或是目标的子孙。
+ * 把目标改挂到那里会形成环，根列表又已经把它拿掉，后面的续跑就没有入口。
+ *
+ * @param startId  候选展示父
+ * @param targetId 正要改挂的步骤
+ * @param ordered  整条 trace；只读落库 parentId
+ * @return true 表示候选父在目标自己的落库子树里
+ */
+function storedChainReaches(startId: number, targetId: number, ordered: ObsSpan[]): boolean {
+  const parentOf = new Map(ordered.map((item) => [item.id, item.parentId ?? null]))
+  const seen = new Set<number>()
+  let current: number | null = startId
+  while (current != null && !seen.has(current)) {
+    if (current === targetId) {
+      return true
+    }
+    seen.add(current)
+    current = parentOf.get(current) ?? null
+  }
+  return false
 }
 
 /**
@@ -525,11 +754,32 @@ function templateFromRouteName(name: string | null | undefined): string | null {
   if (!text) {
     return null
   }
+  const specific = specificTemplateFromRouteName(name)
+  if (specific) {
+    return specific
+  }
+  // 名称就是 judge：判路由并行模板（现网基线）
+  return text.includes('judge') ? 'ROUTER_PARALLEL' : null
+}
+
+/**
+ * 只认名称里点得出具体编排的模板，不返回 `judge` 并行基线。
+ *
+ * <p>给 {@link resolveTraceTemplate} 分档用：嵌套编排时一条 trace 里同时有
+ * 入口 `judge` 和内部 `router-then-sequence`，具体编排必须先于并行兜底被选中。
+ *
+ * @param name ROUTE 名称；可空
+ * @return 模板码；名称点不出具体编排时 null
+ */
+function specificTemplateFromRouteName(name: string | null | undefined): string | null {
+  const text = (name || '').toLowerCase()
+  if (!text) {
+    return null
+  }
   for (const item of ROUTE_NAME_TEMPLATES) {
     if (text.includes(item.keyword)) {
       return item.template
     }
   }
-  // 名称就是 judge：判路由并行模板（现网基线）
-  return text.includes('judge') ? 'ROUTER_PARALLEL' : null
+  return null
 }
