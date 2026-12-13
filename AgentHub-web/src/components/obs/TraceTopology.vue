@@ -112,8 +112,8 @@ import { compareSpanExecOrder } from '@/utils/executionOrder'
 import { traceTypePalette } from '@/utils/tracePalette'
 import { spanTypeLabel } from '@/utils/spanTypeLabel'
 import {
+  buildTraceTree,
   groupSiblingSpans,
-  resolveTraceLayoutContext,
   type TraceLayoutContext,
   type TraceLayoutItem
 } from '@/utils/traceGraphLayout'
@@ -207,29 +207,12 @@ interface PlaceResult {
 }
 
 const layout = computed(() => {
-  // 执行序：step_no → seq → id；与右栏瀑布同源，禁止按类型 / 名称排
-  const spans = [...props.spans].sort(compareSpanExecOrder)
-  const byId = new Map(spans.map((item) => [item.id, item]))
-  // 模板只读 ROUTE attrs / 名称，缺失时多 AGENT 默认串行，不靠墙钟猜并行
-  const ctx = resolveTraceLayoutContext(spans)
-  const childMap = new Map<number, ObsSpan[]>()
-  const roots: ObsSpan[] = []
-  for (const span of spans) {
-    if (span.parentId != null && byId.has(span.parentId)) {
-      const list = childMap.get(span.parentId) ?? []
-      list.push(span)
-      childMap.set(span.parentId, list)
-    } else {
-      roots.push(span)
-    }
-  }
-  for (const list of childMap.values()) {
-    list.sort(compareSpanExecOrder)
-  }
-  roots.sort(compareSpanExecOrder)
+  // 与列表同一棵树：根上停等提前结束时，中途非成员步的改挂也在这一份索引里
+  const tree = buildTraceTree(props.spans)
+  const { byId, childMap, ctx } = tree
 
   // 根层同样走语义分组：串行成横链、只有并行模板的多 AGENT 才纵向并排
-  const rootBlocks = itemsToBlocks(groupSiblingSpans(roots, null, ctx), childMap, ctx)
+  const rootBlocks = itemsToBlocks(groupSiblingSpans(tree.roots, null, ctx), childMap, ctx)
   for (const block of rootBlocks) {
     measureBlock(block)
   }
@@ -238,8 +221,9 @@ const layout = computed(() => {
   const positions = new Map<number, LayoutNode>()
   const placed = placeBlockChain(rootBlocks, 0, PAD, drawn, positions)
 
-  // 边来自父子树；TOOL 同挂 AGENT 时改连最近前序 LLM，仅影响画线
-  const edges = treeEdges(spans, positions, childMap, byId)
+  // 边来自父子树；TOOL 同挂 AGENT 时改连最近前序 LLM，仅影响画线。
+  // byId 里中途步骤可能带展示父，连线跟布局索引走，不读落库的空父步骤
+  const edges = treeEdges(props.spans, positions, childMap, byId)
 
   // 宽度按实际最深一层算；高度取根链最高子树，避免右侧留白
   const chainH = rootBlocks.length ? Math.max(...rootBlocks.map(blockSize)) : NODE_H
@@ -692,7 +676,8 @@ function treeEdges(
 ): string[] {
   const edges: string[] = []
   for (const span of spans) {
-    const parentId = span.parentId
+    // 布局索引可能给「父步骤为空、但发生在成员链中途」的步骤补了展示父
+    const parentId = (byId.get(span.id) ?? span).parentId
     if (parentId == null) {
       continue
     }

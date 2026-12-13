@@ -10,6 +10,7 @@ import type {
   TrialFileView,
   TrialPlanCursor,
   TrialPlanJoin,
+  TrialPlanMember,
   TrialPlanView,
   TrialPreprocessView,
   TrialStepView,
@@ -26,6 +27,8 @@ import { readSandboxMarker } from './sandboxMarker.ts'
 import { workspaceConflictReceiptOf } from './workspaceConflictContext.ts'
 import {
   isChildDispatchLine,
+  isMainJudgmentLine,
+  isMemberHandoffLine,
   isReworkHandoffLine,
   parseChildTitle as parseFixedChildTitle,
   parseRouteParticipant,
@@ -490,8 +493,18 @@ function carryReplayIdentity(block: AssistantBlock, active: ReplaySpeaker | unde
     if (active.kind === 'gateway') {
       return
     }
-    // 主及时纠错的短交接：后端用独立参与者推「身份 → 短句 → 判定思考」，短句没有成员名
+    /*
+     * 主及时纠错的短交接：后端用独立参与者推「身份 → 短句 → 判定思考」，短句没有成员名。
+     *
+     * <p>但「方案主身份还亮着、下一位成员已经开始」的机械行不能跟着它走：
+     * 「修复完成，交给 X 复检」「未通过检查，交回 X」「重新检查 · X」都是成员自己的上场行，
+     * 交给这条短句后，后续正文会全并进上一位成员的旧卡（补人之后的检查因此并进回执上面那张旧卡）。
+     * 只有判定短句（「无严重偏离，交给 X」等）才算这条主身份的话。
+     */
     if (active.kind === 'scheme-main') {
+      if (isMemberHandoffLine(block.text) && !isMainJudgmentLine(block.text)) {
+        return
+      }
       applyReplaySpeaker(block, active)
       return
     }
@@ -551,12 +564,17 @@ function replayRouteSpeaker(
   if (block.kind !== 'route' || !speakers.size) {
     return undefined
   }
-  // 方案主的判定短句不是成员上场行，不能拿它换人（会把整轮纠错当成二次上场）
-  if ((active?.kind || '') === 'scheme-main') {
-    return undefined
-  }
   const text = (block.text || '').trim()
   if (!text) {
+    return undefined
+  }
+  /*
+   * 方案主的判定短句不是成员上场行，不能拿它换人（会把整轮纠错当成二次上场）。
+   * 只挡这三句：派工 / 交回 / 复检行虽然也常紧跟在判定短句后面、块上还沿用着方案主身份，
+   * 但它们确实是「这一位开始作答」——补人之后的检查正是因为这里被挡住，
+   * 才把正文并进了回执上面那张旧检查卡。
+   */
+  if ((active?.kind || '') === 'scheme-main' && isMainJudgmentLine(text)) {
     return undefined
   }
   const name = (parseRouteParticipant(text)?.name || '').trim()
@@ -1089,10 +1107,46 @@ export function resumeTurnOpen(events: TrialEvent[], live = false): boolean {
   if (stoppedClosure(events)) {
     return false
   }
+  /*
+   * 已落「已答复」回执、但这一轮还没有收口：多实例 / `/live-events` 读不到内存快照时，
+   * 末尾就是那条回执 CHOICE，随后已落库的成员过程还没有终答。只认 live 会停在这里，
+   * 刷新后页面一直停在「您的选择」。按「回执之后还没有 assistant / error 收口」继续续订。
+   */
+  if (replyReceiptOpen(events)) {
+    return true
+  }
   if (workflowCardResuming(events)) {
     return true
   }
   return live && participantCardResuming(events)
+}
+
+/**
+ * 这一轮是否停在「已答复」回执之后、还没有收口。
+ *
+ * <p>只看落库事件：最后一条 CHOICE 带回复文案，且它之后没有 assistant / error。
+ * 用户点选续跑后后端先写回执，再跑成员；多实例或直播接口失败时前端只有落库事件，
+ * 这一条让续订继续，已落库的后续过程能出来。整轮结束后 assistant / error 会写在后面，
+ * 这里自然返回 false，不会把已完成的一轮重新标成进行中。
+ *
+ * @param events 已落库事件
+ * @return true 表示回执之后仍可能有落库过程 / 终态
+ */
+function replyReceiptOpen(events: TrialEvent[]): boolean {
+  const ordered = [...events].sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0))
+  let lastReplySeq = -1
+  let lastClosedSeq = -1
+  for (const item of ordered) {
+    const seq = item.seq ?? 0
+    if (item.eventType === 'assistant' || item.eventType === 'error') {
+      lastClosedSeq = seq
+      continue
+    }
+    if (item.eventType === 'choice' && (parseChoiceEvent(item.contentText)?.reply || '').trim()) {
+      lastReplySeq = seq
+    }
+  }
+  return lastReplySeq >= 0 && lastReplySeq > lastClosedSeq
 }
 
 /**
@@ -2086,12 +2140,16 @@ export function completeTool(
 }
 
 /**
- * 产物块：同一参与者写同名文件只保留最新一条。
+ * 产物块：同一访次里同一位参与者重复写同名文件只保留最新一条。
  *
  * <p>为什么要去重：Agent 常分多次写同一个文件（先写骨架再追加正文），
  * 每次都会推一条 file_generated。若逐条追加，聊天区会刷出一排指向同一文件的卡片，
  * 用户既看不出区别、也点不到「正确」的那个。
  * 覆盖更新还能同步刷新体积——最终卡片展示的必然是最后一次写入后的大小。
+ *
+ * <p>为什么去重范围只到「本访次」：同一位成员重新上场再交一版同名文件，
+ * 那是这一访次的产物，必须有自己的一张卡。按整轮去重会把第一次上场的卡原地改大，
+ * 页面上只剩一张、体积还是最后一次的，看起来像第一次上场从未交过文件。
  *
  * <p>去重键必须带参与者：两位专家各写一份「报告.md」是两份产物，不能互相覆盖，
  * 否则卡片会先挂 A 再改挂 B。身份也在这里落到块上，投影层不再按「最后一位」猜作者。
@@ -2114,12 +2172,25 @@ export function appendFile(
   const ownerId = (participantId || '').trim()
   const ownerName = (participantName || '').trim()
   const next: TrialFileView = { fileName: name, size: file.size, downloadUrl: file.downloadUrl }
-  const existing = turn.blocks.find(
-    (block) =>
-      block.kind === 'file' &&
-      block.file?.fileName === name &&
-      (block.participantId || '').trim() === ownerId
-  )
+  /*
+   * 本访次边界 = 这位成员最近一条「新一次上场」路由行。
+   *
+   * <p>从尾部往前找：遇到自己这次上场的路由行就停，遇到同名同作者的文件块就用它。
+   * 别人的访次 / 计划帧 / 询问块都不算边界——两路并行时产物会交错到达，
+   * 按「数组里上一块是谁」判边界会把同一访次截断成两张卡。
+   */
+  let existing: AssistantBlock | undefined
+  for (let i = turn.blocks.length - 1; i >= 0; i -= 1) {
+    const block = turn.blocks[i]
+    if (opensVisitOf(block, ownerId, ownerName)) {
+      break
+    }
+    if (block.kind === 'file' && block.file?.fileName === name
+      && (block.participantId || '').trim() === ownerId) {
+      existing = block
+      break
+    }
+  }
   if (existing) {
     // 原位覆盖：位置不变，用户已看到的卡片不会跳到别处
     existing.file = next
@@ -2140,12 +2211,41 @@ export function appendFile(
 }
 
 /**
+ * 这条路由行是不是某位成员「又一次上场」的起点。
+ *
+ * <p>用途只有一个：把产物去重收在本访次内。判据按身份优先，身份缺失时按正文点名——
+ * 直播里的派工句 / 交回句常常不带参与者字段，不按正文认就永远找不到访次边界。
+ *
+ * @param block     待判块
+ * @param ownerId   参与者 id；可空
+ * @param ownerName 参与者展示名；可空
+ * @return true 表示此块之后是该成员新一版上场
+ */
+function opensVisitOf(block: AssistantBlock, ownerId: string, ownerName: string): boolean {
+  if (!block || block.kind !== 'route') {
+    return false
+  }
+  const id = (block.participantId || '').trim()
+  const name = (block.participantName || '').trim()
+  if (ownerId && id && id === ownerId) {
+    return true
+  }
+  if (ownerName && name && name === ownerName) {
+    return true
+  }
+  // 派工 / 交回 / 复检行按正文点名这位成员
+  return !!ownerName && (block.text || '').includes(ownerName)
+}
+
+/**
  * 结构化选项块：本轮需要用户拍板时补一条，chips 由它渲染。
  *
  * <p>为什么单独成块而不是塞回正文：正文里不能出现裸 JSON；而且它必须在刷新 / 回放
  * 时有确定位置（紧跟助手正文之后），投影层据此把 chips 挂到同一位参与者的气泡下方。
  *
- * <p>同一轮只保留一条：后端最多推一次，重连 / 重复回放时原位覆盖即可，不叠加空栏。
+ * <p>「一条询问一张卡」：同一张询问的重连 / 重复回放帧原位覆盖，不叠加空栏；
+ * 同一访次里出现第二次询问（问题不同 / 主键不同）时另起一条，
+ * 前面那张已答复卡的选择回执留在原位，不被后一张顶掉。
  *
  * @param turn        目标助手轮
  * @param choice      结构化选项（question + 2~6 项）
@@ -2183,6 +2283,15 @@ export function appendChoice(
       : (!!ownerName && (block.participantName || '').trim() === ownerName)
         || (!!ownerId && (block.participantId || '').trim() === ownerId)
   /*
+   * 合并只在「同一次询问」内发生：同一个问题才可能是同一张卡。
+   *
+   * <p>为什么必须加这一层：同一访次里这位成员可能先后问两次（先问范围、再问风格），
+   * 旧逻辑只按作者找「同一位的第一张选项块」，后一次询问会原地把那前一张的选择回执顶掉，
+   * 页面上只剩最后一次。同一问题才是同一张卡的重复帧 / 回执帧。
+   */
+  const sameQuestion = (block: AssistantBlock) =>
+    !text || (block.choice?.question || '').trim() === text
+  /*
    * 带落库主键时先按主键找：同一轮可能保留多张旧卡，只按 owner 会改到最早那张。
    * 找不到主键时才认「同一位 + 尚未绑定主键」的直播块，避免直播等待卡与回执分家。
    * 已绑定另一条主键的块绝不覆盖——那是另一张卡。
@@ -2194,16 +2303,22 @@ export function appendChoice(
    */
   const liveAnchor = reply
     ? [...turn.blocks].reverse().find((block) => block.kind === 'choice'
-      && block.choice?.eventId == null && (block.choice?.waiting === true || !!block.choice?.reply))
+      && block.choice?.eventId == null && (block.choice?.waiting === true || !!block.choice?.reply)
+      && sameQuestion(block))
     : undefined
+  const unkeyedSameOwner = (stillWaitingOnly: boolean) =>
+    [...turn.blocks].reverse().find((block) => block.kind === 'choice'
+      && block.choice?.eventId == null && sameOwner(block) && sameQuestion(block)
+      && (!stillWaitingOnly || block.choice?.waiting === true))
   const existing = turn.blocks.find((block) => block.kind === 'choice'
     && eventId != null && block.choice?.eventId === eventId)
-    ?? (eventId != null
-      ? (turn.blocks.find((block) => block.kind === 'choice'
-        && block.choice?.eventId == null && sameOwner(block)) ?? liveAnchor)
-      : (turn.blocks.find((block) => block.kind === 'choice'
-        && block.choice?.eventId == null && sameOwner(block))
-        ?? turn.blocks.find((block) => block.kind === 'choice' && sameOwner(block))))
+    ?? (reply
+      // 已答复帧：先认同一位的无主键卡（可能刚被就地收口），再认跨作者的直播卡
+      ? (unkeyedSameOwner(false) ?? liveAnchor
+        ?? turn.blocks.find((block) => block.kind === 'choice' && sameOwner(block) && sameQuestion(block)))
+      // 新的等待卡：没有主键时只并同一张仍在等待的重复帧；有主键时并它自己的直播卡
+      : (unkeyedSameOwner(eventId == null)
+        ?? (eventId != null ? unkeyedSameOwner(false) : undefined)))
   if (existing) {
     existing.text = text
     existing.choice = view
@@ -3290,13 +3405,18 @@ function routeLane(raw: string): ProcessLane | undefined {
  * <p>并行子重推本子路由：只要「最近一条路由」已是同文案（中间可夹推理/工具），就跳过，
  * 避免打断 appendText 合并。
  *
+ * <p>直播的 route 帧与内存快照都不带落库主键：同一句机械交接再次到达时，
+ * 靠「上一版是否已经交过卷」区分「又一次复检」与「同一帧被重复推送」，
+ * 见 {@link answeredSince}。刷新后先用回放重建、再接上不带主键的直播帧时，
+ * 两边主键不成对，也按同一口径判断；两边都是不同落库主键的回放仍按主键判定。
+ *
  * @param turn    目标助手轮
  * @param summary 路由摘要原文
  * @param participantId   当前归属身份（可空：历史流 / 决策块）
  * @param participantName 当前归属展示名（可空）
  * @param begin           true 表示这是 begin 占位行，稍后的真实路由要原位补全
  * @param identity        参与者种类 / 层级（可空）
- * @param sourceEventId   该路由来自哪一条落库事件（仅刷新回放传；直播不传）
+ * @param sourceEventId   该路由来自哪一条落库事件（仅刷新回放传；直播与内存快照都不传）
  */
 export function appendRoute(
   turn: ChatTurn,
@@ -3353,28 +3473,47 @@ export function appendRoute(
   const active = latestRouteBlock(turn.blocks)
   if (active && (active.text || '').trim() === text) {
     /*
-     * 同文重复帧默认吞掉（重连 / 重复推送）。例外只有两种：
+     * 同文重复帧默认吞掉（重连 / 重复推送）。例外只有三种：
      *
      * 1) 「方案主判定短句 → 该成员自己的返工上场行」：两句文案本来就一样（后端把交回句
      *    同时当返工路由行），但说话人不同。吞掉后者会让返工正文并进上一版卡片里，
      *    直播看着像「短句落在返工正文之后」，回放却有两条访次——两边顺序就不一致了。
      *
-     * 2) 回放里「方案主判定短句之后，又交回一次」的同一句机械交接：两句同文，但来自两条
-     *    不同落库事件。直播能靠「上一条是 scheme-main、这一条带了成员身份」留下后一句；
-     *    回放读不到成员身份，只能按同一结构条件放宽：上一条仍是 scheme-main、这一句是机械
-     *    交接、且两条事件的落库主键不同。吞掉它，检查第 N 次上场就少一条边界，选项卡会挂回
-     *    上一次检查。同一条事件被处理两次（主键相同）仍按重复帧吞掉，其它同文路由继续去重。
-     *    直播不传事件主键，行为完全不变。
+     * 2) 回放里两条不同落库事件的同一句成员上场行：直播靠「上一条是方案主身份、这一条带了
+     *    成员身份」区分；回放里这两条的身份可能都没贴上（机械交接行按规则不继承方案主身份）。
+     *    但落库主键不同就说明这是**两次真的上场**，不是重复帧。吞掉它，检查第 N 次上场就少一条
+     *    边界，后面的正文与选项卡会并回上一次检查的旧卡。同一条事件被处理后再次到达（主键相同）
+     *    仍按重复帧吞掉。
+     *
+     * 3) 直播 / 内存快照 / 刷新后续上的直播里主键不成对：机械交接句再次到达时，只有
+     *    「上一次交接点名的成员已经交过卷」才算又一次上场（见 {@link answeredSince}）。
+     *    两条同文复检路由中间隔着一次检查结论时，第二条必须留下，投影才会另开一张检查卡；
+     *    中间只有推理 / 工具或什么都没有，就是同一帧重复推送，照旧吞掉。
+     *
+     *    「主键不成对」既包括两边都没有主键（纯直播 / 内存快照），也包括一边来自落库回放、
+     *    另一边是没有主键的直播帧：刷新后页面先用回放重建这一轮，已有路由块带数字主键，
+     *    之后再到的直播帧不带主键。此时无法按「是否为同一条落库事件」判定，仍回到
+     *    「这一版是否已经交过卷」——交过卷说明上一条交接带来的一次上场已经结束，
+     *    这一条是又一次上场；没交过卷就是同一帧被重复推送。两边都是不同数字主键的
+     *    回放仍走 2)，同一套判断每轮都走，不按会话、序号或成员名做特例。
      */
     const noteThenMember = (active.participantKind || '') === 'scheme-main'
       && !!participantId && participantId !== (active.participantId || '')
     const laterHandoff = !noteThenMember
-      && (active.participantKind || '') === 'scheme-main'
-      && isReworkHandoffLine(text)
+      && isMemberHandoffLine(text)
       && sourceEventId !== undefined
       && active.sourceEventId !== undefined
       && active.sourceEventId !== sourceEventId
-    if (!noteThenMember && !laterHandoff) {
+    /*
+     * 主键至少一边缺席（纯直播 / 内存快照 / 刷新后续上的直播）时，才用「是否已交卷」区分。
+     * 两边都有主键时不走这里：相同主键是同一事件的重复处理，不同主键已由 laterHandoff 放行。
+     */
+    const eventIdsUnpaired = sourceEventId == null || active.sourceEventId == null
+    const reworkAgainByAnswer = !noteThenMember && !laterHandoff
+      && eventIdsUnpaired
+      && isReworkHandoffLine(text)
+      && answeredSince(turn.blocks, latestRouteIndex(turn.blocks), handoffTargetNameOf(text, turn.blocks))
+    if (!noteThenMember && !laterHandoff && !reworkAgainByAnswer) {
       return
     }
   }
@@ -3462,6 +3601,81 @@ function latestRouteBlock(blocks: AssistantBlock[]): AssistantBlock | undefined 
     }
   }
   return undefined
+}
+
+/**
+ * 最近一条路由块的下标；没有路由块时 -1。
+ *
+ * <p>同文机械交接再次到达时，要从「那一条」之后看这位成员有没有交过卷，
+ * 不能从结尾往前找正文——中间可能还夹着别的路由。
+ *
+ * @param blocks 本轮块
+ * @return 下标；没有时 -1
+ */
+function latestRouteIndex(blocks: AssistantBlock[]): number {
+  for (let i = blocks.length - 1; i >= 0; i -= 1) {
+    if (blocks[i].kind === 'route') {
+      return i
+    }
+  }
+  return -1
+}
+
+/**
+ * 从一条机械交接句里找出被点名的成员。
+ *
+ * <p>直播 / 内存快照的 route 块未必带身份（机械交接行按规则不继承方案主身份），
+ * 只能从正文认人：取「本轮块上已经出现过的展示名」里被这句话包含的最长一位，
+ * 同名前后缀（「游戏实现」与「游戏实现检查」）互相抢人时长名优先。
+ *
+ * @param text   路由正文
+ * @param blocks 本轮已有的块
+ * @return 被点名的展示名；不是交回 / 复检句、或没点到已知成员时为空串
+ */
+function handoffTargetNameOf(text: string, blocks: AssistantBlock[]): string {
+  if (!isReworkHandoffLine(text)) {
+    return ''
+  }
+  let hit = ''
+  for (const block of blocks) {
+    const name = (block.participantName || '').trim()
+    if (name && text.includes(name) && name.length > hit.length) {
+      hit = name
+    }
+  }
+  return hit
+}
+
+/**
+ * 上一条同文机械交接之后，被点名的成员是否已经交过卷。
+ *
+ * <p>直播的 route 帧与内存快照都不带落库主键，没法像回放那样按主键区分
+ * 「又一次复检」和「同一帧被重复推送」。这一版是否已经产出了正文，就是直播里唯一稳定的分界：
+ * 交过卷说明上一条交接带来的一次上场已经结束，这一条是在把同一位再次带上场；
+ * 若中间只有推理 / 工具（同一次上场的流式过程）或什么都没有，就是同一帧重复到达。
+ *
+ * <p>只看 assistant 正文，不看 reasoning / tool：后者会在一次上场中途随时出现，
+ * 拿它们当分界会把重复帧放大成多张卡。
+ *
+ * @param blocks    本轮已有的块
+ * @param fromIndex 上一条同文路由块的下标
+ * @param target    被交接点名的成员展示名
+ * @return true 表示这是又一次上场；false 表示应按重复帧吞掉
+ */
+function answeredSince(blocks: AssistantBlock[], fromIndex: number, target: string): boolean {
+  if (!target || fromIndex < 0) {
+    return false
+  }
+  for (let i = fromIndex + 1; i < blocks.length; i += 1) {
+    const block = blocks[i]
+    if (block.kind !== 'assistant' || !(block.text || '').trim()) {
+      continue
+    }
+    if ((block.participantName || '').trim() === target) {
+      return true
+    }
+  }
+  return false
 }
 
 /**
@@ -3936,7 +4150,7 @@ function blockFromEvent(item: TrialEvent): AssistantBlock | undefined {
   }
   if (item.eventType === 'route') {
     const text = displayText(item)
-    // sourceEventId 只在回放侧有：直播的 appendRoute 仍按正文去重，不受这刀影响
+    // 落库回放靠主键区分「两条同文事件」；内存快照没有主键（id 为空），appendRoute 按「上一版是否交过卷」区分
     return text ? { kind: 'route', text, sourceEventId: item.id } : undefined
   }
   if (item.eventType === 'plan') {
@@ -4485,6 +4699,31 @@ export function parseWorkspaceConflictEvent(
 }
 
 /**
+ * 解析计划成员数组；members 与 replannedRoute 共用同一份字段口径。
+ *
+ * <p>dependsOn / task 必须一起解析：计划卡画多路、回放还原等待关系都靠它，
+ * 只留 key/title/role 会让刷新后的计划退化成没有依赖的单列清单。
+ *
+ * @param value 原始数组节点；非数组时 undefined
+ * @return 成员列表；缺失 / 形状不对时 undefined
+ */
+function parsePlanMembers(value: unknown): TrialPlanMember[] | undefined {
+  if (!Array.isArray(value)) {
+    return undefined
+  }
+  return value.map((item) => ({
+    key: String(item?.key || ''),
+    title: String(item?.title || ''),
+    role: String(item?.role || 'WORK'),
+    task: typeof item?.task === 'string' ? item.task : undefined,
+    dependsOn: Array.isArray(item?.dependsOn)
+      ? item.dependsOn.map((key: unknown) => String(key || '')).filter(Boolean)
+      : [],
+    barrier: item?.barrier === true
+  }))
+}
+
+/**
  * 解析 PLAN 事件/SSE 帧的 JSON 正文。
  * 字段与后端 PlanJson 一致；形状不对时返回 undefined，由调用方退回摘要展示。
  *
@@ -4514,17 +4753,11 @@ export function parsePlan(raw?: string): TrialPlanView | undefined {
       version: Number.isFinite(Number(data.version)) ? Number(data.version) : undefined,
       // dependsOn / task 必须一起解析：计划卡画多路、回放还原等待关系都靠它，
       // 只留 key/title/role 会让刷新后的计划退化成没有依赖的单列清单。
-      members: Array.isArray(data.members)
-        ? data.members.map((item) => ({
-            key: String(item?.key || ''),
-            title: String(item?.title || ''),
-            role: String(item?.role || 'WORK'),
-            task: typeof item?.task === 'string' ? item.task : undefined,
-            dependsOn: Array.isArray(item?.dependsOn)
-              ? item.dependsOn.map((key) => String(key || '')).filter(Boolean)
-              : [],
-            barrier: item?.barrier === true
-          }))
+      members: parsePlanMembers(data.members),
+      // 动态补人展示：重排路线与补上的人；旧事件没有这两个字段，保持 undefined。
+      replannedRoute: parsePlanMembers(data.replannedRoute),
+      addedKeys: Array.isArray(data.addedKeys)
+        ? data.addedKeys.map((key: unknown) => String(key || '')).filter(Boolean)
         : undefined,
       gates: Array.isArray(data.gates)
         ? data.gates.map((item) => ({
@@ -4658,6 +4891,79 @@ function mergePlanMemberDeps(
 }
 
 /**
+ * 合并动态补人键：同一 planId 的第二次补人只带新键，第一次补上的人不能被冲掉。
+ *
+ * <p>旧事件 / 普通状态帧不带这个字段（undefined），沿用上一版即可；
+ * 回放按事件顺序累加，与直播得到同一份「补上的人」集合。
+ *
+ * @param previous 上一版补人键
+ * @param next     新帧补人键；undefined 表示这帧没带
+ * @return 合并后的补人键；两版都空时 undefined
+ */
+function mergeAddedKeys(previous?: string[], next?: string[]): string[] | undefined {
+  if (!next?.length) {
+    return previous
+  }
+  const merged = [...(previous || [])]
+  const seen = new Set(merged)
+  for (const key of next) {
+    const value = (key || '').trim()
+    if (value && !seen.has(value)) {
+      seen.add(value)
+      merged.push(value)
+    }
+  }
+  return merged.length ? merged : undefined
+}
+
+/**
+ * 第一轮规划条的冻结快照：首帧锁定开场名单，确认补人那一帧锁定成员步骤状态。
+ *
+ * <p>只认通用事实：成员表里出现了开场名单以外的人，就是补人已确认（提议阶段成员表不动，
+ * 补上的人只挂在路线里）。状态一旦锁住就返回同一份，后续补人 / 重排 / 继续执行都改不动。
+ *
+ * @param current 上一版计划（首帧为空）
+ * @param next    新到的计划帧
+ * @return 冻结快照；还没有任何成员名单时为空
+ */
+function openingBarOf(
+  current: TrialPlanView | undefined,
+  next: TrialPlanView
+): TrialPlanView['openingBar'] {
+  const locked = current?.openingBar
+  // 已冻住：第一轮规划条停在确认补人那一刻，不再跟着执行改
+  if (locked?.stepStates) {
+    return locked
+  }
+  const openingMembers = locked?.members?.length
+    ? locked.members
+    : (current?.members?.length ? current.members : next.members)
+  if (!openingMembers?.length) {
+    return locked
+  }
+  // 是否已经确认补人：最新成员表里有没有开场名单以外的人
+  const openingKeys = new Set(openingMembers
+    .map((member) => (member.key || '').trim().toLowerCase())
+    .filter(Boolean))
+  const members = next.members?.length ? next.members : current?.members
+  const grown = (members || []).some((member) => {
+    const key = (member.key || '').trim().toLowerCase()
+    return !!key && !openingKeys.has(key)
+  })
+  if (!grown) {
+    return { members: openingMembers }
+  }
+  /*
+   * 确认补人：把这一刻各成员已到达的步骤状态与开场名单一起冻结。
+   * 检查没通过就触发补人时，它此刻仍是 RUNNING，冻结后就不会被后面的复检改成已完成。
+   */
+  return {
+    members: openingMembers,
+    stepStates: { ...(current?.stepStates || next.stepStates || {}) }
+  }
+}
+
+/**
  * 把计划状态推进写到同一张计划卡上：同一 planId 只保留一份，避免时间线堆出多张矛盾的计划。
  * 状态更新事件不带 steps，此时沿用已有步骤。</br>
  *
@@ -4687,6 +4993,12 @@ export function upsertPlan(turn: ChatTurn, next: TrialPlanView) {
       // 尤其是 stepStates，否则并行时另一路的「执行中」会被下一次 PLAN 帧擦掉。
       dependencyDispatch: next.dependencyDispatch ?? existing.plan.dependencyDispatch,
       stepStates: next.stepStates ?? existing.plan.stepStates,
+      // 重排路线只由补人帧写入；后续光标 / 状态帧没带就沿用，不能把第二行冲掉。
+      replannedRoute: next.replannedRoute?.length ? next.replannedRoute : existing.plan.replannedRoute,
+      // 补人键跨多次补人累加：同一 planId 的第二次补人只带新键，第一轮规划条仍要挡住全部补上的人。
+      addedKeys: mergeAddedKeys(existing.plan.addedKeys, next.addedKeys),
+      // 第一轮规划条的冻结快照：首帧锁名单，确认补人那一帧锁状态，之后不再改写
+      openingBar: openingBarOf(existing.plan, next),
       cursor: next.cursor ?? existing.plan.cursor
     }
     existing.text = existing.plan.summary || planText(existing.plan)
@@ -4702,6 +5014,10 @@ export function upsertPlan(turn: ChatTurn, next: TrialPlanView) {
       join: next.join,
       dependencyDispatch: next.dependencyDispatch,
       stepStates: next.stepStates,
+      replannedRoute: next.replannedRoute,
+      addedKeys: next.addedKeys,
+      // 首帧即开场计划：名单就此锁定，之后补人不会把人画进第一轮规划条
+      openingBar: openingBarOf(undefined, next),
       cursor: next.cursor
     }
     turn.blocks.push({ id: nextBlockId(turn), kind: 'plan', text: plan.summary || planText(plan), plan })

@@ -44,6 +44,11 @@ final class OpenAiRequestMapper {
         if (request.getMaxTokens() != null) {
             root.put("max_tokens", request.getMaxTokens());
         }
+        // 思考开关：非机械交接的方案主调用在引擎侧设了预算，这里按兼容族最常见写法翻成 enable_thinking。
+        // 不认识的厂商会忽略该字段；没要求思考的调用一个字段都不加，行为与改前逐字一致。
+        if (request.wantsThinking()) {
+            root.put("enable_thinking", true);
+        }
         ArrayNode messages = root.putArray("messages");
         if (request.getMessages() != null) {
             for (UnifiedMessage message : request.getMessages()) {

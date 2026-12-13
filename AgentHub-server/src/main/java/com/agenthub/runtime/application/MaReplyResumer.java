@@ -4,17 +4,21 @@ import com.agenthub.agent.application.ReceptionSchemeResolver;
 import com.agenthub.agent.domain.model.AgentDef;
 import com.agenthub.agent.domain.model.MaDef;
 import com.agenthub.agent.domain.repository.AgentDefRepository;
-import com.agenthub.common.error.BizException;
 import com.agenthub.common.text.UserFacingText;
+import com.agenthub.obs.domain.ObsTraceHolder;
+import com.agenthub.obs.domain.ObsTraceScope;
 import com.agenthub.runtime.application.router.ChildOutcome;
 import com.agenthub.runtime.application.router.ChildRunner;
 import com.agenthub.runtime.application.router.GateReworkPolicy;
+import com.agenthub.runtime.application.router.MaMainCorrectionTexts;
 import com.agenthub.runtime.application.router.MaNestedContext;
 import com.agenthub.runtime.application.router.MaPauseSignal;
+import com.agenthub.runtime.application.router.MemberConclusionTexts;
 import com.agenthub.runtime.application.router.MaRoundOutcomeJournal;
 import com.agenthub.runtime.application.router.MaRoundPlanJournal;
 import com.agenthub.runtime.application.router.RoundPlanClosing;
 import com.agenthub.runtime.application.router.RouterThenSequenceTopology;
+import com.agenthub.runtime.application.router.SchemeRoundPlanTracker;
 import com.agenthub.runtime.application.router.MaWaitStopJudge;
 import com.agenthub.runtime.domain.model.AgentChoice;
 import com.agenthub.runtime.domain.model.EventType;
@@ -36,6 +40,7 @@ import com.agenthub.runtime.domain.model.RunSession;
 import com.agenthub.runtime.domain.model.TrialTurn;
 import com.agenthub.runtime.domain.repository.MaRunWaitRepository;
 import com.agenthub.runtime.domain.repository.RunEventRepository;
+import com.agenthub.runtime.domain.service.CauseDigest;
 import com.agenthub.runtime.domain.service.ChoiceCaptureHolder;
 import com.agenthub.runtime.domain.service.LeafChoiceHolder;
 import com.agenthub.runtime.domain.service.MaWaitStopIntent;
@@ -81,6 +86,24 @@ import java.util.Set;
 public class MaReplyResumer {
 
     private static final Logger log = LoggerFactory.getLogger(MaReplyResumer.class);
+
+    /**
+     * 平台自建决策选项的 id 清单（停 / 重检 / 再补 / 补人 / 纠错）。
+     *
+     * <p>只用于「这次选择要不要再做一次内容到达判定」这一处结构分流：
+     * 这些选项的语义由平台固定，点中即按原逻辑续跑；模型自己给出的选项才需要判定。
+     * 清单只放平台常量，不写成员名、会话号或任何一句具体文案。
+     */
+    private static final List<String> PLATFORM_DECISION_OPTIONS = List.of(
+            GateReworkPolicy.OPTION_HOLD,
+            GateReworkPolicy.OPTION_RETRY,
+            GateReworkPolicy.OPTION_ADJUST,
+            "recheck",
+            MemberConclusionTexts.OPTION_REFILL,
+            MaMainCorrectionTexts.OPTION_PATCH,
+            MaMainCorrectionTexts.OPTION_REDO,
+            MaMainCorrectionTexts.OPTION_AGAIN,
+            MaMainCorrectionTexts.OPTION_ADJUST);
 
     private final MaRunWaitRepository waits;
     private final TrialEventWriter writer;
@@ -176,7 +199,13 @@ public class MaReplyResumer {
         /** 点了平台原有的「先停在这里」：沿用现有停等收口 */
         HOLD,
         /** 用户自己打字表达停止：结束本轮，不交给下一步 */
-        STOP
+        STOP,
+        /**
+         * 所选只是承诺在下一条消息里提供内容：不重跑这位，继续等用户下一条消息。
+         *
+         * <p>与 {@link #HOLD} 不同：这不是结束本轮，选项仍然表示继续，只是内容还没到。
+         */
+        WAIT
     }
 
     /**
@@ -225,6 +254,44 @@ public class MaReplyResumer {
     }
 
     /**
+     * 回执写下之前就失败：先补一条「已答复」CHOICE，避免刷新后停在点不动的等待卡。
+     *
+     * <p>此时等待行已被 {@link MaRunWaitRepository#markDone(long)} 占掉，若什么都不写，
+     * 库里最后一条仍是 waiting 的旧选择，页面上按钮还在、后端却没有可续状态。
+     * 补写的回执使用用户这次真实的选择文案；本轮是否结束由调用方按
+     * {@link Resumed#failure()} 统一写 ERROR 收口。
+     *
+     * @param sessionId 会话主键
+     * @param state     等待快照
+     * @param reply     用户回复文案
+     * @param cause     原始失败
+     * @return 失败轮结果（带已补写的回执事件）
+     */
+    private Resumed closeBeforeReply(long sessionId, MaPauseSnapshot state, String reply, RuntimeException cause) {
+        List<RunEvent> written = new ArrayList<>();
+        // 回执已经写过（用户先选「稍后给内容」，这条才是正文）时不再补第二张，避免盖掉原回执
+        if (state != null && state.getChoice() != null && !state.getChoice().hasReply()) {
+            try {
+                Long waitingChoiceId = events.findLatestWaitingChoice(sessionId)
+                        .map(RunEvent::getId).orElse(null);
+                RunEvent replied = timeline.choice(sessionId, events.nextSeq(sessionId),
+                        state.getChoice().replied(reply.trim()), waitingChoiceId);
+                if (replied != null) {
+                    written.add(replied);
+                }
+            } catch (RuntimeException writeFailure) {
+                // 回执补写只是收口辅助：写不进去也不能盖住原始失败
+                log.warn("续跑失败前补写已答复回执失败 sessionId={} cause={}",
+                        sessionId, CauseDigest.of(writeFailure));
+            }
+        }
+        String reason = TrialFailure.userText(cause, "方案续跑失败");
+        log.warn("方案续跑在回执前失败，已补收回执 sessionId={} type={} reason={}",
+                sessionId, cause.getClass().getSimpleName(), reason);
+        return new Resumed(failureTurn(reason), written, reason);
+    }
+
+    /**
      * 停等落库 + 把已完成成员与询问卡补写成时间线事件。
      *
      * <p>顺序与普通轮完全一致：入口身份 → 判定推理 / 决策块 → 每位成员的身份 / 路由 / 正文
@@ -269,6 +336,15 @@ public class MaReplyResumer {
     public TrialTurn pauseRun(long sessionId, MaPauseSnapshot state, int seq, List<RunEvent> written,
                               boolean timelineWritten) {
         state.setSessionId(sessionId);
+        /*
+         * 记下停等这一刻的 trace：续跑（点选项卡 / 输入框回答）仍是同一轮的继续，
+         * 回来后要在这条链路上接着写，不能在调用追踪里另开一条新问题。
+         * 取线程上绑定的本轮 scope；同步窄测没有绑定时留空，续跑按原口径新开。
+         */
+        ObsTraceScope pausedTrace = ObsTraceHolder.current();
+        if (pausedTrace != null) {
+            state.setTraceId(pausedTrace.traceId());
+        }
         // 先落库：写事件失败时，宁可这一轮报错，也不要「页面在等、库里没有可续状态」
         waits.save(state);
         Set<String> alreadyWritten = new LinkedHashSet<>(state.getPreWrittenKeys());
@@ -396,6 +472,10 @@ public class MaReplyResumer {
      * 规则见 {@link MaWaitStopIntent}；只有规则吃不准时才调用一次方案已绑定模型，
      * 模型不可用 / 失败 / 超时一律按 {@link ReplyIntent#ANSWER} 继续。
      *
+     * <p>模型自己给出的选项还要多判一层（见 {@link ReplyIntent#WAIT}）：用户只是选了
+     * 「下一条再给材料」时，不能把选项文案当成内容已经送到、马上重跑这一位。
+     * 平台自建的决策选项（停 / 重检 / 再补 / 补人 / 纠错）语义固定，仍按原逻辑继续。
+     *
      * @param session  当前会话；模型兜底用
      * @param state    等待快照（问句与选项的唯一真源）
      * @param optionId 点选 id；自填时为空
@@ -410,9 +490,17 @@ public class MaReplyResumer {
         if (isHoldSelection(choice, option, reply)) {
             return ReplyIntent.HOLD;
         }
-        // 2) 点选其它已列选项：一律按现有逻辑继续，不当作停止
+        // 2) 点选其它已列选项：先看这次选择有没有带来所问的内容
         if (isListedSelection(choice, option, reply)) {
-            return ReplyIntent.ANSWER;
+            /*
+             * 平台自建的决策选项（含动态补人的确认卡）语义由平台固定：
+             * 它们是「停 / 重检 / 再补 / 补人 / 纠错」这类可直接执行的指令，
+             * 不存在「内容还在下一条」的形态，不能拿模型判定去改它们原有的续跑。
+             */
+            if (isPlatformDecision(state, choice, option, reply)) {
+                return ReplyIntent.ANSWER;
+            }
+            return awaitsNextMessage(session, state, reply) ? ReplyIntent.WAIT : ReplyIntent.ANSWER;
         }
         // 3) 只有用户自己打字（含「其它，我自己说」）才进入停用判定
         if (reply.isEmpty()) {
@@ -522,6 +610,79 @@ public class MaReplyResumer {
     }
 
     /**
+     * 平台自建决策选项的「内容已到」豁免。
+     *
+     * <p>为什么必须豁免：这些选项的 id 与语义由平台固定（停 / 重检 / 再补 / 补人 / 纠错），
+     * 点中它们就是一条可直接执行的指令，不存在「内容还在下一条」的形态。
+     * 若把它们交给模型判定，到顶卡「让检查再判一次」这类最后一次选择机会
+     * 可能被判成「还没给内容」而停在等待里，破坏现网到顶口径。
+     *
+     * <p>判定只看结构，不看成员名 / 会话号 / 某一句话：本次停等挂着动态补人提议时
+     * 当前卡就是确认卡；否则看被点的选项 id 是不是平台常量。
+     *
+     * @param state  等待快照；可空
+     * @param choice 当前选项；可空
+     * @param option 点选 id；自填时为空
+     * @param reply  用户原文
+     * @return true 表示这是平台自建的决策选项
+     */
+    private static boolean isPlatformDecision(MaPauseSnapshot state, AgentChoice choice, String option,
+                                              String reply) {
+        // 动态补人确认卡：当前停等的唯一问题是「补不补」，两个选项都是平台决策
+        if (state != null && state.getMaDynamicAddPending() != null) {
+            return true;
+        }
+        if (choice == null) {
+            return false;
+        }
+        String id = trim(option);
+        if (!id.isEmpty()) {
+            return PLATFORM_DECISION_OPTIONS.stream().anyMatch(one -> one.equalsIgnoreCase(id))
+                    && choice.find(id).isPresent();
+        }
+        // 自填原文恰好就是某个平台选项的文案：同样按平台决策处理
+        return choice.options().stream()
+                .filter(item -> item != null && item.id() != null && item.label() != null)
+                .filter(item -> PLATFORM_DECISION_OPTIONS.stream()
+                        .anyMatch(one -> one.equalsIgnoreCase(item.id().trim())))
+                .anyMatch(item -> trim(item.label()).equals(reply));
+    }
+
+    /**
+     * 用方案已绑定模型判一次：这次选择只是承诺下一条再给内容，还是已经带来所问的内容。
+     *
+     * <p>模型不可用 / 失败 / 超时一律按「已带来内容」降级，保持原有续跑口径，
+     * 不能因为判定失败把用户卡在等待里。
+     *
+     * @param session 当前会话
+     * @param state   等待快照
+     * @param reply   用户这次选择 / 答复原文
+     * @return true 表示要等用户的下一条消息
+     */
+    private boolean awaitsNextMessage(RunSession session, MaPauseSnapshot state, String reply) {
+        if (session == null || state == null || waitStopJudge == null) {
+            return false;
+        }
+        try {
+            AgentDef agent = session.getAgentId() == null || agents == null
+                    ? null : agents.findById(session.getAgentId()).orElse(null);
+            MaRunSpec spec = maSpecs == null ? null
+                    : (state.getDepth() > 0
+                    ? maSpecs.requireForWorkbench(state.getMaDefId())
+                    : maSpecs.resolve(session, agent));
+            AgentChoice choice = state.getChoice();
+            long userId = session.getUserId() == null ? 0L : session.getUserId();
+            long sessionId = session.getId() == null ? 0L : session.getId();
+            return waitStopJudge.awaitsNextMessage(agent, spec, userId, sessionId,
+                    choice == null ? "" : choice.question(), labelsOf(choice), reply);
+        } catch (RuntimeException ex) {
+            // 判定只是分流辅助：任何异常都不能把用户的答复卡死，按已带来内容继续
+            log.info("回答内容判定跳过 sessionId={} reason={}", session.getId(), ex.getMessage());
+            return false;
+        }
+    }
+
+    /**
      * 用输入框原文或选项文案续跑等待中的方案运行。
      *
      * @param session  当前会话
@@ -541,10 +702,13 @@ public class MaReplyResumer {
         if (!waits.markDone(sessionId)) {
             return Optional.empty();
         }
-        AgentDef agent = session.getAgentId() == null ? null
-                : agents.findById(session.getAgentId()).orElse(null);
+        AgentDef agent;
         MaRunSpec spec;
+        int seq;
+        List<RunEvent> written = new ArrayList<>();
         try {
+            agent = session.getAgentId() == null ? null
+                    : agents.findById(session.getAgentId()).orElse(null);
             /*
              * 嵌套停等：会话根挂的是入口方案，`resolve(session, agent)` 只会把入口方案装回来，
              * 续跑就变成「在入口方案的候选池里找被停住的那位成员」——必然找不到。
@@ -553,20 +717,30 @@ public class MaReplyResumer {
             spec = state.getDepth() > 0
                     ? maSpecs.requireForWorkbench(state.getMaDefId())
                     : maSpecs.resolve(session, agent);
-        } catch (BizException ex) {
-            // 方案被停用 / 删除：等不到续跑了，按业务失败交给调用方收口
-            throw ex;
+            seq = events.nextSeq(sessionId);
+        } catch (RuntimeException ex) {
+            /*
+             * 失败发生在「已答复」回执写下之前：等待行已被 markDone 占掉，刷新后旧卡若仍是
+             * waiting 就点不动。这里先把回执补上（卡从等待态收成「您的选择」），再按失败轮
+             * 返回，由调用方统一写 ERROR 收口；不给用户留一张失效的等待卡。
+             */
+            return Optional.of(closeBeforeReply(sessionId, state, reply, ex));
         }
         // 嵌套续跑要在同一条嵌套坐标里跑：成员 id / 方案键与停等那一次一致，回放才能挂回原卡
         boolean nested = state.getDepth() > 0;
-        List<RunEvent> written = new ArrayList<>();
-        int seq = events.nextSeq(sessionId);
         /*
          * 先把「已答复」写进时间线再跑续作：等待期间刷新 / 断线时，卡片立刻从
          * 「等你回复」变成「您的选择：…」，不会因为续作还没跑完而继续停在等待态。
          * 选项在这一步清空；续作正文随后追加到同一位专家卡上。
          */
-        if (state.getChoice() != null) {
+        /*
+         * 回执只在「这次回复还没落过」时写。
+         *
+         * <p>用户选了「下一条再给内容」时，回执已经由 {@link #awaitAnswerContent} 写进
+         * 作出选择的那张卡，等待行也原样保留；下一条消息是内容本身，不能再写一张回执
+         * 把那句选择盖掉（回执必须留在作出选择的那张卡上）。
+         */
+        if (state.getChoice() != null && !state.getChoice().hasReply()) {
             AgentChoice repliedChoice = state.getChoice().replied(reply.trim());
             /*
              * 回复是另一条 CHOICE 事件，主键与被答复的那条不同。这里先取出等待事件
@@ -597,6 +771,22 @@ public class MaReplyResumer {
         if (pendingAdd != null && !RouterThenSequenceTopology.dynamicAddConfirmed(state, reply)) {
             log.info("方案动态加人未确认，回到原到顶询问 sessionId={} trigger={}", sessionId, pendingAdd.trigger());
             AgentChoice origin = pendingAdd.originalChoice();
+            /*
+             * 到顶卡已经用过（用户在上面选过再判一次或补充要求）：这张卡不能再挂回去。
+             * 用户又不补人，就没有下一步可选动作了，按当前结论结束本轮，不留可点旧卡。
+             * 若用户从未答过到顶卡（补人提议直接顶替了它），仍按原行为把这张卡交回，
+             * 让最后一次选择机会真正落到用户手里。
+             */
+            if (origin != null && origin.find("recheck").isPresent() && capConsumed(state)) {
+                state.setMaDynamicAddPending(null);
+                state.setChoice(null);
+                String unmet = state.getPausedMember() == null || state.getPausedMember().getUnmet().isEmpty()
+                        ? "" : String.join("；", state.getPausedMember().getUnmet());
+                String conclusion = "检查到顶后已再判一次仍未通过"
+                        + (unmet.isBlank() ? "" : "：" + unmet) + "；未补充成员，本轮按当前结论结束。";
+                log.info("到顶卡已用过且未补人，按结论收束 sessionId={} trigger={}", sessionId, pendingAdd.trigger());
+                return Optional.of(new Resumed(failureTurn(conclusion), written, conclusion));
+            }
             state.setChoice(origin == null ? state.getChoice() : origin);
             state.setMaDynamicAddPending(null);
             // 本轮没有新过程要补写：只重落等待行与到顶询问，成员段不再写第二遍
@@ -733,6 +923,64 @@ public class MaReplyResumer {
     }
 
     /**
+     * 用户所选只是承诺在下一条消息里再提供内容：留在等待态，等这条内容到了再续跑。
+     *
+     * <p>为什么不能直接续跑：选项文案只是「我稍后发给你」这类承诺，不是所问的内容。
+     * 把它当成回复送进模型，这一位只会换一种说法再问一遍（同一访次里还会把
+     * 前一张卡的选择回执顶掉）。这里只把回执留在作出选择的那张卡上，
+     * 等待行原样重落库；用户下一条消息仍按同一条运行续跑，不再是新问题。
+     *
+     * <p>与「先停在这里」的区别：这里不是结束本轮，选项仍然表示继续，只是内容还没到；
+     * 等待行仍是 WAITING，下一次发言会交给同一位成员继续，不需要再选一次。
+     *
+     * @param session  当前会话
+     * @param state    等待中的快照
+     * @param reply    用户这次选择的服务端权威文案
+     * @param progress 本轮增量出口；可空
+     * @return 本轮响应载体；快照不可用时为空
+     */
+    public Optional<Resumed> awaitAnswerContent(RunSession session, MaPauseSnapshot state, String reply,
+                                                TrialProgress progress) {
+        if (session == null || state == null || reply == null || reply.isBlank()) {
+            return Optional.empty();
+        }
+        long sessionId = session.getId();
+        int seq = events.nextSeq(sessionId);
+        List<RunEvent> written = new ArrayList<>();
+        AgentChoice repliedChoice = state.getChoice() == null
+                ? new AgentChoice("", List.of(), reply.trim(), false)
+                : state.getChoice().replied(reply.trim());
+        /*
+         * 回执写在这张卡上：主键取当前等待的那条 CHOICE，前端 / 回放都能原地收口，
+         * 后面同一访次再出现别的询问，也不会把这条回执盖掉。
+         */
+        Long waitingChoiceId = events.findLatestWaitingChoice(sessionId).map(RunEvent::getId).orElse(null);
+        RunEvent replied = timeline.choice(sessionId, seq, repliedChoice, waitingChoiceId);
+        if (replied != null) {
+            written.add(replied);
+            if (progress != null) {
+                progress.choice(repliedChoice, waitingChoiceId);
+            }
+            seq++;
+        }
+        /*
+         * 快照改成「已答复」后原样重落等待行：下一条消息仍按同一轮续跑，
+         * 但用户已选过的那张卡不再回到等待态（刷新后只留回执），
+         * 续跑入口看到 hasReply 也不再写第二张回执。
+         */
+        state.setChoice(repliedChoice);
+        state.setSessionId(sessionId);
+        waits.save(state);
+        String name = state.getPausedMember() == null || state.getPausedMember().getParticipantName() == null
+                || state.getPausedMember().getParticipantName().isBlank()
+                ? state.getSchemeName() : state.getPausedMember().getParticipantName();
+        TrialTurn turn = new TrialTurn();
+        turn.setAssistantText("已记下你的选择，「" + (name == null || name.isBlank() ? "专家" : name)
+                + "」等你补充内容后继续。");
+        return Optional.of(new Resumed(turn, written));
+    }
+
+    /**
      * 续跑收尾的工作区上交。只有显式成功才交；失败 / 超时一律保留临时目录。
      *
      * @param scope    本次续跑作用域
@@ -786,11 +1034,15 @@ public class MaReplyResumer {
         boolean checkRetry = state != null && state.getPausedMember() != null
                 && MaPauseMember.STEP_CHECK_RETRY.equals(state.getPausedMember().getStepKind());
         /*
-         * 交接给下一位时，本轮所有 outcome 都是新上场的成员（询问者已收口、不再重跑），
-         * 身份 / 路由都还没写过，按分段整段补写；否则第 0 位是被回复的那位，
-         * 身份 / 路由已经写过，只追加它这次续跑新产生的思考与正文，卡片仍是同一张。
+         * 只有「第 0 段确实是被回复的那位」时，身份 / 路由才算已经写过，可以只追加正文。
+         *
+         * <p>为什么不能只看「outcome 里有没有被停住的那位」：补人确认后的续跑里，
+         * 第 0 段常常是刚补进来、还没上过场的成员，而被停住的那位排在后面。
+         * 那种情况下第 0 段的身份行压根没写过，按旧口径跳过它，刷新后这一位
+         * 第一次上场的思考 / 正文就会粘到上一位名下。
          */
-        if (checkRetry || handOffToNext(state, outcomes)) {
+        boolean firstContinuesPaused = continuesPausedMember(state, outcomes.get(0));
+        if (checkRetry || handOffToNext(state, outcomes) || !firstContinuesPaused) {
             RouterTrialExecutor.RoutedTurn routed = new RouterTrialExecutor.RoutedTurn(
                     "", null, allSegments, List.of(), null, null, null, null, null, null);
             return timeline.appendRouterSegments(sessionId, seq, routed, written);
@@ -820,6 +1072,26 @@ public class MaReplyResumer {
         TrialTurn turn = new TrialTurn();
         turn.setAssistantText(reason);
         return turn;
+    }
+
+    /**
+     * 第 0 段是不是被回复的那位（身份 / 路由已经写过，只追加正文）。
+     *
+     * <p>与 {@link #handOffToNext} 互补：那只回答「被答复的那位还跑不跑」，
+     * 这里回答「跑在最前面的这一段是不是它」。补人确认后的续跑两者会同时为真，
+     * 必须按这一段自己的路由键判断，不能拿「列表里存在它」当第 0 段的身份证明。
+     *
+     * @param state 停等快照；可空
+     * @param first 第 0 段续跑结果
+     * @return true 表示这一段就是被回复的那位
+     */
+    private static boolean continuesPausedMember(MaPauseSnapshot state, ChildOutcome first) {
+        MaPauseMember paused = state == null ? null : state.getPausedMember();
+        String pausedKey = paused == null || paused.getRouteKey() == null ? "" : paused.getRouteKey().trim();
+        if (pausedKey.isEmpty()) {
+            return false;
+        }
+        return pausedKey.equals(routeKeyOf(first));
     }
 
     /**
@@ -1162,6 +1434,24 @@ public class MaReplyResumer {
         }
         String line = member.getRouteLine();
         return line != null && line.trim().startsWith("重新检查");
+    }
+
+    /**
+     * 到顶卡这一次机会是否已经被用户用掉。
+     *
+     * <p>标记与回修计数同存一份 map，键是 {@link SchemeRoundPlanTracker#CAP_RECHECK_PREFIX}
+     * 加闸门路由键；停等快照落库 / 恢复都会带上它。只读，不改状态。
+     *
+     * @param state 等待快照
+     * @return true 表示用户已经在这道闸门的到顶卡上作过选择
+     */
+    private static boolean capConsumed(MaPauseSnapshot state) {
+        if (state == null || state.getGateReworks() == null) {
+            return false;
+        }
+        String key = state.pausedKey();
+        return key != null && !key.isEmpty()
+                && state.getGateReworks().containsKey(SchemeRoundPlanTracker.CAP_RECHECK_PREFIX + key);
     }
 
     /**

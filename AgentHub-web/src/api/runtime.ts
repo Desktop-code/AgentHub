@@ -164,6 +164,15 @@ export interface TrialPlanChunk {
    * <p>直播帧与落库 JSON 同形；缺省视为旧计划，前端按原来的单列计划卡展示。
    */
   dependencyDispatch?: boolean
+  /**
+   * 模型这次重新给出的执行计划（完整成员）；动态补人提议 / 确认帧才带。
+   *
+   * <p>与落库 PLAN 事件的 {@code replannedRoute} 同一份字段口径，直播不能丢，
+   * 否则补人提议那一刻刷新前后会画出两种计划条。
+   */
+  replannedRoute?: TrialPlanMember[]
+  /** 动态补上的成员 key；直播与回放同一口径，第一轮规划条据此挡掉补上的人 */
+  addedKeys?: string[]
   cursor?: TrialPlanCursor
 }
 

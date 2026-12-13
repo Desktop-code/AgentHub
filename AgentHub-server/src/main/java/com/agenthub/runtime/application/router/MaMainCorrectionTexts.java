@@ -17,6 +17,18 @@ import java.util.List;
  */
 public final class MaMainCorrectionTexts {
 
+    /** 「任务可能理解有误」：只纠正这次指出的偏离。 */
+    public static final String OPTION_PATCH = "patch";
+
+    /** 「任务可能理解有误」：整份重做。 */
+    public static final String OPTION_REDO = "redo";
+
+    /** 主纠错到顶：再交回一次。 */
+    public static final String OPTION_AGAIN = "again";
+
+    /** 主纠错到顶 / 缺结论到顶：先停下，用户补充要求后再继续。 */
+    public static final String OPTION_ADJUST = "adjust";
+
     /** 判定输入里交卷正文的最大字符数：只取开头足够判断的篇幅，避免把整份代码灌进判定调用。 */
     private static final int DELIVERABLE_LIMIT = 6000;
 
@@ -79,17 +91,17 @@ public final class MaMainCorrectionTexts {
     }
 
     /**
-     * 补完一轮后仍严重偏离：再署一句短交接，不换人。
+     * 修复一轮后仍严重偏离：再署一句短交接，不换人。
      *
      * @param label 被交回成员展示名
      * @return 一句话交接
      */
     public static String deviationAgainLine(String label) {
-        return "仍有严重偏离，请" + safe(label) + "再补一轮";
+        return "仍有严重偏离，请" + safe(label) + "再修复一轮";
     }
 
     /**
-     * 交回补课时的模型输入：只给任务、上一版交卷与偏离点，要求只补偏离。
+     * 交回修复时的模型输入：只给任务、上一版交卷与偏离点，要求只修复偏离。
      *
      * @param task           本轮任务
      * @param previousAnswer 该成员上一版交卷
@@ -103,7 +115,7 @@ public final class MaMainCorrectionTexts {
         return "本轮任务：\n" + safe(task)
                 + "\n\n你上一版交卷的内容：\n" + clip(previousAnswer, DELIVERABLE_LIMIT)
                 + "\n\n方案主指出的严重偏离：" + points
-                + "\n\n请只针对上述偏离补一版交卷：保留已经正确的部分，不要整份重写，也不要扩大范围。";
+                + "\n\n请只针对上述偏离修复一版交卷：保留已经正确的部分，不要整份重写，也不要扩大范围。";
     }
 
     /**
@@ -118,8 +130,8 @@ public final class MaMainCorrectionTexts {
                 + (reason == null || reason.isBlank() ? "目标或范围存在歧义" : reason)
                 + "。接下来怎么处理？";
         return AgentChoice.of(question, List.of(
-                new AgentChoice.Option("patch", "请只纠正这次指出的偏离，其余部分保持不动继续交卷"),
-                new AgentChoice.Option("redo", "请整份重做一次，仍然围绕本轮任务")));
+                new AgentChoice.Option(OPTION_PATCH, "请只纠正这次指出的偏离，其余部分保持不动继续交卷"),
+                new AgentChoice.Option(OPTION_REDO, "请整份重做一次，仍然围绕本轮任务")));
     }
 
     /**
@@ -139,8 +151,8 @@ public final class MaMainCorrectionTexts {
                 + (reason == null || reason.isBlank() ? "交付物仍不是本轮任务" : reason)
                 + "。要继续交回，还是先停下调整？";
         return AgentChoice.of(question, List.of(
-                new AgentChoice.Option("again", "请再交一版，只针对上面指出的偏离补齐"),
-                new AgentChoice.Option("adjust", "先停下，我补充要求后再继续")));
+                new AgentChoice.Option(OPTION_AGAIN, "请再交一版，只针对上面指出的偏离修复到位"),
+                new AgentChoice.Option(OPTION_ADJUST, "先停下，我补充要求后再继续")));
     }
 
     private static String safe(String raw) {

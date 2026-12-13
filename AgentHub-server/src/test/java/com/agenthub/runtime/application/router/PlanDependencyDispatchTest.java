@@ -130,9 +130,18 @@ class PlanDependencyDispatchTest {
         releaseRoots.countDown();
         List<ChildOutcome> outcomes = await(run);
         assertEquals(4, outcomes.size(), "两路各自向下串完");
-        assertEquals(List.of("draft", "game_design", "game_implement", "copy_review"),
-                outcomes.stream().map(item -> item.intent().candidate().route().getRouteKey()).toList(),
-                "结果回传仍按计划名单顺序，不被完成时序打乱");
+        List<String> keys = outcomes.stream()
+                .map(item -> item.intent().candidate().route().getRouteKey()).toList();
+        assertEquals(Set.of("draft", "game_design", "game_implement", "copy_review"), Set.copyOf(keys),
+                "两路各自向下串完：" + keys);
+        /*
+         * 回传按发生顺序：两位根成员谁先收口可以交错，但每条线的下游一定排在自己的根之后。
+         * 这里不再要求整份列表与计划名单同序——那正是把同一成员的多次访次拢到一起、
+         * 让方案主短句离开它发生那一拍的旧口径（回修场景见 GateReworkPlanOrderTest）。
+         */
+        assertTrue(keys.indexOf("draft") < keys.indexOf("copy_review"), "文案审核排在自己的根之后：" + keys);
+        assertTrue(keys.indexOf("game_design") < keys.indexOf("game_implement"),
+                "游戏实现排在自己的根之后：" + keys);
     }
 
     /**

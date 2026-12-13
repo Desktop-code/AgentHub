@@ -14,8 +14,14 @@
  * 只认一种，就会让另一类参与者在消息流里彻底隐身。
  */
 
-/** 固定 / 串行模板的子块标题前缀（含序号与作者）；「本轮计划」是方案按依赖派工的同一形状 */
-const CHILD_TITLE_PATTERN = /^(固定并行|固定串行|路由后串行|竞争选优|本轮计划)\s*\d+\s*\/\s*\d+\s*·\s*([\s\S]+)$/
+/**
+ * 固定 / 串行模板的子块标题前缀（含序号与作者）；「本轮计划」是方案按依赖派工的同一形状。
+ *
+ * <p>「动态补人」是补人确认后派给新成员的同一形状上场行（`动态补人 3/3 · 文稿起草（key）`）：
+ * 它同样只表示「这一位开始」,不是方案主说的话。漏掉它时，回放会把这条派工行当成
+ * 方案主的又一条短句，补人之后的过程全并回上一位成员卡。
+ */
+const CHILD_TITLE_PATTERN = /^(固定并行|固定串行|路由后串行|竞争选优|本轮计划|动态补人)\s*\d+\s*\/\s*\d+\s*·\s*([\s\S]+)$/
 
 /**
  * 解析「固定并行 1/2 · 名称（key）[ · 同题作答][ · ★ 选中]」。
@@ -109,6 +115,30 @@ export function isReworkHandoffLine(raw: string): boolean {
    * 它们不是交接句本身，不能据此换人 / 开新访次。
    */
   return !text.startsWith('路由到') && !text.startsWith('路由后串行') && !text.startsWith('本轮计划')
+}
+
+/**
+ * 这一行是不是方案主自己说的判定短句（「无严重偏离，交给 X」这类）。
+ *
+ * <p>为什么单独一个判定：这三句既像「交给某位成员」，又确实是方案主的话。
+ * 回放给块贴身份、投影决定它算交接还是算成员上场行时，都必须先把它排除在
+ * 「机械交接行」之外，否则会把方案主的判定当成成员二次上场。
+ *
+ * @param raw 路由块正文
+ * @return true 表示主及时纠错的判定短句
+ */
+export function isMainJudgmentLine(raw: string): boolean {
+  return /^(?:无严重偏离|存在严重偏离|仍有严重偏离)/.test((raw || '').trim())
+}
+
+/**
+ * 这一行是不是「方案主把活交给某位成员」的机械行（派工 / 交回 / 复检 / 重新检查）。
+ *
+ * @param raw 路由块正文
+ * @return true 表示成员上场行
+ */
+export function isMemberHandoffLine(raw: string): boolean {
+  return isChildDispatchLine(raw) || isReworkHandoffLine(raw)
 }
 
 /**

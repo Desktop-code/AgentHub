@@ -3,12 +3,23 @@
  *
  * <p>为什么单独一个纯模块：它只做「按角色序列配对 + 沿用稳定标识」的纯计算，
  * 不碰 DOM、不依赖 Vue 与 `@/` 别名，可以在 node 里直接跑用例；
- * 而它决定的正是「终答落地时整行会不会闪一下」，值得被单测钉住。
+ * 而它决定的正是「一轮跑完、还没刷新时」中栏和随后整页刷新是否一致。
+ *
+ * <p><b>块序与归属一律以刷新回放为准</b>：落库事件才是真源，直播只是预览。
+ * 一轮刚跑完、页面还没刷新时，中栏的块、先后、挂在谁下面必须与刷新后的回放相同，
+ * 因此合并只沿用行级 key / startTime 这类纯前端标识，**不把直播当时的块序钉死**，
+ * 也不为了保住本地位置把回放的先后改回去。回放多出来的块按回放位置出现，
+ * 回放没有的直播块不额外保留——刷新画不出来的块，收尾画面也不该多出来。
+ *
+ * <p>块级 id 只在「确认是同一个块」时沿用，且只借 id：正文、身份、顺序全部取自回放。
+ * 选项卡 / 助手块没有稳定身份时绝不按出现顺序认领另一张卡的身份，避免回执挂错人。
  */
 import type { AssistantBlock, ChatTurn } from '@/types/runtime'
+import { nextBlockId } from './trialTimeline.ts'
 
 /**
- * 收尾合并：把「落库事件回放」的结果与本轮流式时间线对齐，**沿用本地 key 与块 id**。
+ * 收尾合并：把「落库事件回放」的结果与本轮流式时间线对齐，**沿用本地行 key**，
+ * 块序 / 正文 / 归属全部由回放决定。
  *
  * <p>为什么不能直接替换：流式轮次的 key 是前端临时键（{@code wb-u-*} / {@code wb-a-*}），
  * 回放轮次的 key 是事件派生的 {@code u-<id>} / {@code e-<id>}。整表替换会让每一行的 `v-for` key
@@ -17,25 +28,25 @@ import type { AssistantBlock, ChatTurn } from '@/types/runtime'
  *
  * <p>合并口径：
  * <ul>
- *   <li>只有「用户 / 助手轮的角色序列完全一致」才按位置配对；结构对不上（SSE 丢过事件、
- *       本地多出一张失败占位）时退回整表替换，宁可不复用也不能把内容错配；</li>
- *   <li>配对成功后沿用本地的 `key` / `startTime` / 块 id（`v-for` key 同源），
- *       只把本地没有的语义字段（如入口身份、续作标记）补上；</li>
- *   <li><b>块序沿用本地</b>：流式过程中已经画出来的块，位置就此钉死；落库回放只往这些块里
- *       补内容与终态，不能按落库 order 把已经在前面的块搬到后面；</li>
- *   <li>文字内容一律以回放结果为准：落库事件是真源，本地流式只是预览。</li>
+ *   <li>只有「用户 / 助手轮的角色序列完全一致」才按位置配对；结构对不上时不做配对，
+ *       直接以刷新回放会画出来的结果为准——不补本地独有的块，也不补文件行；</li>
+ *   <li>配对成功后沿用本地的 `key` / `startTime` / 入口身份等纯前端字段，
+ *       只补齐回放没写、而流式路径知道的语义字段；</li>
+ *   <li><b>块序、正文、身份以回放为准</b>：直播里已经画在前面的块不再固定位置，
+ *       回放怎么排就怎么排；</li>
+ *   <li>块级 id 只在同一种块、同一身份 / 同一内容时沿用，用来少一次 DOM 重建；
+ *       对不上就用回放自己的 id，绝不为「保住本地位置」把块搬到别处。</li>
  * </ul>
  *
  * @param local 当前时间线（流式过程中累积的本地态）
  * @param fresh 落库事件回放结果
- * @return 合并后的时间线；结构不一致时以 {@code fresh} 为准，但本轮流式里已经画出来的产物行会被补回
+ * @return 合并后的时间线；结构不一致时以 {@code fresh} 为准
  */
 export function mergeTurnsAfterRun(local: ChatTurn[], fresh: ChatTurn[]): ChatTurn[] {
-  const localShape = turnShape(local)
-  // 结构对不上：不做配对，直接以落库结果为准（宁可整表重建，也不能把两轮内容错配）
-  if (localShape !== turnShape(fresh)) {
-    // 唯一例外：产物行已经在直播里画出来了，收尾不能让它凭空消失
-    return keepLocalArtifacts(fresh, local)
+  // 结构对不上：不做配对，直接以刷新回放为准。
+  // 这里**不能**用「把本地独有的产物补回去」兜底：那会让收尾与刷新看到两套结果。
+  if (turnShape(local) !== turnShape(fresh)) {
+    return fresh
   }
   const localUsers = local.filter((turn) => turn.role === 'user')
   const localAssistants = local.filter((turn) => turn.role === 'assistant')
@@ -48,71 +59,29 @@ export function mergeTurnsAfterRun(local: ChatTurn[], fresh: ChatTurn[]): ChatTu
 }
 
 /**
- * 收尾保底：结构对不上时，也不许把直播里已经画出来的产物行弄丢。
+ * 收尾对齐：把落库回放的结果套到当前时间线上。
  *
- * <p>为什么单独兜一次：合并主口径是「结构不一致就整表以落库为准」，
- * 但产物行与正文不同——它已经挂在成员卡片下展示了，若落库这套回放
- * 少了文件事件（或轮次角色序列因失败占位、事件丢失而错位），整表替换
- * 就会在收口那一帧把两行产物抹掉，只有整页刷新（走纯回放路径）才回来。
- * 用户看到的正是「先出、后没、刷新又有」。
+ * <p>为什么单独一个判定：时间线有两条来源——本轮刚跑完的内存态与点历史会话的纯回放。
+ * 前者必须走 {@link mergeTurnsAfterRun}（沿用行 key 少一次整行重建），后者整表换成回放
+ * （那是另一份会话，不能沿用本地任何标识）。
  *
- * <p>口径：
- * <ol>
- *   <li>落库侧有助手轮：把本地有、回放缺的产物块按「短名 + 归属」去重后补进对应助手轮；</li>
- *   <li>落库侧一个助手轮都没有（落库整体缺失）：把本地的助手轮整体接在后面；</li>
- *   <li>只补 {@code kind === 'file'} 的块，正文 / 计划 / 路由一律仍以落库为准。</li>
- * </ol>
+ * <p><b>回放里的用户提问比本地少，不再是跳过整份合并的理由</b>：本地多出来的那一句
+ * 是「落库前失败、库里没有 USER 事件」的提问，刷新回放画不出来，收尾画面也不该留着它
+ * 把整份直播投影钉在原地。这种局面下角色序列对不上，{@link mergeTurnsAfterRun} 会按
+ * 「结构不一致」整表取回放，块、先后、正文、归属都与刷新逐块一致。
  *
- * @param fresh 落库事件回放出来的轮次
- * @param local 本轮流式时间线
- * @return 保证带上本地产物行的轮次
+ * @param local     当前时间线（流式过程中累积的本地态）
+ * @param fresh     落库事件回放结果
+ * @param mergeKeys 本轮收尾对齐传 true；点历史会话传 false
+ * @return 对齐后的时间线；点历史会话时为 {@code fresh}
  */
-function keepLocalArtifacts(fresh: ChatTurn[], local: ChatTurn[]): ChatTurn[] {
-  const localAssistants = local.filter((turn) => turn.role === 'assistant')
-  // 每轮助手消息里的产物块，顺序与 localAssistants 对齐
-  const localFileGroups = localAssistants.map((turn) =>
-    turn.blocks.filter((block) => block.kind === 'file' && !!block.file)
-  )
-  if (!localFileGroups.some((group) => group.length > 0)) {
+export function alignTurnsAfterRun(local: ChatTurn[], fresh: ChatTurn[], mergeKeys: boolean): ChatTurn[] {
+  // 点历史会话：那是另一份时间线，按回放整表替换，不沿用本地任何标识
+  if (!mergeKeys) {
     return fresh
   }
-  // 先浅拷贝，避免把本地块直接挂到回放对象上（fresh 可能被其它地方复用）
-  const merged = fresh.map((turn) => ({ ...turn, blocks: [...turn.blocks] }))
-  const freshAssistants = merged.filter((turn) => turn.role === 'assistant')
-  if (!freshAssistants.length) {
-    // 回放侧连助手轮都没有：本地已渲染的助手轮原样接回去
-    return [...merged, ...localAssistants.map((turn) => ({ ...turn, blocks: [...turn.blocks] }))]
-  }
-  localFileGroups.forEach((group, index) => {
-    if (!group.length) {
-      return
-    }
-    // 轮次数量不等时按助手序号就近落，多出来的都并到最后一轮，不丢产物
-    const target = freshAssistants[Math.min(index, freshAssistants.length - 1)]
-    group.forEach((block) => {
-      const key = artifactKey(block)
-      const exists = target.blocks.some((item) => item.kind === 'file' && artifactKey(item) === key)
-      if (!exists) {
-        target.blocks.push(block)
-      }
-    })
-  })
-  return merged
-}
-
-/**
- * 产物块的去重键：短文件名 + 归属（成员 id / 名）。
- *
- * <p>同名不同人必须算两份（这正是冲突展示要区分的两行），
- * 同一个人同一路径重复到达才算一条。
- *
- * @param block 产物块
- * @return 去重键
- */
-function artifactKey(block: AssistantBlock): string {
-  const name = (block.file?.fileName || '').trim().toLowerCase()
-  const owner = block.participantId || block.participantName || ''
-  return `${name}|${owner}`
+  // 收尾对齐一律走合并：回放少几句用户提问也交给它按结构规则决定逐个沿用还是整表取回放
+  return mergeTurnsAfterRun(local, fresh)
 }
 
 /**
@@ -126,11 +95,11 @@ function turnShape(turns: ChatTurn[]): string {
 }
 
 /**
- * 把上一帧的稳定标识与本地语义补到回放出的轮次上（内容仍用回放的）。
+ * 把上一帧的稳定标识与本地语义补到回放出的轮次上（块序、内容仍用回放的）。
  *
  * @param fresh    落库回放出的轮次
  * @param previous 本地流式轮次
- * @return 沿用本地 key / 块 id 的新轮次对象
+ * @return 沿用本地行 key / 前端语义的新轮次对象
  */
 function adoptTurnIdentity(fresh: ChatTurn, previous: ChatTurn): ChatTurn {
   const merged: ChatTurn = {
@@ -146,213 +115,149 @@ function adoptTurnIdentity(fresh: ChatTurn, previous: ChatTurn): ChatTurn {
     planPending: fresh.planPending ?? previous.planPending,
     planId: fresh.planId || previous.planId
   }
-  // 块序沿用本地、内容用回放的：位置钉死，收尾只补数据不重排
-  merged.blocks = alignBlocks(fresh.blocks, previous.blocks)
-  // 自增序号只增不减：后续若还要往这轮追加块，id 不能和已复用的旧 id 撞
-  merged.blockSeq = Math.max(fresh.blockSeq ?? 0, previous.blockSeq ?? 0, merged.blocks.length)
+  // 块序、正文与归属以回放为准；本地只借出能对上同一块的渲染 id。
+  // 本地自增序号一并抬高：借回来的旧 id 不能和随后补的新号撞车。
+  merged.blockSeq = Math.max(fresh.blockSeq ?? 0, previous.blockSeq ?? 0)
+  merged.blocks = adoptBlockIds(fresh.blocks, previous.blocks, merged)
   return merged
 }
 
 /**
- * 把回放出来的块按**本地已有块序**对齐。
+ * 按回放顺序重建块列表，只把能对上同一块的本地渲染 id 借回来。
  *
- * <p>为什么不能直接按回放顺序整表替换：流式与落库的块序本来就可能不同。
- * 典型是一条消息多个问题并跑——流式里工作流卡先出现（位置固定），落库分段却按「方案 → 子专家 →
- * 工作流」写；整表替换就会把已经画在前面的工作流卡搬到后面，用户看到的是「结束一闪、结构错位」。
+ * <p>为什么不按「本地顺序」排：直播当时的块序只是预览。落库分段可能与流式顺序不同
+ * （例如工作流卡在直播里先出现、落库写在方案分段之后），把本地顺序钉死会让「跑完不刷新」
+ * 与「刷新后」看到两套先后。这里整份采用回放顺序，锚点关系也由回放自己决定。
  *
- * <p>口径：
- * <ol>
- *   <li>配对上的块：位置沿用本地，内容与终态用回放的，id 沿用本地（`v-for` key 不变）；</li>
- *   <li>本地有、回放没有的块：<b>原地保留</b>——它已经在页面上出现过，位置就此钉死；
- *       落库漏写一条（例如方案自己的「方案结论：X」标记）时，不能借合并把它摘掉；</li>
- *   <li>回放多出来的块：插到它在回放里的前一块之后，保持落库的相邻关系，不硬塞到末尾。</li>
- * </ol>
+ * <p>为什么不把本地身份补到回放块上：回放块没有身份（例如历史正文 / 选项卡）时，
+ * 按出现顺序配到本地的另一张卡上会把回执挂错人；刷新后回放仍是匿名，两边就不一致了。
+ * 身份只认回放；本地只借 {@code id}，且必须是同一种块、同一身份 / 同一内容。
  *
- * @param fresh 落库回放出来的块
- * @param local 本轮流式时间线里的块
- * @return 对齐后的块（内容回放、顺序本地）
+ * @param freshBlocks 回放块（顺序、正文、身份真源）
+ * @param localBlocks 本地流式块（只借渲染 id）
+ * @param turn        合并后的轮次（用来给缺 id 的块取新号）
+ * @return 回放顺序的块列表
  */
-function alignBlocks(fresh: AssistantBlock[], local: AssistantBlock[]): AssistantBlock[] {
-  if (!local.length) {
-    return fresh
-  }
-  // 回放一条都没有（落库整体失败）：本地已经画出来的块一个都不能丢
-  if (!fresh.length) {
-    return local
-  }
-  // 本地下标 → 回放下标：同类同身份就近配对，一位回放块只被认领一次
-  const pairs = new Map<number, number>()
-  const claimed = new Set<number>()
-  local.forEach((block, localIndex) => {
-    const freshIndex = fresh.findIndex((item, index) => !claimed.has(index) && sameBlock(item, block))
-    if (freshIndex < 0) {
-      return
-    }
-    claimed.add(freshIndex)
-    pairs.set(localIndex, freshIndex)
-  })
-  const out: AssistantBlock[] = []
-  // 回放下标 → 它在输出里的位置（给下面「多出来的块找锚点」用）
-  const positionByFresh = new Map<number, number>()
-  for (let index = 0; index < local.length; index += 1) {
-    const freshIndex = pairs.get(index)
-    if (freshIndex === undefined) {
-      // 回放没有这一块：保留本地原块（内容不变），保持它原来的位置
-      out.push(local[index])
+function adoptBlockIds(
+  freshBlocks: AssistantBlock[],
+  localBlocks: AssistantBlock[],
+  turn: ChatTurn
+): AssistantBlock[] {
+  // 本地 id 按「块身份」排队：同身份可能有多块（例如连续同文正文），按到达顺序各借各的
+  const localIdsByIdentity = new Map<string, string[]>()
+  for (const block of localBlocks) {
+    if (!block.id) {
       continue
     }
-    positionByFresh.set(freshIndex, out.length)
-    out.push(adoptBlockData(fresh[freshIndex], local[index]))
-  }  fresh.forEach((block, freshIndex) => {
-    if (claimed.has(freshIndex)) {
-      return
+    const identity = blockIdentity(block)
+    const list = localIdsByIdentity.get(identity)
+    if (list) {
+      list.push(block.id)
+    } else {
+      localIdsByIdentity.set(identity, [block.id])
     }
-    // 锚点：它在回放里的前一块若已就位，就紧跟其后；否则放最前（保持落库相邻关系）
-    let insertAt = 0
-    for (let prev = freshIndex - 1; prev >= 0; prev -= 1) {
-      const position = positionByFresh.get(prev)
-      if (position !== undefined) {
-        insertAt = position + 1
-        break
-      }
+  }
+  const out: AssistantBlock[] = []
+  const usedIds = new Set<string>()
+  for (const block of freshBlocks) {
+    const copy: AssistantBlock = { ...block }
+    const candidates = localIdsByIdentity.get(blockIdentity(block))
+    const borrowed = candidates && candidates.length ? candidates.shift() : ''
+    if (borrowed && !usedIds.has(borrowed)) {
+      copy.id = borrowed
     }
-    out.splice(insertAt, 0, block)
-    // 插入后，锚点之后的块整体后移一位，后续插入才不会错位
-    for (const [key, position] of positionByFresh) {
-      if (position >= insertAt) {
-        positionByFresh.set(key, position + 1)
-      }
+    // 回放自带 id 也要计入占用：同一份输出里不能出现两个相同 v-for key
+    if (copy.id) {
+      usedIds.add(copy.id)
     }
-    positionByFresh.set(freshIndex, insertAt)
-  })
-  return out
-}
-
-/**
- * 配对上的块：内容用回放的，渲染 id 沿用本地。
- *
- * <p>身份以回放块上已经贴好的为准。回放现在会带参与者，本地若还留着旧的空戳或错戳，
- * 不能再盖掉正确身份。回放没有身份时才沿用本地，避免刷新把直播里已经认好的人丢掉。
- *
- * @param fresh 回放块（内容与身份真源）
- * @param local 本地块（渲染 id 真源）
- * @return 合并后的块
- */
-function adoptBlockData(fresh: AssistantBlock, local: AssistantBlock): AssistantBlock {
-  const merged: AssistantBlock = { ...fresh }
-  // id 同源：`v-for` key 不变，Markdown 不会整块重挂
-  if (local.id || fresh.id) {
-    merged.id = local.id || fresh.id
+    out.push(copy)
   }
-  if (fresh.participantId || local.participantId) {
-    merged.participantId = fresh.participantId || local.participantId
-  }
-  if (fresh.participantName || local.participantName) {
-    merged.participantName = fresh.participantName || local.participantName
-  }
-  return merged
-}
-
-/**
- * 两块是不是「同一位参与者 / 同一个对象」的同一个块。
- *
- * <p>回放出来的正文块没有身份字段（`blockFromEvent` 只带 kind / text），所以正文与思考按
- * 「同类就近」配对；路由、工作流卡、产物、计划、步骤都有稳定标识，必须严格对齐——
- * 否则会把工作流块与方案块互换，等于又一次重排。
- *
- * <p>正文还有一条额外限制：**拼接稿不与单段正文配对**。后端并行轮把各子正文合成一条
- * 「### 作者 … ### 作者 …」落库；流式里它们是各自一块。若把某位参与者的单段正文与那份
- * 拼接稿配上，内容会被整份换成「所有人说的话」，一段正文被复制到别人块里。
- *
- * @param fresh 回放块
- * @param local 本地块
- * @return true 表示可以视为同一个块
- */
-function sameBlock(fresh: AssistantBlock, local: AssistantBlock): boolean {
-  if (fresh.kind !== local.kind) {
-    return false
-  }
-  if (fresh.kind === 'workflow') {
-    return nameOf(fresh.workflow?.name || fresh.workflow?.code) === nameOf(local.workflow?.name || local.workflow?.code)
-  }
-  if (fresh.kind === 'file') {
-    return nameOf(fresh.file?.fileName) === nameOf(local.file?.fileName)
-  }
-  if (fresh.plan || local.plan) {
-    return nameOf(fresh.plan?.planId) === nameOf(local.plan?.planId)
-  }
-  if (fresh.step || local.step) {
-    return fresh.step?.seq === local.step?.seq
-  }
-  if (fresh.kind === 'route') {
-    // 路由块按「分给谁」配对：判定句 / 说明行没有目标名时退回原文比较
-    return routeTargetOf(fresh.text) === routeTargetOf(local.text)
-  }
-  // 正文 / 思考：拼接稿只与拼接稿配对，且首段作者要对得上，避免一段正文被整份换成别人的话
-  const freshDoc = isSectionDoc(fresh.text)
-  if (freshDoc !== isSectionDoc(local.text)) {
-    return false
-  }
-  return !freshDoc || firstHeadingOf(fresh.text) === firstHeadingOf(local.text)
-}
-
-/**
- * 一段正文是不是「### 作者 … ### 作者 …」拼接稿。
- *
- * <p>只判结构（两段以上带标题的分段），不看内容：单段正文即使自己带一个小标题也不算。
- *
- * @param text 正文
- * @return true 表示是多作者拼接稿
- */
-function isSectionDoc(text?: string): boolean {
-  return headingsOf(text).length >= 2
-}
-
-/**
- * 第一个标题文本（去掉尾部冒号）。
- *
- * <p>用来区分「多人拼接稿的第一位作者」与「报告里的第一章」：拼接稿首段是作者名，
- * 报告首段是章节名，两者对不上就不能当成同一块。
- *
- * @param text 正文
- * @return 首个标题文本；没有标题为空串
- */
-function firstHeadingOf(text?: string): string {
-  const [heading] = headingsOf(text)
-  return (heading || '').replace(/[：:]\s*$/, '').trim()
-}
-
-/**
- * 取正文里所有 Markdown 标题文本（只用于结构比较，不参与展示）。
- *
- * @param text 正文
- * @return 标题文本列表
- */
-function headingsOf(text?: string): string[] {
-  const out: string[] = []
-  for (const line of (text || '').split('\n')) {
-    const hit = /^\s{0,3}#{1,6}\s+(.+?)\s*$/.exec(line)
-    if (hit) {
-      out.push(hit[1])
+  /*
+   * 自增序号抬到已有 id 的最大值之后，再给缺 id / id 撞车的块补新号，
+   * 保证同一份输出里没有重复的 v-for key，后续追加块也不会和旧号相撞。
+   */
+  turn.blockSeq = Math.max(
+    turn.blockSeq ?? 0,
+    maxSequenceOfIds(out, turn.key),
+    out.length
+  )
+  const seen = new Set<string>()
+  for (const block of out) {
+    let id = (block.id || '').trim()
+    // 撞车（回放自带 id 与借回的旧 id 相同）才换号；正常情况下一个 id 只出现一次
+    while (!id || seen.has(id)) {
+      id = nextBlockId(turn)
     }
+    block.id = id
+    seen.add(id)
   }
   return out
 }
 
 /**
- * 路由块配对的键：分给谁。
+ * 已有块 id 里的最大自增序号。
  *
- * @param text 路由行原文（形如「路由到 X（key），依据：…」）
- * @return 目标展示名；不是路由行时返回去空白的原文
+ * <p>只认 {@code <本轮 key>#b<n>} 这一种形状；借回来的本地 id 在合并后也属于本轮 key，
+ * 因此能被准确抬起，缺号补号时不会重复。
+ *
+ * @param blocks 块列表
+ * @param turnKey 本轮 key
+ * @return 最大序号；没有匹配时 0
  */
-function routeTargetOf(text: string): string {
-  const value = (text || '').trim()
-  const prefix = '路由到 '
-  if (!value.startsWith(prefix)) {
-    return value
+function maxSequenceOfIds(blocks: AssistantBlock[], turnKey: string): number {
+  const prefix = `${turnKey}#b`
+  let max = 0
+  for (const block of blocks) {
+    const id = (block.id || '').trim()
+    if (!id.startsWith(prefix)) {
+      continue
+    }
+    const seq = Number.parseInt(id.slice(prefix.length), 10)
+    if (Number.isFinite(seq) && seq > max) {
+      max = seq
+    }
   }
-  const rest = value.slice(prefix.length)
-  return rest.split(/[（(，,]/)[0].trim()
+  return max
+}
+
+/**
+ * 块的稳定身份：只在同一种块、同一归属 / 同一结构时相等。
+ *
+ * <p>用途很窄：判断「回放这块」与「本地那块」是不是同一个块，从而决定能否沿用渲染 id。
+ * 不参与正文拼接或归属判断。选项卡优先用落库事件主键；没有主键时退回
+ * 「归属 + 问句 + 回执」，仍不按出现顺序认领。
+ *
+ * @param block 助手块
+ * @return 身份串
+ */
+function blockIdentity(block: AssistantBlock): string {
+  const owner = `${(block.participantId || '').trim()}\u0001${(block.participantName || '').trim()}`
+  switch (block.kind) {
+    case 'workflow':
+      return `workflow\u0001${nameOf(block.workflow?.code || block.workflow?.name)}\u0001${owner}`
+    case 'file':
+      return `file\u0001${nameOf(block.file?.fileName)}\u0001${owner}`
+    case 'plan':
+      return `plan\u0001${nameOf(block.plan?.planId)}`
+    case 'step': {
+      const step = block.step
+      return `step\u0001${nameOf(step?.planId)}\u0001${nameOf(step?.memberKey)}`
+        + `\u0001${step?.seq ?? ''}\u0001${step?.round ?? ''}`
+    }
+    case 'choice':
+      return `choice\u0001${block.choice?.eventId ?? ''}\u0001${(block.choice?.question || '').trim()}`
+        + `\u0001${(block.choice?.reply || '').trim()}\u0001${owner}`
+    case 'route':
+      return `route\u0001${owner}\u0001${(block.text || '').trim()}`
+    case 'workspace_conflict':
+      return `conflict\u0001${nameOf(block.workspaceConflict?.logicalPath)}`
+        + `\u0001${nameOf(block.workspaceConflict?.signature)}`
+        + `\u0001${nameOf(block.workspaceConflict?.action)}`
+    default:
+      // 正文 / 思考 / 工具：只有同一种块、同一归属、同一段文字才算同一块。
+      // 回放正文可能比流式更完整，此时不借用旧 id，按回放自己的 id 重新挂载即可。
+      return `${block.kind}\u0001${owner}\u0001${(block.text || '').trim()}`
+  }
 }
 
 /** 空白归一：只用于标识比较，不做展示 */

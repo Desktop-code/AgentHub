@@ -23,6 +23,7 @@ import io.agentscope.core.model.ToolSchema;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -72,7 +73,31 @@ final class AcpRequestMapper {
                 .temperature(allowTemperature && options != null ? options.getTemperature() : null)
                 .maxTokens(maxTokensOf(options))
                 .stream(true)
+                .extensions(extensionsOf(options))
                 .build();
+    }
+
+    /**
+     * 把引擎侧的「这次要思考」翻译成统一层的扩展位。
+     *
+     * <p>为什么走扩展位而不是在这里写 {@code enable_thinking}：ACL 层不出现厂商字段名，
+     * 开关由各 Adapter 按自己的协议翻译（OpenAI 兼容 / 灵积原生 / Messages 各一种写法）。
+     * 引擎只表达「要思考、预算多少」这一层语义，厂商细节留在 impl 内。
+     *
+     * <p>只认 {@code GenerateOptions.thinkingBudget}：本工程只在需要思考的非机械交接
+     * （方案主判定 / 规划 / 收口综述 / 生成终答）显式设它，其余调用保持原样不发开关。
+     *
+     * @param options 引擎生成参数，可空
+     * @return 扩展位；不需要思考时为空 Map
+     */
+    private Map<String, Object> extensionsOf(GenerateOptions options) {
+        if (options == null || options.getThinkingBudget() == null) {
+            return Map.of();
+        }
+        Map<String, Object> extensions = new LinkedHashMap<>();
+        extensions.put(UnifiedChatRequest.EXT_THINKING, Boolean.TRUE);
+        extensions.put(UnifiedChatRequest.EXT_THINKING_BUDGET, options.getThinkingBudget());
+        return extensions;
     }
 
     /**

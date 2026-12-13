@@ -107,6 +107,13 @@ public class TrialRunAppService {
      */
     private static final int CUSTOM_REPLY_MAX_CHARS = 2000;
 
+    /**
+     * 到顶卡的再判选项 id（与 {@code GateReworkPolicy} 生成的到顶卡一致）。
+     *
+     * <p>用它识别「当前停等就是最后一次选择机会」；缺结论卡的 {@code retry} 不算。
+     */
+    private static final String CAP_RECHECK_OPTION = "recheck";
+
     private final RunSessionRepository sessions;
     private final RunEventRepository events;
     private final AgentDefRepository agents;
@@ -600,6 +607,15 @@ public class TrialRunAppService {
                 if (stopped != null) {
                     return stopped;
                 }
+            } else if (intent == MaReplyResumer.ReplyIntent.WAIT) {
+                /*
+                 * 这次选择只承诺下一条消息再给材料：把回执留在卡上、等待行保留，
+                 * 不把选项文案当成内容已经送到，也就不会马上重跑这一位再问一遍。
+                 */
+                MessageResp waiting = awaitMaContent(session, state, userText, progress);
+                if (waiting != null) {
+                    return waiting;
+                }
             }
             // 「让检查重新检查」：先累加缺结论重试次数，续跑后到顶才不会只剩空转按钮
             boolean gateRetry = com.agenthub.runtime.application.router.GateReworkPolicy.isRetryOption(
@@ -610,6 +626,11 @@ public class TrialRunAppService {
                 // 检查的「重新检查」和名单成员的「再补一次」都累加在当前停等成员的键上，互不串
                 bumpGateMissingRetry(state);
             }
+            /*
+             * 到顶卡只要被用户答过（无论选再判一次还是补充要求），本次机会就已用掉：
+             * 先落标记，后面同一闸门再次不通过时不再生成第二张到顶卡。
+             */
+            markCapConsumed(state);
             // 检查重检要按新访次续跑：上一张停等卡保留，新结论另起一张，不能叠在一起
             if (gateRetry) {
                 markCheckRetry(state);
@@ -844,11 +865,14 @@ public class TrialRunAppService {
         }
         boolean liveStarted = false;
         /*
-         * 续跑也要一条自己的 trace：这一步会真跑多位专家（设计 / 实现 / 检查 / 打回），
-         * 不 begin 的话 ObsTraceHolder 为空，RouteSpan 全部丢弃，调用追踪里整段消失。
-         * 成功与失败都要收口，失败时把「跑到哪一步失败」写进 trace。
+         * 续跑接回停等那条链路：点选项卡 / 回答询问仍是一轮的继续，调用追踪里不能再开一条新问题。
+         * 停等时已把那条 trace 记进等待行（{@link MaPauseSnapshot#getTraceId()}），这里把它重新打开；
+         * 老等待行没有该值、或那条链路已不可续时，才按原口径新开一条，步骤不会丢。
          */
-        ObsTraceScope trace = obs.begin(session, userText);
+        ObsTraceScope trace = obs.resume(state == null ? null : state.getTraceId());
+        if (trace == null) {
+            trace = obs.begin(session, userText);
+        }
         try {
             List<RunEvent> written = new ArrayList<>();
             TrialProgress sink = progress;
@@ -895,6 +919,64 @@ public class TrialRunAppService {
             throw ex;
         } finally {
             // 续跑同步结束：事件（含失败收口）已经全部落库，这里才丢内存快照
+            if (liveStarted) {
+                live.clear(sessionId);
+            }
+            obs.clear();
+            flight.finish(sessionId);
+        }
+    }
+
+    /**
+     * 用户选「稍后给内容」的选项：只收口这张卡，把这一轮留在等待态。
+     *
+     * <p>与 {@link #chooseMaReply} 共用同一条运行链路（单飞 / 追踪 / 直播镜像），
+     * 但不再调模型、不换成员：只把回执写进作出选择的那张卡，等待行原样保留，
+     * 用户下一条消息仍会续跑同一位成员。
+     *
+     * @param session  当前会话
+     * @param state    等待中的方案快照
+     * @param userText 选项的服务端权威文案（回执文案）
+     * @param progress 增量出口；可空
+     * @return 本轮响应；并发已收口时 null
+     */
+    private MessageResp awaitMaContent(RunSession session, MaPauseSnapshot state, String userText,
+                                       TrialProgress progress) {
+        Long sessionId = session.getId();
+        if (!flight.tryStart(sessionId)) {
+            throw new BizException(ErrorCode.BAD_REQUEST, "该会话正在执行");
+        }
+        boolean liveStarted = false;
+        ObsTraceScope trace = obs.resume(state == null ? null : state.getTraceId());
+        if (trace == null) {
+            trace = obs.begin(session, userText);
+        }
+        try {
+            List<RunEvent> written = new ArrayList<>();
+            TrialProgress sink = progress;
+            if (progress != null) {
+                // 第一条落库事件是回执 CHOICE：增量从它的下一条起，同序号不会覆盖回执行
+                live.beginAt(sessionId, events.nextSeq(sessionId) + 1);
+                sink = TrialLiveBuffer.tee(progress, live.recorder(sessionId));
+                liveStarted = true;
+            }
+            Optional<MaReplyResumer.Resumed> waiting = maReplies.awaitAnswerContent(session, state, userText, sink);
+            if (waiting.isEmpty()) {
+                obs.finishOk(trace);
+                return null;
+            }
+            written.addAll(waiting.get().events());
+            obs.finishOk(trace);
+            return succeed(session, waiting.get().turn(), written, userText);
+        } catch (BizException ex) {
+            obs.finishError(trace, ex.getMessage());
+            throw ex;
+        } catch (RuntimeException ex) {
+            log.warn("方案等待补内容异常 sessionId={} type={} cause={}",
+                    sessionId, ex.getClass().getSimpleName(), CauseDigest.of(ex));
+            obs.finishError(trace, "运行失败", null, ex);
+            throw ex;
+        } finally {
             if (liveStarted) {
                 live.clear(sessionId);
             }
@@ -968,19 +1050,65 @@ public class TrialRunAppService {
         if (state == null || state.getPausedMember() == null) {
             return;
         }
-        String key = state.pausedKey();
-        if (key == null || key.isEmpty()) {
-            return;
-        }
-        String gateKey = state.getPausedMember().getGateKey();
-        boolean gate = gateKey != null && !gateKey.isEmpty();
-        if (!gate && state.getPlanGates() != null) {
-            gate = state.getPlanGates().stream().anyMatch(g -> key.equals(g.gateKey()));
-        }
-        if (!gate) {
+        if (capGateKey(state).isEmpty()) {
             return;
         }
         state.getPausedMember().setStepKind(MaPauseMember.STEP_CHECK_RETRY);
+    }
+
+    /**
+     * 记录「到顶卡这一次机会已被用户用掉」。
+     *
+     * <p>到顶卡（「已交回 N 次（上限 N 次）」）只在最后一次选择时出现一次。用户无论点
+     * 「让检查再判一次」还是「我补充要求后再判」，都属于已经作过选择；后续同一闸门再次
+     * 不通过时，{@code GateReworkPolicy} 会按当前结论收束，不再生成第二张同样的卡。
+     *
+     * <p>只在当前选项确实是到顶卡（带 {@code recheck} 选项）时落标记；缺结论卡
+     * （{@code retry}）和普通询问都不会误标。标记与回修计数同存一份 map，随停等快照落库。
+     *
+     * @param state 等待快照；会就地改 {@link MaPauseSnapshot#getGateReworks()}
+     */
+    static void markCapConsumed(MaPauseSnapshot state) {
+        if (state == null || state.getPausedMember() == null) {
+            return;
+        }
+        // 到顶卡的唯一识别特征：选项里同时有「再判一次」（recheck）与补充要求
+        if (state.getChoice() == null || state.getChoice().find(CAP_RECHECK_OPTION).isEmpty()) {
+            return;
+        }
+        String key = capGateKey(state);
+        if (key.isEmpty()) {
+            return;
+        }
+        Map<String, Integer> counts = state.getGateReworks();
+        if (counts == null) {
+            counts = new java.util.LinkedHashMap<>();
+            state.setGateReworks(counts);
+        }
+        counts.put(com.agenthub.runtime.application.router.SchemeRoundPlanTracker.CAP_RECHECK_PREFIX
+                + key, 1);
+    }
+
+    /**
+     * 当前停等成员对应的闸门键；不是闸门停等时返回空串。
+     *
+     * @param state 等待快照
+     * @return 闸门路由键；不是闸门或缺少键时为空串
+     */
+    private static String capGateKey(MaPauseSnapshot state) {
+        String key = state == null ? "" : state.pausedKey();
+        if (key == null || key.isEmpty() || state.getPausedMember() == null) {
+            return "";
+        }
+        String gateKey = state.getPausedMember().getGateKey();
+        if (gateKey != null && !gateKey.isEmpty()) {
+            return key;
+        }
+        if (state.getPlanGates() != null
+                && state.getPlanGates().stream().anyMatch(g -> key.equals(g.gateKey()))) {
+            return key;
+        }
+        return "";
     }
 
     /**
@@ -1472,8 +1600,29 @@ public class TrialRunAppService {
             pendingPlans.drop(sessionId);
             // 同理清掉上一轮遗留的子计划待批与批准槽：否则排队中的 P&E 子会被旧槽挡住
             childApprovals.rejectAll(sessionId);
-            // 先落 RUNNING，页面在本轮结束前就能看到进行中的调用
-            trace = obs.begin(session, content);
+            /*
+             * 停等续跑探测：纯文字回答询问（输入框提交；点选项卡走另一条入口）仍是同一轮的继续，
+             * 这一句不落 USER 事件，调用追踪也不该为它多开一条链路。
+             * 带附件一律按新问题处理：续跑只接受纯文字，附件不能静默丢掉。
+             *
+             * <p>为什么在读方案之前先探一次：trace 要在前置校验失败时也能留下这一轮，
+             * 不能为了续跑把它往后挪。等待行是否真的按续跑处理，等下面确认开关后再决定。
+             */
+            String spoken = content == null ? "" : content;
+            boolean plainTextTurn = !spoken.isBlank() && accepted.isEmpty()
+                    && (files == null || files.isEmpty());
+            Optional<MaPauseSnapshot> waitRow = plainTextTurn
+                    ? maReplies.waitingRun(sessionId)
+                    : Optional.empty();
+            /*
+             * 定 trace：能续跑就接回停等那条链路（同一轮继续，调用追踪里仍是一条），
+             * 否则按新问题开一条。放在附件 / 视觉校验之前，校验失败也能在追踪里看见这一轮。
+             */
+            trace = obs.resume(waitRow.map(MaPauseSnapshot::getTraceId).orElse(null));
+            if (trace == null) {
+                // 老等待行没有 traceId、或那条链路已不可续：按原口径新开，步骤不能丢
+                trace = obs.begin(session, content);
+            }
             // 虚拟根没有 Agent：agent 可空，但必须有方案（下面 resolve 会校验）
             AgentDef agent = session.getAgentId() == null ? null
                     : agents.findById(session.getAgentId())
@@ -1498,6 +1647,11 @@ public class TrialRunAppService {
             if (pauseCapable) {
                 ChoiceCaptureHolder.begin();
             }
+            /*
+             * 续跑判定与上面探到的等待行同一口径：只有开关打开、这一句是纯文字应答时
+             * 才按续跑处理；否则仍按普通新问题落用户消息，步骤不会并进上一轮。
+             */
+            Optional<MaPauseSnapshot> waitingMa = pauseCapable ? waitRow : Optional.empty();
             if (agent == null && spec == null) {
                 throw new TrialFailure("该会话既没有 Agent 也没有可用的编排方案，无法执行");
             }
@@ -1534,7 +1688,6 @@ public class TrialRunAppService {
             int userSeq = seq;
             // 识别成功后再落盘：失败的轮次不留半截文件。地址写进用户事件摘要，正文仍是原话。
             // 纯图片继续写 ahimg，已有回看不改口径。一旦带了文件，改写 ahfile，图和文件按添加顺序排。
-            String spoken = content == null ? "" : content;
             String imageManifest = null;
             List<UserMessageFiles.Ref> storedFiles = List.of();
             if (acceptedFiles.isEmpty()) {
@@ -1565,16 +1718,11 @@ public class TrialRunAppService {
                     ? workflowReplies.waitingRun(sessionId)
                     : Optional.empty();
             /*
-             * 方案在对话里停等（子专家询问）：同样把这一句当回复而不是新问题。
-             * 与工作流等待互斥；带附件时按普通新问题处理，不把附件静默丢掉。
-             * 续跑成功后不落 USER 事件，选项清掉、选择写进该子专家卡。
+             * 方案在对话里停等（子专家询问）：这一句当回复而不是新问题，等待行在开 trace 前已探过
+             * （{@code waitingMa}），续跑成功后不落 USER 事件，选项清掉、选择写进该子专家卡。
              * 业务方案开计划时，试跑页（DEBUG）也走这条续跑：只认自己落过的等待行，
              * 不做跨会话猜测；开关关闭的旧会话仍按新问题处理。
              */
-            Optional<MaPauseSnapshot> waitingMa = pauseCapable
-                    && !spoken.isBlank() && accepted.isEmpty() && acceptedFiles.isEmpty()
-                    ? maReplies.waitingRun(sessionId)
-                    : Optional.empty();
             // 同一批增量同时镜像到内存快照：刷新页面后前端靠它继续看「边跑边写」，不必等整轮落库。
             // 只在有真实出站时镜像：progress 为 null 是同步 send 路径，collector 会走「结束时一次性补发」
             // 的分支，塞一个非空 progress 进去会改变那条路径的行为，属于不必要的副作用。
@@ -1608,6 +1756,23 @@ public class TrialRunAppService {
                     settled = true;
                     return done;
                 }
+                /*
+                 * 输入框里原样说出「稍后给内容」同一条选项：与点选同口径，
+                 * 只把回执留在卡上、等待行保留，不把这句话当成内容已经送到再跑一遍。
+                 */
+                if (intent == MaReplyResumer.ReplyIntent.WAIT) {
+                    Optional<MaReplyResumer.Resumed> waiting = maReplies.awaitAnswerContent(
+                            session, maState, spoken, mirrored);
+                    if (waiting.isPresent()) {
+                        written.addAll(waiting.get().events());
+                        obs.finishOk(trace);
+                        MessageResp done = succeed(session, waiting.get().turn(), written, titleSeed);
+                        settled = true;
+                        return done;
+                    }
+                }
+                // 语音里答到顶卡同样算用掉这一次机会，后续不再生成第二张
+                markCapConsumed(maState);
                 boolean gateRetry = com.agenthub.runtime.application.router.GateReworkPolicy.isRetryOption(
                         maState.getChoice(), "", spoken);
                 if (gateRetry

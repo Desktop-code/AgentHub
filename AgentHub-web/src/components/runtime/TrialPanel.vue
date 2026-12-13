@@ -1863,9 +1863,14 @@ function beginResume(id: number, first: TrialEvent[], keepCurrent = false, liveM
   markTurnRunning(id, true)
   // 有内存增量说明确实在跑且能看到过程，不算断线
   detached.value = !liveMode && !hasLiveStream(id)
-  // 首拍不重放时也要清掉签名，让下一次真有新内容时必然重放
-  resumeSignature = keepCurrent ? signOf(first) : ''
-  if (!keepCurrent) {
+  /*
+   * 内存增量比刷新前快照新：必须首发用它。
+   * 快照可能停在推理 / 工具还没到达的那一拍，继续保留会让「已经出现过的过程」消失；
+   * 只在拿不到内存增量的纯落库回放里才保留快照，避免先闪一版不完整的历史。
+   */
+  const keepSnapshot = keepCurrent && !liveMode
+  resumeSignature = keepSnapshot ? signOf(first) : ''
+  if (!keepSnapshot) {
     applyResumeEvents(id, first, liveMode)
   }
   scheduleResume(id, token, startTime)
@@ -2600,6 +2605,9 @@ async function runSend(
           join: plan.join,
           // 直播帧也带依赖派工标记：缺了它计划卡与中栏会退回单列，刷新后才变成多路
           dependencyDispatch: plan.dependencyDispatch,
+          // 补人展示与回放同一份字段：丢了这两个，直播当下少「重排后的路线」且第一轮规划条混进新人
+          replannedRoute: plan.replannedRoute,
+          addedKeys: plan.addedKeys,
           cursor: plan.cursor
         })
         touchSnapshot()

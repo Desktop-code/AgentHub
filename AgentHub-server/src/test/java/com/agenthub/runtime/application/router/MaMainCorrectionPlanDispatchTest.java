@@ -299,9 +299,16 @@ class MaMainCorrectionPlanDispatchTest {
 
         assertEquals(3, outcomes.size());
         assertTrue(mainJudges.get() >= 1, "至少 A 交卷后做过判定");
-        assertEquals(List.of("draft", "design", "review"),
-                outcomes.stream().map(outcome -> outcome.intent().candidate().route().getRouteKey()).toList(),
-                "结果仍按计划名单顺序回传");
+        List<String> keys = outcomes.stream()
+                .map(outcome -> outcome.intent().candidate().route().getRouteKey()).toList();
+        assertEquals(List.of("design", "draft", "review"), keys.stream().sorted().toList(),
+                "三路结果都在，不缺不重：" + keys);
+        /*
+         * 回传按发生顺序：判定慢的那一路晚收口，另一路照常先回，顺序可以交错，
+         * 但每位成员的下游一定排在自己的根之后。这里不再要求整份列表与计划名单同序——
+         * 那正是把同一成员的多次访次拢到一起、让方案主短句离开它发生那一拍的旧口径。
+         */
+        assertTrue(keys.indexOf("draft") < keys.indexOf("review"), "文案润色排在自己的根之后：" + keys);
     }
 
     /**

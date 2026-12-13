@@ -32,6 +32,12 @@ final class AnthropicRequestMapper {
     /** data URI 里 base64 段的分隔标记 */
     private static final String BASE64_MARKER = ";base64,";
 
+    /** Anthropic 思考预算下限：低于该值上游会直接拒绝 */
+    private static final int MIN_THINKING_BUDGET = 1024;
+
+    /** 开了思考时给答复留的余量：max_tokens 必须大于 budget_tokens */
+    private static final int MIN_ANSWER_TOKENS = 1024;
+
     private final ObjectMapper json;
 
     /**
@@ -53,11 +59,31 @@ final class AnthropicRequestMapper {
     String build(UnifiedChatRequest request, String model, boolean stream) {
         ObjectNode root = json.createObjectNode();
         root.put("model", model);
+        boolean thinking = request.wantsThinking();
         // max_tokens 是 Anthropic 必填项，业务未指定时给默认值而不是省略
-        root.put("max_tokens", request.getMaxTokens() == null ? DEFAULT_MAX_TOKENS : request.getMaxTokens());
+        int maxTokens = request.getMaxTokens() == null ? DEFAULT_MAX_TOKENS : request.getMaxTokens();
+        /*
+         * 思考预算必须严格小于 max_tokens（否则上游 400）：预算比缺省上限还大时，
+         * 按预算把本次上限抬到「预算 + 一段答复余量」，而不是硬塞一个会被拒的组合。
+         */
+        Integer budget = thinking ? thinkingBudget(request) : null;
+        if (budget != null) {
+            maxTokens = Math.max(maxTokens, budget + MIN_ANSWER_TOKENS);
+        }
+        root.put("max_tokens", maxTokens);
         root.put("stream", stream);
-        if (request.getTemperature() != null) {
+        /*
+         * 思考模式下 Anthropic 只接受 temperature=1：本次要求思考时一律省略该字段，
+         * 让上游用它自己的默认值，避免带进一个被拒的温度。
+         */
+        if (!thinking && request.getTemperature() != null) {
             root.put("temperature", request.getTemperature());
+        }
+        // 思考块：Messages 协议用 thinking{type,budget_tokens}，与 OpenAI 族的一个布尔开关完全不同
+        if (budget != null) {
+            ObjectNode thinkingNode = root.putObject("thinking");
+            thinkingNode.put("type", "enabled");
+            thinkingNode.put("budget_tokens", budget);
         }
 
         List<UnifiedMessage> messages = request.getMessages() == null ? List.of() : request.getMessages();
@@ -89,6 +115,21 @@ final class AnthropicRequestMapper {
             }
         }
         return root.toString();
+    }
+
+    /**
+     * 取本次思考预算。未指定时给下限，低于下限按下限：Anthropic 只接受 ≥1024 的预算，
+     * 传一个更小的值只会换来一次 400，不如统一抬到可用下限。
+     *
+     * @param request 统一请求
+     * @return 可直接下发的预算
+     */
+    private static Integer thinkingBudget(UnifiedChatRequest request) {
+        if (!request.wantsThinking()) {
+            return null;
+        }
+        Integer budget = request.thinkingBudget();
+        return budget == null ? MIN_THINKING_BUDGET : Math.max(MIN_THINKING_BUDGET, budget);
     }
 
     /**

@@ -13,7 +13,8 @@ import {
   appendParticipantBegin,
   assistantTurn,
   turnStillWaitingChoice,
-  upsertPlan
+  upsertPlan,
+  upsertStep
 } from '../src/components/runtime/trialMessages.ts'
 import { buildChatRows } from '../src/components/runtime/chatRowModel.ts'
 import { buildMaRoundConversation } from '../src/components/runtime/ma/maRoundConversation.ts'
@@ -110,6 +111,45 @@ test('名单进度只挂在方案头那一条：入口段 / 成员 / 相邻交�
     assert.equal(message.head, undefined)
   }
   assert.ok((conversation?.progress || []).length > 0)
+})
+
+test('动态补人：第一轮规划条只保留开跑成员，已有步骤状态不因补人改变', () => {
+  const first = schemePlan()
+  const turn = schemeTurn(first)
+  // 第一位已经开跑（真实事件里计划光标后紧跟 STEP RUNNING），规划条据此显示进行中
+  upsertStep(turn, {
+    seq: 1,
+    title: '询问实现语言',
+    state: 'RUNNING',
+    text: '',
+    planId: first.planId,
+    memberKey: 'game_ask_language',
+    round: 1
+  })
+  const before = buildMaRoundConversation({ turn, plan: first })
+  assert.ok(before)
+  assert.deepEqual(before.progress.map((step) => step.seq), [1, 2], '开场序号按顺序 1、2')
+
+  const added = { key: 'game_implement', title: '游戏实现', role: 'WORK' }
+  upsertPlan(turn, {
+    ...first,
+    version: 2,
+    members: [...(first.members || []), added],
+    addedKeys: ['game_implement'],
+    replannedRoute: [first.members![1], added, first.members![0]]
+  })
+  const planAfter = turn.blocks.find((block) => block.kind === 'plan')?.plan
+  const after = buildMaRoundConversation({ turn, plan: planAfter })
+  assert.ok(after)
+
+  assert.deepEqual(after.progress.map((step) => step.title),
+    before.progress.map((step) => step.title), '补上的人不画进第一轮规划条')
+  assert.deepEqual(after.progress.map((step) => step.seq), [1, 2], '补人后序号仍按开场顺序')
+  assert.deepEqual(after.progress.map((step) => step.state),
+    before.progress.map((step) => step.state), '第一轮规划条已有步骤状态不变')
+  // 没有补人提议短句时，方案头不再另起第二条重排路线
+  assert.equal(after.messages.filter((message) => (message.replannedProgress?.length || 0) > 0).length, 0,
+    '重排路线只跟提议短句走，不挂开场方案卡')
 })
 
 test('收口的失败轮不再算「等回复」：下一句照常插用户气泡', () => {

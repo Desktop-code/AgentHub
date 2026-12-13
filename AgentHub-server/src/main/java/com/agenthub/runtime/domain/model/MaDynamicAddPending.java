@@ -28,6 +28,7 @@ import java.util.List;
  * @param members        新版本完整成员（原成员前缀 + 追加成员）
  * @param gates          新版本闸门声明（与旧版相同）
  * @param addedKeys      追加成员路由键（按追加顺序）
+ * @param replannedRoute 重排后的路线（完整成员，展示顺序）；空表示确认后按计划原顺序展示
  * @param originalChoice 提议前的到顶询问；用户选「不补」时交回
  */
 public record MaDynamicAddPending(
@@ -36,14 +37,31 @@ public record MaDynamicAddPending(
         List<MaPlanMember> members,
         List<MaPlanGate> gates,
         List<String> addedKeys,
+        List<MaPlanMember> replannedRoute,
         AgentChoice originalChoice
 ) {
+
+    /**
+     * 兼容旧落库信封的构造：没有重排路线时按计划原顺序展示。
+     *
+     * @param trigger        触发类型
+     * @param version        确认后应升到的版本
+     * @param members        新版本完整成员
+     * @param gates          新版本闸门声明
+     * @param addedKeys      追加成员路由键
+     * @param originalChoice 提议前的到顶询问
+     */
+    public MaDynamicAddPending(String trigger, int version, List<MaPlanMember> members,
+                               List<MaPlanGate> gates, List<String> addedKeys, AgentChoice originalChoice) {
+        this(trigger, version, members, gates, addedKeys, List.of(), originalChoice);
+    }
 
     /** 防御性归一：null 列表 → 空表，字符串去空白；不允许出现 null 元素。 */
     public MaDynamicAddPending {
         trigger = trigger == null ? "" : trigger.trim();
         members = members == null ? List.of() : List.copyOf(members);
         gates = gates == null ? List.of() : List.copyOf(gates);
+        replannedRoute = replannedRoute == null ? List.of() : List.copyOf(replannedRoute);
         List<String> keys = new ArrayList<>();
         if (addedKeys != null) {
             for (String key : addedKeys) {

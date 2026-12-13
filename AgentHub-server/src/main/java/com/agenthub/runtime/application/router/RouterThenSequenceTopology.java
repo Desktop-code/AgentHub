@@ -90,7 +90,7 @@ public final class RouterThenSequenceTopology {
     private final OrderedChooser chooser;
     /** 方案主本轮计划生成；未装配 / 非计划层为空，走旧判路由 + 代码组名单兜底（非计划层） */
     private final SchemePlanCoordinator schemePlanCoordinator;
-    /** 动态加人：落定点让方案主从启用候选追加成员；未装配方案主规划器时为空 */
+    /** 动态加人：落定点让方案主重新给出执行计划；未装配方案主规划器时为空 */
     private final MaDynamicAdd dynamicAdd;
 
     /**
@@ -337,6 +337,14 @@ public final class RouterThenSequenceTopology {
                 attemptDynamicAdd(pause, roundPlan, planLayer, candidates, cap, spec, runtime, parent,
                         intents, plannedMembers, userText, modelUser, userId, sessionId, deadlineNanos,
                         progress, pauseScope);
+                /*
+                 * 到顶卡用过后仍不通过，且没有可补的人：不再把旧选择卡挂回去，
+                 * 直接按当前结论结束本轮。补人开关关闭 / 没有已启用交付候选都会走到这里。
+                 */
+                if (pause.state() != null && pause.state().isGateCapConsumed()) {
+                    throw new TrialFailure(pause.state().getGateConclusion() == null
+                            ? "检查到顶后仍不通过" : pause.state().getGateConclusion());
+                }
                 throw pause;
             }
             // 计划收口：任一成员无结论记 FAILED，全部完成记 DONE；不把失败成员伪装成通过
@@ -609,19 +617,27 @@ public final class RouterThenSequenceTopology {
          * 方案主提议短句 + 这一版完整名单：只写「准备补上」与「确认后升到第几版」，
          * 不写成已经补上、已经升版。名单随短句一起出来，加人环节才看得出这一版是谁。
          */
-        String text = MaDynamicAddTexts.proposalText(rev.noteLine(), rev.members(), rev.addedKeys(),
-                doneKeysOf(snapshot, trigger), nextVersion);
-        ChildRunner.emitMainNote(progress, new MaMainNote(roundPlan.planId() + "-add-propose-" + nextVersion,
-                schemeName, text, rev.reasoning()));
+        /*
+         * 规划条先原位更新：第一轮规划条保持开跑那一版，重排后的顺序只在它下面
+         * 另起一小行。这一帧只带展示路线，不改名单、不升版本、不动任何已走步骤的状态。
+         */
+        roundPlan.showReplannedRoute(rev.replannedRoute(), rev.addedKeys());
+        String text = MaDynamicAddTexts.proposalText(rev.noteLine(), rev.members(), rev.replannedRoute(),
+                rev.addedKeys(), doneKeysOf(snapshot, trigger), nextVersion);
         AgentChoice confirm = MaDynamicAddTexts.confirmChoice(addedTitles);
         // 原到顶询问随提议一起挂起：用户选「不补」时原样交回，不偷偷补人、也不改写成补人卡
         AgentChoice origin = snapshot.getChoice();
         snapshot.setChoice(confirm);
         snapshot.setMaDynamicAddPending(new MaDynamicAddPending(trigger, nextVersion, rev.members(),
-                rev.gates(), rev.addedKeys(), origin));
-        if (progress != null) {
-            progress.choice(confirm.awaiting());
-        }
+                rev.gates(), rev.addedKeys(), rev.replannedRoute(), origin));
+        /*
+         * 短句与确认卡同一个身份单元写出：卡问的是「要不要补这位」，它不占成员访次，
+         * 只能落在这条短句下面。分两次发时，短句后面的选项帧会被外层参与者包装器改挂回方案，
+         * 投影认不出这条短句就把卡丢掉——直播没有、刷新却有。这里让它们一起出站，
+         * 直播位置与落库顺序（短句 → 名单 → 卡）一致。
+         */
+        ChildRunner.emitMainNote(progress, new MaMainNote(roundPlan.planId() + "-add-propose-" + nextVersion,
+                schemeName, text, rev.reasoning()), confirm.awaiting());
         log.info("方案动态加人待确认 planId={} version={} added={} trigger={}",
                 roundPlan.planId(), nextVersion, rev.addedKeys(), trigger);
         throw new MaPauseSignal(snapshot);
@@ -630,12 +646,12 @@ public final class RouterThenSequenceTopology {
     /**
      * 用户在确认卡上点了「补上并继续」：把挂起的提议落到本轮计划上。
      *
-     * <p>这是**唯一**改名单的地方：同一 planId 版本 +1，成员前缀原样保留、追加成员在末尾，
+     * <p>这是**唯一**改名单的地方：同一 planId 版本 +1，成员换成模型给出的整份新计划，
      * 闸门触发时顺带给这一处闸门一轮新的复检预算（否则补完第一次复检就又是到顶）。
-     * 计划卡由 {@link SchemeRoundPlanTracker#revise} 原位升版，顶部计划条此时才加上新人。
+     * 顶部第一轮规划条仍按开跑成员画，补上的人由 addedKeys 挡在外面。
      *
-     * <p>只做「计划侧」：续跑队列怎么排由调用方按触发类型决定（闸门先跑新人再复检；
-     * 主纠错由新人接替刚被交回的那位），本方法不派工、不跑模型、不写成员卡。
+     * <p>只做「计划侧」：续跑队列按新计划顺序跳过已交卷成员，由调用方派工。
+     * 本方法不派工、不跑模型、不写成员卡。
      *
      * @param state     本次续跑读出的等待快照（含挂起提议）
      * @param roundPlan 本轮计划跟踪器
@@ -667,8 +683,11 @@ public final class RouterThenSequenceTopology {
                     roundPlan.plan().size() + addedIntents.size() + 1,
                     roundPlan.plan().size() + pending.addedKeys().size())));
         }
-        // 同一 planId 版本 +1：计划卡原位升版，历史那版不被改写
-        int version = roundPlan.revise(pending.members(), pending.gates());
+        // 同一 planId 版本 +1：计划卡原位升版，历史那版不被改写。
+        // 展示路线就是模型这次给出的计划；旧等待行没有路线时退回这一版成员顺序。
+        List<MaPlanMember> route = pending.replannedRoute().isEmpty()
+                ? pending.members() : pending.replannedRoute();
+        int version = roundPlan.revise(pending.members(), pending.gates(), route, pending.addedKeys());
         boolean gateTrigger = MaDynamicAddTexts.TRIGGER_GATE_EXHAUSTED.equals(pending.trigger());
         if (gateTrigger) {
             roundPlan.resetRework(state.pausedKey());
@@ -678,6 +697,39 @@ public final class RouterThenSequenceTopology {
         log.info("方案动态加人已确认 planId={} version={} added={} trigger={}",
                 roundPlan.planId(), version, pending.addedKeys(), pending.trigger());
         return Optional.of(new ConfirmedAdd(addedIntents, pending.addedKeys(), gateTrigger, version));
+    }
+
+    /**
+     * 补人确认后还要上场的成员。
+     *
+     * <p>按模型给出的计划顺序走，已经交卷的成员不重跑。排在新人后面、
+     * 还没算完成的步骤（例如要再看一遍的检查）会留在队列里。
+     *
+     * @param plan         模型给出的整份计划
+     * @param finishedKeys 已经交卷、本轮不重跑的成员键
+     * @return 还要执行的成员，顺序与计划一致
+     */
+    public static List<MaPlanMember> pendingAfterAdd(List<MaPlanMember> plan,
+                                                     java.util.Collection<String> finishedKeys) {
+        Set<String> done = new LinkedHashSet<>();
+        if (finishedKeys != null) {
+            for (String key : finishedKeys) {
+                if (key != null && !key.isBlank()) {
+                    done.add(key.trim().toLowerCase(java.util.Locale.ROOT));
+                }
+            }
+        }
+        List<MaPlanMember> pending = new ArrayList<>();
+        for (MaPlanMember member : plan == null ? List.<MaPlanMember>of() : plan) {
+            if (member == null || member.key() == null || member.key().isBlank()) {
+                continue;
+            }
+            if (done.contains(member.key().trim().toLowerCase(java.util.Locale.ROOT))) {
+                continue;
+            }
+            pending.add(member);
+        }
+        return List.copyOf(pending);
     }
 
     /**

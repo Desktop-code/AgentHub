@@ -115,19 +115,60 @@ public class TraceRecorderAppService implements TraceRecorder {
             if (trace == null || trace.getStatus() != ObsStatus.RUNNING) {
                 return Optional.empty();
             }
-            int maxSeq = 0;
-            int maxSerial = 0;
-            for (ObsSpan span : spans.listByTraceId(traceId)) {
-                if (span.getSeq() != null && span.getSeq() > maxSeq) {
-                    maxSeq = span.getSeq();
-                }
-                maxSerial = Math.max(maxSerial, serialOf(span.getStepNo()));
-            }
-            return Optional.of(new ObsTraceScope(traceId, this, maxSeq, maxSerial));
+            return Optional.of(scopeContinuing(traceId));
         } catch (RuntimeException ex) {
             log.warn("工作流 trace 续号失败 type={}", ex.getClass().getSimpleName());
             return Optional.empty();
         }
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>与 {@link #resumeWorkflow(String)} 的差别只在状态门槛：方案停在询问处时，
+     * 这一轮已经按本轮收口，续跑要把它重新打开（见 {@link ObsTraceRepository#reopen(String)}），
+     * 步骤仍旧接在同一条 traceId 上。已按本轮收口的行与仍在 RUNNING 的行都算可续；
+     * 行不存在时返回空，由调用方新开一条（旧等待行没有 traceId 时的兜底）。
+     */
+    @Override
+    public Optional<ObsTraceScope> resumeConsole(String traceId) {
+        try {
+            if (traceId == null || traceId.isBlank()) {
+                return Optional.empty();
+            }
+            ObsTrace trace = traces.findByTraceId(traceId).orElse(null);
+            if (trace == null) {
+                return Optional.empty();
+            }
+            // 停等时已收口：重开成 RUNNING，最终收口时再按完整跨度算耗时与次数
+            if (trace.getStatus() != ObsStatus.RUNNING) {
+                traces.reopen(traceId);
+            }
+            return Optional.of(scopeContinuing(traceId));
+        } catch (RuntimeException ex) {
+            log.warn("对话 trace 续号失败 type={}", ex.getClass().getSimpleName());
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * 已有 trace 的续写范围：seq 取库里最大 seq，step_no 取最大的纯整数串行号。
+     *
+     * <p>并行点号支（3.1）不复用作基号，避免恢复后串行步与历史分支重号。
+     *
+     * @param traceId 业务 traceId
+     * @return 可继续开步的范围
+     */
+    private ObsTraceScope scopeContinuing(String traceId) {
+        int maxSeq = 0;
+        int maxSerial = 0;
+        for (ObsSpan span : spans.listByTraceId(traceId)) {
+            if (span.getSeq() != null && span.getSeq() > maxSeq) {
+                maxSeq = span.getSeq();
+            }
+            maxSerial = Math.max(maxSerial, serialOf(span.getStepNo()));
+        }
+        return new ObsTraceScope(traceId, this, maxSeq, maxSerial);
     }
 
     /**

@@ -65,6 +65,7 @@ import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -585,7 +586,7 @@ public class ChildRunner {
      * @param leafChoice 本链是否允许停等
      * @param gatePolicy 闸门回修策略；可空
      * @param spec     方案执行来源；可空
-     * @return 本轮全部成员结果，按计划名单顺序（依赖合法的拓扑序）回传
+     * @return 本轮全部成员结果，按发生顺序（执行先后的真实次序）回传；收口汇总另按计划名单顺序取
      */
     public List<ChildOutcome> runPlanSteps(AgentDef parent, String modelUser, String userText, long userId,
                                            long sessionId, long deadlineNanos, TrialProgress progress,
@@ -604,7 +605,7 @@ public class ChildRunner {
      * 以及补人后闸门必须等谁跑完。已交卷成员不会被重派，也不重写他们的正文 / 卡片。
      *
      * @param continuation 续跑种子；null 表示首次执行整份计划
-     * @return 本轮全部成员结果（含种子里已完成的结果），按计划名单顺序回传
+     * @return 本轮全部成员结果（含种子里已完成的结果），按发生顺序回传
      */
     public List<ChildOutcome> runPlanSteps(AgentDef parent, String modelUser, String userText, long userId,
                                            long sessionId, long deadlineNanos, TrialProgress progress,
@@ -762,7 +763,7 @@ public class ChildRunner {
                                 sessionId, deadlineNanos, progress, trace, childParent,
                                 List.of(barrierIntent), runtime, pauseScope, new ArrayList<>(prior), null,
                                 leafChoice, gatePolicy, spec, null, false, List.copyOf(all), true, intents,
-                                nextPlanMemberLabel(members, barrier.key()));
+                                nextPlanMemberLabel(members, barrier.key()), barrierBusyKeys(inFlight, missing));
                         finishedOutcomes = barrierScope == null
                                 ? runBarrier.get()
                                 : WorkspaceScopeContext.call(barrierScope, runBarrier);
@@ -783,6 +784,15 @@ public class ChildRunner {
                         if (stepIntent != null) {
                             updatePrior(prior, priorIndex, normalSequenceStep(stepIntent), outcome,
                                     gatePolicy != null);
+                            /*
+                             * 闸门回修按当前计划顺序回放，会把计划里排在交付者与闸门之间的成员一起带上，
+                             * 其中可能包括这一轮更早已上场、已经记成完成的成员；他们在这里又跑过一次，
+                             * 必须保持完成状态（重复加入无副作用），否则下一轮就绪集合会把同一位再派一次。
+                             */
+                            String stepKey = intentKey(stepIntent);
+                            if (!stepKey.isEmpty() && intentByKey.containsKey(stepKey)) {
+                                done.add(stepKey);
+                            }
                         }
                     }
                     done.add(barrier.key());
@@ -907,10 +917,15 @@ public class ChildRunner {
                 }
             }
             /*
-             * 汇合 / 收口按计划名单顺序回传：并行完成顺序只影响直播时序，
-             * 结束汇总仍按依赖合法的计划坐标组装，不按「谁先跑完」打乱。
+             * 按发生顺序回传，不再按计划名单下标重排。
+             *
+             * <p>为什么不能排：同一位成员可能因闸门回修 / 主纠错产生多个访次（原交卷、被交回后再交）。
+             * 按计划下标排会把同一成员的几版拢到一起，方案主的判定 / 交接短句就被顶到它发生的位置之外，
+             * 落库块序与刷新回放不再是直播那条时序（直播是边跑边推，本来就是发生顺序）。
+             *
+             * <p>收口汇总不受影响：{@code RoundPlanClosing} 按计划名单（roster）逐位取该成员最后一次结果，
+             * 与这里的列表顺序无关；计划状态、路由计数同样与顺序无关。
              */
-            all.sort((left, right) -> Integer.compare(planOrderOf(members, left), planOrderOf(members, right)));
             return all;
         } catch (RuntimeException ex) {
             // 任何异常都要先停掉还在跑的子任务，避免请求结束后池线程继续写旧会话
@@ -1077,7 +1092,7 @@ public class ChildRunner {
             MaMainNote note = new MaMainNote(mainId, schemeName,
                     mains == 0 ? MaMainCorrectionTexts.deviationLine(labelOf(intent))
                             : MaMainCorrectionTexts.deviationAgainLine(labelOf(intent)),
-                    verdict.thinking());
+                    verdict.thinking(), verdict.reason());
             outcome = outcome.withMainNote(note);
             visits.set(visits.size() - 1, outcome);
             emitMainNote(progress, note);
@@ -1311,21 +1326,6 @@ public class ChildRunner {
     }
 
     /**
-     * @param members 计划成员
-     * @param outcome 结果
-     * @return 按计划数组位置排序用下标；找不到时排最后
-     */
-    private static int planOrderOf(List<MaPlanMember> members, ChildOutcome outcome) {
-        String key = outcome == null || outcome.intent() == null ? "" : intentKey(outcome.intent());
-        for (int i = 0; i < members.size(); i++) {
-            if (members.get(i).key().equals(key)) {
-                return i;
-            }
-        }
-        return Integer.MAX_VALUE;
-    }
-
-    /**
      * 取消所有仍在跑的计划成员；只取消 Future，不动容器池。
      *
      * @param workByFuture future → 成员登记
@@ -1360,6 +1360,27 @@ public class ChildRunner {
             }
         }
         return ready;
+    }
+
+    /**
+     * 屏障回修时不能重跑的成员键：正在跑的和已经跑完但缺结论的。
+     *
+     * <p>闸门回修会按当前计划顺序把排在它前面、还没上场的成员一起带上；但正在跑的那位
+     * 已经在自己那一路里执行，缺结论的那位正等停等，二者都不能在这一段里再派一次。
+     *
+     * @param inFlight 正在跑的成员键；可空
+     * @param missing  跑完但没有交出结论的成员；可空
+     * @return 成员键集合
+     */
+    private static Set<String> barrierBusyKeys(Set<String> inFlight, Map<String, ChildOutcome> missing) {
+        Set<String> keys = new LinkedHashSet<>();
+        if (inFlight != null) {
+            keys.addAll(inFlight);
+        }
+        if (missing != null) {
+            keys.addAll(missing.keySet());
+        }
+        return keys;
     }
 
     /**
@@ -1560,7 +1581,7 @@ public class ChildRunner {
                                                List<MaPauseMember> stepSources, boolean resumePassFirst) {
         return runFixedSequenceInternal(parent, modelUser, userText, userId, sessionId, deadlineNanos, progress,
                 trace, childParent, intents, runtime, pauseScope, seedPrior, firstModelTextOverride, leafChoice,
-                gatePolicy, spec, stepSources, resumePassFirst, null, false, null, null);
+                gatePolicy, spec, stepSources, resumePassFirst, null, false, null, null, null);
     }
 
     /**
@@ -1576,6 +1597,7 @@ public class ChildRunner {
      * @param pauseRoster  停等快照可用的完整候选意图；空则沿用 {@code intents}
      * @param handoffNextLabel 本队列跑完后由计划继续释放的下一位展示名；用于单步屏障仍能
      *                         给出「无严重偏离，交给 X」的短交接。空则只按队列内下一位判断
+     * @param reworkBusyKeys 正在跑 / 缺结论的成员键：闸门回修按计划顺序回放时不再重跑他们
      * @return 本次新增的成员结果，按实际执行顺序
      */
     private List<ChildOutcome> runFixedSequenceInternal(AgentDef parent, String modelUser, String userText,
@@ -1588,7 +1610,8 @@ public class ChildRunner {
                                                         GateReworkPolicy gatePolicy, MaRunSpec spec,
                                                         List<MaPauseMember> stepSources, boolean resumePassFirst,
                                                         List<ChildOutcome> seedOutcomes, boolean forceHandoff,
-                                                        List<RoutedIntent> pauseRoster, String handoffNextLabel) {
+                                                        List<RoutedIntent> pauseRoster, String handoffNextLabel,
+                                                        Set<String> reworkBusyKeys) {
         List<SequenceStep> queue = buildResumeQueue(intents, stepSources, resumePassFirst);
         List<ChildOutcome> outcomes = new ArrayList<>();
         // 分段执行时把历史结果带进来：闸门回修要按成员键找到上一版交付物；
@@ -1789,7 +1812,34 @@ public class ChildRunner {
                 if (!pausedAtMember && gateStep) {
                     int reworks = roundPlan == null ? 0 : roundPlan.reworkCount(step.stepKey());
                     int missingRetries = roundPlan == null ? 0 : roundPlan.missingVerdictCount(step.stepKey());
-                    gateDecision = gatePolicy.decide(step.stepKey(), gateResult, reworks, missingRetries);
+                    /*
+                     * 到顶卡只能用一次：用户在上面点过「让检查再判一次」后，这次复检仍不通过
+                     * 不能再弹同一张卡。标记随回修计数落库，续跑不会重新获得这张卡。
+                     */
+                    boolean capRechecked = roundPlan != null && roundPlan.capRechecked(step.stepKey());
+                    gateDecision = gatePolicy.decide(step.stepKey(), gateResult, reworks, missingRetries,
+                            capRechecked);
+                    if (gateDecision.action() == GateReworkPolicy.Action.CONCLUDE) {
+                        /*
+                         * 按当前结论收束：不再推选择卡，只把停等坐标交给拓扑落点。
+                         * 触发标记照到顶卡同一口径打上；拓扑若还能补人仍先出确认卡，
+                         * 补不了（开关关 / 没有可补候选）就用这份结论结束本轮。
+                         */
+                        dynamicAddTrigger = MaDynamicAddTexts.TRIGGER_GATE_EXHAUSTED;
+                        dynamicAddReason = gateResult == null || gateResult.unmet().isEmpty()
+                                ? assistantOf(outcome) : String.join("；", gateResult.unmet());
+                        List<SequenceStep> remainingSteps = index + 1 < queue.size()
+                                ? new ArrayList<>(queue.subList(index + 1, queue.size())) : List.of();
+                        MaPauseSignal concluded = buildPlanPauseSnapshot(pauseScope, roundPlan, gatePolicy,
+                                pauseRoster != null ? pauseRoster : intents, step, remainingSteps, outcome,
+                                gateDecision.choice(), outcomes, sessionId, null,
+                                dynamicAddTrigger, dynamicAddReason);
+                        // 拓扑只在补人落点读这两个标记；没有选择卡可推，等待行也不会落这一帧
+                        concluded.state().setGateCapConsumed(true);
+                        concluded.state().setGateConclusion(gateDecision.note());
+                        concluded.state().setChoice(null);
+                        throw concluded;
+                    }
                     if (gateDecision.action() == GateReworkPolicy.Action.PAUSE) {
                         // 缺结论 / 回修到顶：沿用现有选项。需用户但没有问题和选项，也走缺结论卡
                         AgentChoice gateChoice = gateDecision.choice();
@@ -1893,7 +1943,7 @@ public class ChildRunner {
                         mainNote = new MaMainNote(mainId, schemeName,
                                 mains == 0 ? MaMainCorrectionTexts.deviationLine(labelOf(intent))
                                         : MaMainCorrectionTexts.deviationAgainLine(labelOf(intent)),
-                                verdict.thinking());
+                                verdict.thinking(), verdict.reason());
                         mainRework = true;
                     } else {
                         // 没有严重偏离：只署短交接把名单下一位带上场，不写长审稿、不跳过检查
@@ -1977,23 +2027,20 @@ public class ChildRunner {
                                 : ("闸门「" + ticket.gateKey() + "」已停用或被移出方案，无法继续复检"));
                         throw new TrialFailure("检查不通过，但" + missing);
                     }
-                    // 交回补课与复检按原步骤原位执行；只在队列里插入这次的两步，不重派询问 / 设计
-                    RoutedIntent deliverVisit = withRouteLine(deliverer,
-                            GateReworkTexts.reworkLine(labelOf(deliverer)));
-                    RoutedIntent recheckVisit = withRouteLine(gate,
-                            GateReworkTexts.recheckLine(labelOf(gate)));
-                    // previousGateText 对补课存交付者上一版正文：停等续跑时 outcomes 为空，靠它只补缺口
-                    String previousDeliverable = assistantOf(latestOutcome(outcomes, ticket.reworkToKey()));
-                    queue.add(index + 1, new SequenceStep(deliverVisit, ticket.reworkToKey(),
-                            SequenceKind.REWORK, ticket.gateKey(), ticket.reworkToKey(),
-                            gateResult == null ? List.of() : gateResult.unmet(), previousDeliverable, false));
-                    queue.add(index + 2, new SequenceStep(recheckVisit, ticket.gateKey(),
-                            SequenceKind.RECHECK, ticket.gateKey(), ticket.reworkToKey(),
-                            gateResult == null ? List.of() : gateResult.unmet(),
-                            assistantOf(outcome), false));
-                    log.info("闸门回修 planId={} gate={} reworkTo={} round={} unmet={}",
+                    /*
+                     * 按当前生效的那份计划继续：交付者修复、计划里排在交付者与闸门之间的成员、
+                     * 最后回到同一道检查复检。回放顺序由 {@link PlanReworkReplay} 从当前计划算：
+                     * 中间成员即使这一轮更早已上场，也随这次修复再按计划走一遍；交付者之前的步骤不重跑。
+                     * 只排除正在跑 / 缺结论的成员；不另插落盘 / 写文件步，需要写文件就由轮到的那位成员自己写。
+                     */
+                    List<SequenceStep> reworkSteps = reworkReplaySteps(roundPlan, gatePolicy,
+                            pauseRoster != null ? pauseRoster : intents, ticket, gateResult,
+                            latestOutcome(outcomes, ticket.reworkToKey()), outcome, deliverer, gate,
+                            reworkBusyKeys, completedKeysOf(outcomes));
+                    mergeReworkSteps(queue, index + 1, reworkSteps);
+                    log.info("闸门回修 planId={} gate={} reworkTo={} round={} unmet={} steps={}",
                             roundPlan.planId(), ticket.gateKey(), ticket.reworkToKey(), ticket.round(),
-                            gateResult == null ? 0 : gateResult.unmet().size());
+                            gateResult == null ? 0 : gateResult.unmet().size(), reworkSteps.size());
                 }
             }
             // 分段执行只把本次新增段交回上层；历史结果已经由调用方掌握
@@ -2001,6 +2048,139 @@ public class ChildRunner {
         } finally {
             SoleChainHolder.restore(previousSole);
         }
+    }
+
+    /**
+     * 生成一次闸门回修要接进队列的步骤。
+     *
+     * <p>顺序就是当前生效的那份计划顺序：交付者修复在前、同一道检查复检在后，
+     * 中间带上计划里排在交付者与闸门之间的普通成员。回放顺序由
+     * {@link PlanReworkReplay#order} 从计划算出：中间成员即使在这一轮更早的时候已经上场，
+     * 也随这次修复再按计划走一遍；交付者之前的步骤不重跑，正在跑 / 缺结论的成员不在这段重派。
+     * 计划里定位不到这两步（旧计划 / 名单已改）时退回原来的「修复 + 复检」两步，行为与改前一致。
+     *
+     * @param roundPlan           本轮计划跟踪器
+     * @param gatePolicy          闸门策略（成员池与计划同源）
+     * @param roster              当前可定位的完整名单（计划成员都在里面）
+     * @param ticket              回修票据（闸门 / 交付者 / 轮次）
+     * @param gateResult          本次检查结论；可空
+     * @param previousDeliverable 交付者上一版结果；只把缺口给它，不整份重写
+     * @param gateOutcome         检查本次结果；复检对照用
+     * @param deliverer           交付者意图（已确认可定位）
+     * @param gate                闸门意图（已确认可定位）
+     * @param busyKeys            正在跑 / 缺结论的成员键；这一段回放里不再重派
+     * @param completedKeys       本轮已经交卷的成员键；询问型成员已答过就不再问第二遍
+     * @return 与计划顺序一致的步骤；至少两步
+     */
+    private static List<SequenceStep> reworkReplaySteps(SchemeRoundPlanTracker roundPlan,
+                                                        GateReworkPolicy gatePolicy, List<RoutedIntent> roster,
+                                                        SchemeRoundPlanTracker.ReworkTicket ticket,
+                                                        MaGateResult gateResult, ChildOutcome previousDeliverable,
+                                                        ChildOutcome gateOutcome, RoutedIntent deliverer,
+                                                        RoutedIntent gate, Set<String> busyKeys,
+                                                        Set<String> completedKeys) {
+        List<String> unmet = gateResult == null ? List.of() : gateResult.unmet();
+        // 补课 / 复检换机械短标题：直播与回放靠它切出同一位成员的又一次上场
+        RoutedIntent deliverVisit = withRouteLine(deliverer, GateReworkTexts.reworkLine(labelOf(deliverer)));
+        RoutedIntent recheckVisit = withRouteLine(gate, GateReworkTexts.recheckLine(labelOf(gate)));
+        List<MaPlanMember> order = PlanReworkReplay.order(roundPlan.plan().members(), ticket.reworkToKey(),
+                ticket.gateKey(), busyKeys);
+        List<SequenceStep> steps = new ArrayList<>(Math.max(2, order.size()));
+        for (MaPlanMember member : order) {
+            if (member.key().equals(ticket.reworkToKey())) {
+                // previousGateText 存交付者上一版正文：续跑时靠它只补缺口
+                steps.add(new SequenceStep(deliverVisit, ticket.reworkToKey(), SequenceKind.REWORK,
+                        ticket.gateKey(), ticket.reworkToKey(), unmet, assistantOf(previousDeliverable), false));
+                continue;
+            }
+            if (member.key().equals(ticket.gateKey())) {
+                steps.add(new SequenceStep(recheckVisit, ticket.gateKey(), SequenceKind.RECHECK,
+                        ticket.gateKey(), ticket.reworkToKey(), unmet, assistantOf(gateOutcome), false));
+                continue;
+            }
+            RoutedIntent intent = planIntentOf(gatePolicy, roster, member.key());
+            if (intent == null) {
+                // 本轮候选里定位不到这一位（已停用 / 被移出方案）：不凭空造步骤，也不改名单
+                continue;
+            }
+            /*
+             * 询问型成员已答过就不再问一遍：这是既有「已有答案不要再问」，
+             * 不是给回修另加的例外。没答过、或普通成员 / 另一道检查 / 委托目标，
+             * 都按当前计划原位再上场；前置交付变了，它们的输入也随之更新。
+             */
+            if (SchemePlanRoster.isAskOnly(intent.candidate())
+                    && completedKeys.contains(member.key())) {
+                continue;
+            }
+            // 计划里排在交付者与闸门之间的成员：按原位再上场一次，不占回修轮次
+            steps.add(normalSequenceStep(intent));
+        }
+        if (steps.isEmpty()) {
+            steps.add(new SequenceStep(deliverVisit, ticket.reworkToKey(), SequenceKind.REWORK, ticket.gateKey(),
+                    ticket.reworkToKey(), unmet, assistantOf(previousDeliverable), false));
+            steps.add(new SequenceStep(recheckVisit, ticket.gateKey(), SequenceKind.RECHECK, ticket.gateKey(),
+                    ticket.reworkToKey(), unmet, assistantOf(gateOutcome), false));
+        }
+        return steps;
+    }
+
+    /**
+     * 收集一段执行里已经交卷的成员键。
+     *
+     * <p>只用于「已答复的询问不再问」：普通成员是否重跑仍由计划回放决定，
+     * 不拿这张表当「跑过就跳过」的名单。
+     *
+     * @param outcomes 已完成结果；可空
+     * @return 成员路由键集合
+     */
+    private static Set<String> completedKeysOf(List<ChildOutcome> outcomes) {
+        Set<String> keys = new LinkedHashSet<>();
+        if (outcomes == null) {
+            return keys;
+        }
+        for (ChildOutcome outcome : outcomes) {
+            if (outcome != null && outcome.key() != null && !outcome.key().isBlank()) {
+                keys.add(outcome.key());
+            }
+        }
+        return keys;
+    }
+
+    /**
+     * 把回放步骤接在当前步之后，并去掉原先排在队尾、但已经按计划顺序回放的同一个成员。
+     *
+     * <p>为什么必须去重：续跑队列与计划顺序不一定同源（例如停等快照把闸门排在最前、
+     * 其余成员按快照顺序跟在后面），同一位成员既在回放里、又在队尾时，不去重就会在一轮里跑两遍。
+     * 主纠错步（{@code MAIN_FIX}）保留：它带着自己的偏离原因，不是普通计划步。
+     *
+     * @param queue    串行队列（原地改写）
+     * @param insertAt 插入位置
+     * @param replay   计划顺序的回放步骤
+     */
+    private static void mergeReworkSteps(List<SequenceStep> queue, int insertAt, List<SequenceStep> replay) {
+        if (queue == null || replay == null || replay.isEmpty()) {
+            return;
+        }
+        Set<String> replayKeys = new LinkedHashSet<>();
+        for (SequenceStep step : replay) {
+            if (step != null && !step.stepKey().isEmpty()) {
+                replayKeys.add(step.stepKey());
+            }
+        }
+        int head = Math.max(0, Math.min(insertAt, queue.size()));
+        List<SequenceStep> merged = new ArrayList<>(queue.size() + replay.size());
+        merged.addAll(queue.subList(0, head));
+        merged.addAll(replay);
+        for (int i = head; i < queue.size(); i++) {
+            SequenceStep leftover = queue.get(i);
+            if (leftover != null && leftover.kind() != SequenceKind.MAIN_FIX
+                    && replayKeys.contains(leftover.stepKey())) {
+                continue;
+            }
+            merged.add(leftover);
+        }
+        queue.clear();
+        queue.addAll(merged);
     }
 
     /**
@@ -2233,17 +2413,73 @@ public class ChildRunner {
          * 先看这条日志能不能证明判定短句真的发给了直播出口，再决定查前端投影还是查判定。
          * 只写身份、短句与思考长度，不写思考正文。
          */
-        log.info("主及时纠错短句出站 participant={} kind={} line={} reasoningChars={}",
+        log.info("主及时纠错短句出站 participant={} kind={} line={} reasonChars={} reasoningChars={}",
                 who.id(), who.kind(), note.line(),
+                note.reason() == null ? 0 : note.reason().length(),
                 note.reasoning() == null ? 0 : note.reasoning().length());
-        progress.beginParticipant(who);
-        progress.attributeParticipant(who.id());
-        progress.route(note.line());
-        if (note.reasoning() != null) {
-            // 判定思考是整段收完的，不该按流式跟滚铺开；与汇总结论的思考同一出口
-            progress.reasoningPinned(note.reasoning());
+        /*
+         * 这一单元自带身份，不许被外层参与者包装器改挂。
+         *
+         * <p>短句常常是从外层方案的包装器里发出来的：包装器会在每次转发前先声明「这段是方案的」，
+         * 短句帧因此被改挂回方案，随后紧跟的确认卡也继承方案身份。投影按「成员访次 / 短句身份」
+         * 认人，两边都对不上就会把卡丢掉——现象正是「直播里名单出来了，名单下面没有确认卡，
+         * 刷新回放却有」。这里把「身份 → 短句 → 判定思考 → 终态」整段夹住，
+         * 期间任何包装器只转发、不改挂，直播与落库读到的都是这条短句自己的身份。
+         */
+        NestedAttribution.pin(() -> {
+            progress.beginParticipant(who);
+            progress.attributeParticipant(who.id());
+            // 严重偏离时把判定依据接在短句后面同一路下发：前端按同一段正文渲染在短句下方
+            progress.route(note.displayLine());
+            if (note.reasoning() != null) {
+                // 判定思考是整段收完的，不该按流式跟滚铺开；与汇总结论的思考同一出口
+                progress.reasoningPinned(note.reasoning());
+            }
+            progress.endParticipant(who, "done", null);
+        });
+    }
+
+    /**
+     * 直播侧落一条方案主短交接，并在同一身份下挂它的停等选项。
+     *
+     * <p>为什么选项要跟短句一起发：动态补人的确认卡问的是「要不要补这位」，
+     * 它不是任何成员访次，只能挂在「准备补谁 + 这一版名单」那条短句下面。
+     * 两张帧必须在同一个身份单元里写出：短句发完就解开会话身份的话，
+     * 紧接着的选项会被外层包装器改挂回方案，投影认不出这条短句，卡就被丢掉
+     * （直播没有、刷新却有）。这里把选项并进同一段夹持，直播与刷新回放读同一份位置。
+     *
+     * @param progress 增量出口；可空
+     * @param note     短交接记录；可空
+     * @param choice   紧跟短句的停等选项；空表示只发短句
+     */
+    static void emitMainNote(TrialProgress progress, MaMainNote note, AgentChoice choice) {
+        if (choice == null) {
+            emitMainNote(progress, note);
+            return;
         }
-        progress.endParticipant(who, "done", null);
+        if (progress == null || note == null || note.line().isBlank()) {
+            return;
+        }
+        ParticipantView who = MaMainCorrection.noteParticipant(note);
+        log.info("主及时纠错短句出站 participant={} kind={} line={} reasonChars={} reasoningChars={} choice=1",
+                who.id(), who.kind(), note.line(),
+                note.reason() == null ? 0 : note.reason().length(),
+                note.reasoning() == null ? 0 : note.reasoning().length());
+        // 与两参版本同一段夹持：身份 → 短句 → 思考 → 终态 → 选项，全程只转发不改挂
+        NestedAttribution.pin(() -> {
+            progress.beginParticipant(who);
+            progress.attributeParticipant(who.id());
+            progress.route(note.displayLine());
+            if (note.reasoning() != null) {
+                progress.reasoningPinned(note.reasoning());
+            }
+            progress.endParticipant(who, "done", null);
+            /*
+             * 选项排在终态之后：投影按帧顺序读时，「短句 → 名单 → 卡」与刷新回放完全一致，
+             * 不会因为卡先到、短句后到而在直播里短暂画到别处。
+             */
+            progress.choice(choice);
+        });
     }
 
     /**
@@ -2578,7 +2814,16 @@ public class ChildRunner {
         for (MaPauseMember skip : scope.skipped()) {
             addKey(skippedKeys, skip.getRouteKey());
         }
-        for (int i = pausedPlanIndex + 1; i <= roundPlan.plan().size(); i++) {
+        /*
+         * 剩余队列就是「当前计划里还没完成的步骤」，不按停等位置截断：
+         * 闸门回修会按计划顺序把排在它前面、还没上场的成员一起带上，
+         * 停等落在这里时若只从停等位置往后收，这些人续跑就再也不会出现。
+         * 已完成的成员不进剩余队列，续跑不会重跑他们已经跑过的步骤。
+         */
+        for (int i = 1; i <= roundPlan.plan().size(); i++) {
+            if (i == pausedPlanIndex) {
+                continue;
+            }
             MaPlanMember member = roundPlan.plan().memberAt(i);
             if (member == null || skippedKeys.contains(member.key())
                     || remainingKeys.contains(member.key()) || doneKeys.contains(member.key())) {
@@ -2592,6 +2837,12 @@ public class ChildRunner {
         }
         state.setRemaining(remaining);
         stampPlanIndexes(roundPlan, remaining);
+        /*
+         * 按计划步序号重排：续跑第一步应当是当前计划里排在最前、还没完成的步骤，
+         * 而不是「先入队的那条」。稳定排序保证同一步上的修复 / 复检仍保持先修复后复检。
+         */
+        remaining.sort(Comparator.comparingInt(member -> member.getPlanIndex() == null
+                ? Integer.MAX_VALUE : member.getPlanIndex()));
         Set<String> written = new LinkedHashSet<>(scope.writtenKeys());
         for (MaPauseMember member : done) {
             addKey(written, member.getRouteKey());

@@ -97,6 +97,20 @@ class GateReworkPolicyTest {
     }
 
     /**
+     * 到顶卡已经用过「再判一次」：仍不通过时按结论收束，不能再弹出同一张卡。
+     */
+    @Test
+    void capRecheckUsedConcludesInsteadOfRepeatingCard() {
+        GateReworkPolicy policy = GateReworkPolicy.of(roster());
+        GateReworkPolicy.Decision decision = policy.decide("game_experience_check",
+                new MaGateResult(MaGateResult.FAIL, List.of("没有再来一局"), "还缺再来一局"), 2, 0, true);
+
+        assertEquals(GateReworkPolicy.Action.CONCLUDE, decision.action(),
+                "到顶卡只能出现一次，用过之后再失败按结论收束");
+        assertNotNull(decision.choice(), "保留原始到顶选项只作动态补人来源，不再推给用户");
+    }
+
+    /**
      * 任务可能理解有误：停等问用户，不擅自打回、不换人。
      */
     @Test

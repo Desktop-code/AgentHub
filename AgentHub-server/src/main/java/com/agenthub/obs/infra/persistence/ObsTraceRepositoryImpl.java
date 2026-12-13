@@ -155,6 +155,21 @@ public class ObsTraceRepositoryImpl implements ObsTraceRepository {
 
     /** {@inheritDoc} */
     @Override
+    public void reopen(String traceId) {
+        if (traceId == null || traceId.isBlank()) {
+            return;
+        }
+        // 不带状态条件：停等时这一行已按本轮收口，重开就要把它拉回 RUNNING；
+        // 同时清掉结束时间与耗时，最终收口时按完整跨度重算，不留下矛盾的终态字段
+        mapper.update(null, new LambdaUpdateWrapper<ObsTraceEntity>()
+                .eq(ObsTraceEntity::getTraceId, traceId)
+                .set(ObsTraceEntity::getStatus, ObsStatus.RUNNING.name())
+                .set(ObsTraceEntity::getEndTime, null)
+                .set(ObsTraceEntity::getLatencyMs, null));
+    }
+
+    /** {@inheritDoc} */
+    @Override
     public PageResult<ObsTrace> page(ObsTraceQuery query) {
         long current = PageQuery.clampCurrent(query.getCurrent());
         long size = PageQuery.clampSize(query.getSize());

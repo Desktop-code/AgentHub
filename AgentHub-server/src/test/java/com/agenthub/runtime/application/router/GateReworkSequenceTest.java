@@ -16,6 +16,8 @@ import com.agenthub.runtime.domain.model.MemberConclusion;
 import com.agenthub.runtime.domain.model.MemberConclusionCapture;
 import com.agenthub.runtime.domain.model.MaPauseMember;
 import com.agenthub.runtime.domain.model.MaPauseSnapshot;
+import com.agenthub.runtime.domain.model.MaPlanGate;
+import com.agenthub.runtime.domain.model.MaPlanMember;
 import com.agenthub.runtime.domain.model.PlanState;
 import com.agenthub.runtime.domain.model.PlanView;
 import com.agenthub.runtime.domain.model.StepState;
@@ -796,6 +798,82 @@ class GateReworkSequenceTest {
         assertEquals(2, deliverVisits.get(), "交付者补课一次");
         assertEquals(1, checkVisits.get(), "补课撞限后不得再复检，否则会把没写完的终答当通过");
         assertEquals(1, tracker.reworkCount("game_experience_check"), "只打回一次");
+    }
+
+    /**
+     * 检查不通过后按计划交回它依赖的那位成员，再复检。
+     *
+     * <p>计划里检查前面已经排了成员时，回修交回的就是这位，不另插一步，
+     * 也不绕回更早的交付者。
+     */
+    @Test
+    void reworkReturnsToPlannedDeliverer() {
+        List<RoutedIntent> roster = List.of(
+                intent("game_implement", 2L, 20, "游戏实现", "按确认的语言写代码，输出完整可运行程序"),
+                intent("play_review", 4L, 40, "游戏点评", "先看成品再给出说明"),
+                intent("game_experience_check", 3L, 30, "游戏体验检查", "按验收标准检查实现，缺项只列清单"));
+        List<MaPlanMember> members = List.of(
+                new MaPlanMember("game_implement", "游戏实现", MaPlanMember.ROLE_WORK, "实现", List.of(), false),
+                new MaPlanMember("play_review", "游戏点评", MaPlanMember.ROLE_WORK, "看一遍再说明",
+                        List.of("game_implement"), false),
+                new MaPlanMember("game_experience_check", "游戏体验检查", MaPlanMember.ROLE_GATE, "验收",
+                        List.of("play_review"), true));
+        List<MaPlanGate> gates = List.of(new MaPlanGate("game_experience_check", "play_review",
+                SchemePlanRoster.DEFAULT_GATE_REWORK_ROUNDS, MaPlanGate.ON_EXHAUST_STOP));
+        SchemeRoundPlanTracker tracker = SchemeRoundPlanTracker.startPlanned(7L, 0, "",
+                "turn-rework", members, gates, new Capture());
+        assertNotNull(tracker);
+        tracker.start();
+        MaRoundPlanScope.bind(tracker);
+
+        when(react.execute(any(), anyString(), anyLong(), anyLong(), any())).thenAnswer(inv -> {
+            TrialPlan plan = inv.getArgument(0);
+            if (plan.getAgentId() == 3L) {
+                int visit = checkVisits.incrementAndGet();
+                GateResultCaptureHolder.current().accept(visit == 1
+                        ? new MaGateResult(MaGateResult.FAIL, List.of("没有平局判定"), "还缺一项")
+                        : new MaGateResult(MaGateResult.PASS, List.of(), "规则都满足"));
+                return turn(visit == 1 ? "不通过：缺平局判定" : "复检通过");
+            }
+            if (plan.getAgentId() == 4L) {
+                MemberConclusionCapture capture = MemberConclusionCaptureHolder.current();
+                if (capture != null) {
+                    capture.accept(MemberConclusion.of("已看过这一版"));
+                }
+                return turn("已看过这一版");
+            }
+            sealIfDeliverer(plan);
+            return turn("已写出可运行的井字棋页面");
+        });
+
+        List<ChildOutcome> outcomes = runFixed(roster, tracker, GateReworkPolicy.ofLocked(gates, roster));
+
+        assertEquals(5, outcomes.size(), "实现、点评、检查、交回点评、复检");
+        assertTrue(outcomes.get(3).intent().routeLine().contains("交回游戏点评"),
+                outcomes.get(3).intent().routeLine());
+        assertTrue(outcomes.get(4).intent().routeLine().contains("复检"),
+                outcomes.get(4).intent().routeLine());
+        for (ChildOutcome outcome : outcomes) {
+            String line = outcome.intent() == null ? "" : outcome.intent().routeLine();
+            assertTrue(line == null || !line.contains("修复写入文件"), line);
+        }
+    }
+
+    /**
+     * 执行一次带闸门回修的串行链。
+     *
+     * @param intents 本次要跑的名单
+     * @param tracker 计划跟踪器
+     * @param policy  闸门策略
+     * @return 各步结果
+     */
+    private List<ChildOutcome> runFixed(List<RoutedIntent> intents, SchemeRoundPlanTracker tracker,
+                                        GateReworkPolicy policy) {
+        MaPauseScope scope = MaPauseScope.root(7L, "游戏研发团队", "router_then_sequence", 0, "",
+                "做一局井字棋", "做一局井字棋", List.of(), null, "", "", tracker.planId(), 1);
+        return runner.runFixedSequence(parent(), "做一局井字棋", "做一局井字棋", 7L, 51L, DEADLINE,
+                new Capture(), null, null, intents, AgentRuntimeConfig.parse("{}", AgentRunMode.ROUTER.name()),
+                scope, List.of(), null, true, policy);
     }
 
     /**

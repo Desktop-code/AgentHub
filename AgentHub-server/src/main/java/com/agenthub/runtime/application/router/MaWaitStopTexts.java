@@ -20,6 +20,9 @@ public final class MaWaitStopTexts {
     private static final Pattern DECISION = Pattern.compile(
             "\"decision\"\\s*:\\s*\"([A-Za-z]+)\"", Pattern.CASE_INSENSITIVE);
 
+    /** 回答内容判定里表示「只是承诺稍后给内容」的标记。 */
+    private static final String NEXT_MESSAGE = "NEXT_MESSAGE";
+
     private MaWaitStopTexts() {
     }
 
@@ -79,6 +82,61 @@ public final class MaWaitStopTexts {
                 || text.contains("结束本轮")
                 || text.contains("停止")
                 || text.contains("取消");
+    }
+
+    /**
+     * 回答内容判定的系统提示。
+     *
+     * <p>只回答一件事：用户这次选择本身有没有带来当前问题所需的内容。
+     * 不能按「稍后 / 下一条」这类字样机械判定，也不能把真正的选择（方案 A、通过、金额等）
+     * 误判成「还没给」；正文是机器 JSON，平台直接读，不流进对话。
+     *
+     * @return 判定系统提示；只输出 JSON 契约
+     */
+    public static String answerReadySystemPrompt() {
+        return """
+                你是平台内部的「回答内容判定器」。只做一件事：判断用户这次选择是否已经带来当前问题所需的内容。
+                输出且只输出 JSON：{"decision":"CONTENT"} 或 {"decision":"NEXT_MESSAGE"}。
+                判定口径：
+                - NEXT_MESSAGE：这次选择只是说明稍后提供、下一条消息再发、先准备一下、等等再给，本身没有带来问题所需的材料、数据、文本、文件或决定。
+                - CONTENT：这次选择本身已经包含回答问题所需的信息，或已经明确作出了可执行的选择（例如选定方案、确认通过、给出数量 / 范围 / 风格 / 改动）。
+                - 不要因为选项里出现「稍后 / 下一条 / 还没」等字样就机械判成 NEXT_MESSAGE；要看它是否已经带来所问的内容。
+                - 不要因为选项很短就判成 NEXT_MESSAGE；短选项也可能是完整决定。
+                不要解释，不要写交接句，不要规划下一步，不要改成员名单。
+                """;
+    }
+
+    /**
+     * 拼一次回答内容判定输入。
+     *
+     * @param question 当前等待的问句；可空
+     * @param options  当前可点选项文案；可空
+     * @param reply    用户这次选择 / 答复原文
+     * @return 送给模型的用户侧文本
+     */
+    public static String answerReadyInput(String question, List<String> options, String reply) {
+        return judgeInput(question, options, reply);
+    }
+
+    /**
+     * 解析回答内容判定结果。
+     *
+     * <p>只有明确判成 {@code NEXT_MESSAGE} 才算「等用户下一条」；缺失 / 异常 / 其它输出
+     * 一律按已带来内容处理，保持原有续跑口径。
+     *
+     * @param reply 模型原文；可空
+     * @return true 表示这次选择只是承诺稍后给内容
+     */
+    public static boolean awaitsNextMessage(String reply) {
+        String text = reply == null ? "" : reply.trim();
+        if (text.isEmpty()) {
+            return false;
+        }
+        Matcher matcher = DECISION.matcher(text);
+        if (matcher.find()) {
+            return NEXT_MESSAGE.equalsIgnoreCase(matcher.group(1).trim());
+        }
+        return text.toUpperCase(Locale.ROOT).contains(NEXT_MESSAGE);
     }
 
     /**

@@ -5,8 +5,9 @@
  * 1) 没有「方案结论：X」标记：不把方案名下的 ### 正文猜成汇总结论；
  * 2) 有标记、正文是「### 作者」拼接稿：结论记录不靠标题把拼接稿收成汇总正文；
  * 3) 方案内部走 CONCAT（方案那段本身就是子专家拼接稿）：不假造结论块；
- * 4) 收尾合并时回放没有结论标记：本地已画出的结论块留在原位，不摘掉；
- * 5) 合并配对时沿用本地身份：两位子专家的正文不会挤到最后一位头上。
+ * 4) 收尾合并时回放没有结论标记：收尾也按回放，不再补一张刷新后不存在的结论卡；
+ * 5) 回放正文没有身份时保持匿名，不按出现顺序把本地身份借给另一张卡；
+ * 6) 本地独有的正文 / 拼接稿不额外保留，收尾画面以刷新回放为准。
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -71,6 +72,15 @@ function feedOf(blocks: AssistantBlock[], streaming = false) {
   })
 }
 
+/**
+ * 只比较块序 / 正文 / 归属：渲染 id 是前端态，不参与「收尾与刷新一致」判断。
+ * @param blocks 块列表
+ * @return 去掉 id 的深拷贝
+ */
+function stripIds(blocks: AssistantBlock[]): unknown {
+  return blocks.map(({ id: _id, ...rest }) => rest)
+}
+
 const SUMMARY = '综合结论：制度要点为年假按工龄计算，报告已按骨架完成。'
 
 /** 落库轮廓（本刀之前的旧形状）：没有「方案结论」标记，正文只有末尾一条拼接稿 */
@@ -128,7 +138,7 @@ test('方案内部走 CONCAT：方案那段本身是子专家拼接稿，不假�
   assert.equal(cards.some((card) => card.kind === 'conclusion'), false)
 })
 
-test('收尾合并：回放没有结论标记时，本地已画出的结论块原地保留', () => {
+test('收尾合并：回放没有结论标记时，收尾也按回放不造结论卡', () => {
   // 流式：方案分给两位子专家 + 真汇总（标记 + 推理 + 正文）
   const local = [
     block('route', DECISION),
@@ -146,26 +156,14 @@ test('收尾合并：回放没有结论标记时，本地已画出的结论块�
     [assistantTurn('wb-a-1', local)],
     [assistantTurn('e-11', replayWithoutMark)]
   )
-  const cards = feedOf(merged[0].blocks as AssistantBlock[])
 
-  const conclusion = cards.find((card) => card.kind === 'conclusion')
-  assert.ok(conclusion, '合并不能把已经画出来的结论摘掉')
-  assert.equal(conclusion!.answer, SUMMARY)
-  // 块序跟 begin：工作流泳道在方案之前，就不按提问名把它挪到子专家后面
-  assert.deepEqual(
-    cards.map((card) => `${card.kind}:${card.title}`),
-    [
-      'gateway:企业综合台',
-      'actor:制度要点与报告',
-      'actor:企业综合台',
-      'actor:制度知识专家',
-      'actor:报告撰写专家',
-      'conclusion:企业综合台'
-    ]
-  )
+  // 刷新回放没有标记，也就画不出结论卡；收尾不能多出一张刷新后消失的卡
+  assert.deepEqual(stripIds(merged[0].blocks as AssistantBlock[]), stripIds(replayWithoutMark))
+  const cards = feedOf(merged[0].blocks as AssistantBlock[])
+  assert.equal(cards.some((card) => card.kind === 'conclusion'), false)
 })
 
-test('收尾合并：配对上的正文块沿用本地身份，子专家正文不挤到最后一位', () => {
+test('收尾合并：回放正文没有身份时保持匿名，不按顺序借用本地身份', () => {
   const local = [
     block('route', '路由到 制度知识专家（policy），依据：查制度原文'),
     block('assistant', '制度要点：年假按工龄计算。', '制度知识专家'),
@@ -180,12 +178,15 @@ test('收尾合并：配对上的正文块沿用本地身份，子专家正文�
     block('assistant', '报告骨架已生成。')
   ]
   const merged = mergeTurnsAfterRun([assistantTurn('wb-a-1', local)], [assistantTurn('e-11', fresh)])
+  const blocks = merged[0].blocks as AssistantBlock[]
 
-  assert.equal(merged[0].blocks[1].participantName, '制度知识专家')
-  assert.equal(merged[0].blocks[3].participantName, '报告撰写专家')
+  assert.deepEqual(stripIds(blocks), stripIds(fresh), '块序、正文与匿名状态都按回放')
+  const assistants = blocks.filter((item) => item.kind === 'assistant')
+  assert.equal(assistants.length, 2)
+  assert.ok(assistants.every((item) => !item.participantName), '回放没身份就保持匿名')
 })
 
-test('收尾合并：拼接稿不与单段正文配对，否则一段正文会被复制进别人的块', () => {
+test('收尾合并：本地单段正文不与回放拼接稿重复出现', () => {
   const local = [
     block('route', '路由到 制度知识专家（policy），依据：查制度原文'),
     block('assistant', '制度要点：年假按工龄计算。', '制度知识专家')
@@ -197,16 +198,13 @@ test('收尾合并：拼接稿不与单段正文配对，否则一段正文会�
   const merged = mergeTurnsAfterRun([assistantTurn('wb-a-1', local)], [assistantTurn('e-11', fresh)])
   const blocks = merged[0].blocks as AssistantBlock[]
 
-  // 本地那段原样留下（身份还在），回放的拼接稿另起一块，互不覆盖
-  const kept = blocks.find((item) => item.text === '制度要点：年假按工龄计算。')
-  assert.ok(kept, '本地单段正文不能被整份换成拼接稿')
-  assert.equal(kept!.participantName, '制度知识专家')
-  const concat = blocks.find((item) => (item.text || '').startsWith('### 制度知识专家'))
-  assert.ok(concat, '回放拼接稿仍要落进这一轮')
-  assert.equal(blocks.filter((item) => item.kind === 'assistant').length, 2)
+  // 刷新只有回放这一条拼接稿；收尾不再把本地单段正文额外补进来
+  assert.deepEqual(stripIds(blocks), stripIds(fresh))
+  assert.equal(blocks.filter((item) => item.kind === 'assistant').length, 1)
+  assert.ok(blocks.some((item) => (item.text || '').startsWith('### 制度知识专家')))
 })
 
-test('收尾合并：带小标题的报告正文也不会被当成拼接稿覆盖', () => {
+test('收尾合并：带小标题的本地报告正文不额外保留，以回放拼接稿为准', () => {
   const report = '## 一、制度依据\n年假按工龄计算\n\n## 二、报告骨架\n已完成'
   const local = [
     block('route', '路由到 报告撰写专家（writer），依据：起草报告'),
@@ -219,9 +217,9 @@ test('收尾合并：带小标题的报告正文也不会被当成拼接稿覆�
   const merged = mergeTurnsAfterRun([assistantTurn('wb-a-1', local)], [assistantTurn('e-11', fresh)])
   const blocks = merged[0].blocks as AssistantBlock[]
 
-  const kept = blocks.find((item) => item.text === report)
-  assert.ok(kept, '报告正文（带章节小标题）不能被拼接稿整份换掉')
-  assert.equal(kept!.participantName, '报告撰写专家')
+  assert.deepEqual(stripIds(blocks), stripIds(fresh))
+  assert.equal(blocks.some((item) => item.text === report), false, '刷新不画的本地报告不额外保留')
+  assert.equal(blocks.filter((item) => item.kind === 'assistant').length, 1)
 })
 
 /** 造一个助手轮：本文件的合并用例只关心 blocks。 */

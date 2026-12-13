@@ -1544,6 +1544,7 @@ CREATE TABLE `agent_run_ma_wait`  (
   `id` bigint(20) NOT NULL AUTO_INCREMENT COMMENT '主键',
   `session_id` bigint(20) NOT NULL COMMENT 'agent_run_session.id',
   `ma_def_id` bigint(20) NULL DEFAULT NULL COMMENT 'ma_def.id；旧 Agent 固定串行为空',
+  `trace_id` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NULL DEFAULT NULL COMMENT '停等时那条调用追踪 traceId；续跑接回同一条链路，不新开',
   `scheme_name` varchar(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NULL DEFAULT NULL COMMENT '方案展示名',
   `template` varchar(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NULL DEFAULT NULL COMMENT 'FIXED_SEQUENCE / ROUTER_THEN_SEQUENCE',
   `depth` int(11) NOT NULL DEFAULT 0 COMMENT '嵌套层级；本刀只落 0',

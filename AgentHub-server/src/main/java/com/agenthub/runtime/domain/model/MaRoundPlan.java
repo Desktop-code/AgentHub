@@ -111,7 +111,7 @@ public record MaRoundPlan(String planId, int version, List<MaPlanMember> members
      * <p>为什么只升版本、不换 planId：前端按 planId 认「同一张计划卡」，
      * 换 id 会另开一条时间线，历史成员与已完成步骤的游戏内进度就断了。
      *
-     * @param nextMembers 新版本成员（原成员必须原样保留，只允许在末尾追加）
+     * @param nextMembers 模型给出的整份新计划
      * @param nextGates   新版本闸门声明
      * @return 版本 +1 的新计划；成员为空时返回自身（不允许把名单清空）
      */

@@ -8,9 +8,9 @@ import com.agenthub.runtime.domain.service.CauseDigest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.util.HashSet;
+import java.util.HashMap;
 import java.util.List;
-import java.util.Set;
+import java.util.Map;
 
 /**
  * 运行失败时的「已产出过程补写」。所属域：runtime（会话运行）。
@@ -110,13 +110,12 @@ public class TrialFailureRecorder {
             if (snapshot.isEmpty()) {
                 return next;
             }
-            Set<String> seen = new HashSet<>();
             /*
-             * 只记录「补写开始前」已经落库过的键。参与者归属帧会被合法地重复写
+             * 只按「补写开始前已经落库过几次」计数。参与者归属帧会被合法地重复写
              * （A → B → A 的切换正文相同），不能像正文那样按内容去重，
              * 否则回放会丢掉后一次切换，把 B 的正文挂回 A。
              */
-            Set<String> preWritten = new HashSet<>();
+            Map<String, Integer> preWritten = new HashMap<>();
             boolean planWritten = false;
             boolean stepWritten = false;
             if (written != null) {
@@ -125,8 +124,7 @@ public class TrialFailureRecorder {
                         continue;
                     }
                     String rowKey = eventKey(row.getEventType(), row.getContentText(), row.getSummary());
-                    seen.add(rowKey);
-                    preWritten.add(rowKey);
+                    preWritten.merge(rowKey, 1, Integer::sum);
                     String code = row.getEventType() == null ? "" : row.getEventType().trim().toLowerCase();
                     if ("plan".equals(code)) {
                         planWritten = true;
@@ -135,6 +133,12 @@ public class TrialFailureRecorder {
                     }
                 }
             }
+            /*
+             * 同一条事件在快照里被写了两次：只留一次。这里只比较「上一帧有效事件」，
+             * 不能维护整轮 seen 集合——后来的同文内容是新的一段，正文相同也必须补写，
+             * 否则刷新回放会比直播少一段。
+             */
+            String previousKey = null;
             for (EventResp item : snapshot) {
                 String type = item.getEventType();
                 if (isTurnStartType(type) || isError(type)) {
@@ -151,19 +155,24 @@ public class TrialFailureRecorder {
                 }
                 String key = eventKey(type, item.getContentText(), item.getSummary());
                 // 归属帧允许重复：只跳过补写前真正落过库的同键事件
-                if ("participant".equals(code)) {
-                    if (preWritten.contains(key)) {
-                        continue;
-                    }
-                } else if (!seen.add(key)) {
+                if ("participant".equals(code) && preWritten.getOrDefault(key, 0) <= 0) {
+                    next = appendEvent(sessionId, written, next, type, item);
+                    previousKey = key;
                     continue;
                 }
-                EventType kind = eventTypeOf(type);
-                if (kind == null) {
+                int already = preWritten.getOrDefault(key, 0);
+                if (already > 0) {
+                    // 这一条对应的那一次已经落库：消耗一次计数，不重复写
+                    preWritten.put(key, already - 1);
+                    previousKey = key;
                     continue;
                 }
-                written.add(writer.append(sessionId, next++, kind,
-                        item.getSummary(), item.getContentText(), null, null));
+                if (key.equals(previousKey)) {
+                    // 快照里紧挨着的同一条事件写了两次：只留第一次
+                    continue;
+                }
+                next = appendEvent(sessionId, written, next, type, item);
+                previousKey = key;
             }
             return next;
         } catch (RuntimeException ex) {
@@ -174,9 +183,28 @@ public class TrialFailureRecorder {
         }
     }
 
+    /**
+     * 按快照项写一条事件；未知类型不写，序号不前进。
+     *
+     * @param sessionId 会话主键
+     * @param written   已写事件收集器
+     * @param next      下一条序号
+     * @param type      事件类型串码
+     * @param item      直播快照项
+     * @return 推进后的下一条序号
+     */
+    private int appendEvent(long sessionId, List<RunEvent> written, int next, String type, EventResp item) {
+        EventType kind = eventTypeOf(type);
+        if (kind == null) {
+            return next;
+        }
+        written.add(writer.append(sessionId, next, kind,
+                item.getSummary(), item.getContentText(), null, null));
+        return next + 1;
+    }
+
     /** 本轮开头已经落库的事件：快照里重复出现时跳过。 */
-    private static boolean isTurnStartType(String type) {
-        String code = type == null ? "" : type.trim().toLowerCase();
+    private static boolean isTurnStartType(String type) {        String code = type == null ? "" : type.trim().toLowerCase();
         return "user".equals(code) || "vision".equals(code) || "preprocess".equals(code);
     }
 

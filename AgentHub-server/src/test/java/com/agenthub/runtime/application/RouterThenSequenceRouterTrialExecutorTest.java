@@ -178,6 +178,29 @@ class RouterThenSequenceRouterTrialExecutorTest {
         return new SchemePlanCoordinator.PlanOutcome(members, targets, "{}");
     }
 
+    /**
+     * 方案主桩（闸门依赖版）：在 {@link #planAll} 基础上给闸门补上「等待它交回的交付者」。
+     *
+     * <p>真实方案里检查等交付完成后才上场；无依赖计划会让屏障先跑，回修时交付者才第一次上场。
+     * 这里只为测「同一成员第二次上场」的用例补依赖，不改名单、不改闸门声明。
+     *
+     * @param candidates 本轮候选
+     * @param userText   用户原文（作为每位成员的任务）
+     * @return 闸门排在交付者之后的合法计划结果
+     */
+    private static SchemePlanCoordinator.PlanOutcome planGateAfterDeliverer(List<Candidate> candidates,
+                                                                            String userText) {
+        SchemePlanCoordinator.PlanOutcome base = planAll(candidates, userText);
+        List<MaPlanMember> members = new ArrayList<>(base.members().size());
+        for (MaPlanMember member : base.members()) {
+            String deliverer = base.gateTargets().get(member.key());
+            members.add(deliverer == null || deliverer.isBlank() ? member
+                    : new MaPlanMember(member.key(), member.title(), member.role(), member.task(),
+                    List.of(deliverer), member.barrier()));
+        }
+        return new SchemePlanCoordinator.PlanOutcome(members, base.gateTargets(), base.raw());
+    }
+
     @AfterEach
     void tearDown() {
         pool.shutdown();
@@ -830,7 +853,7 @@ class RouterThenSequenceRouterTrialExecutorTest {
      * <p>复现会话 898：确认卡已回执、计划升到第 2 版、新人进了名单，续跑却在
      * {@code List.copyOf(nextSources)} 处抛空指针——新人的步骤来源按设计就是 null
      * （它没有停等来源，按普通步上场）。崩掉之后新人既没有成员卡，也没有后续方案交接。
-     * 这里锁住：续跑不再崩；新人排在确认回执之后真正上场；已交卷成员不重跑。
+     * 这里锁住：续跑不再崩；按模型给出的新计划顺序续跑，已交卷成员不重跑；新人真正上场。
      */
     @Test
     void confirmedDynamicAddKeepsNewMemberWithNullSourceAndResumes() {
@@ -848,14 +871,15 @@ class RouterThenSequenceRouterTrialExecutorTest {
             MaRoundPlanJournal.clear();
         }
 
-        // 新人 + 复检 + 点评依次上场：第一步不再是已完成成员，也不在拷贝 null 时崩
-        assertEquals(3, outcomes.size(), "新人 + 复检 + 点评依次上场");
-        assertEquals("document_writer", outcomes.get(0).intent().candidate().route().getRouteKey());
+        // 按模型给出的新计划顺序续跑：检查 → 点评 → 新人；已交卷的实现不重跑，也不在拷贝 null 时崩
+        assertEquals(3, outcomes.size(), "检查、点评、新人依次上场");
+        assertEquals("game_experience_check", outcomes.get(0).intent().candidate().route().getRouteKey(),
+                "新计划里排在已交卷实现后面的检查先续跑");
         ArgumentCaptor<TrialPlan> plans = ArgumentCaptor.forClass(TrialPlan.class);
         verify(react, times(3)).execute(plans.capture(), anyString(), anyLong(), anyLong(), any());
-        assertEquals(List.of(64L, 62L, 63L),
+        assertEquals(List.of(62L, 63L, 64L),
                 plans.getAllValues().stream().map(TrialPlan::getAgentId).toList(),
-                "新人第一位上场，已交卷的实现成员不重跑");
+                "按新计划顺序上场，已交卷的实现成员不重跑");
 
         // 新人必须有自己的成员卡：确认回执之后的正文由它自己开出
         ArgumentCaptor<ParticipantView> participants = ArgumentCaptor.forClass(ParticipantView.class);
@@ -1293,6 +1317,13 @@ class RouterThenSequenceRouterTrialExecutorTest {
     @Test
     void reworkVisitStillDeliversConclusionWhenPreviousVisitStreamed() {
         MaRunSpec spec = roundPlanGateSpec();
+        /*
+         * 真实方案里检查等交付者完成才上场。无依赖计划会让闸门屏障先跑，回修时交付者才第一次上场，
+         * 测不到「同一成员第二次上场」的直播去重；这里只给闸门补 dependsOn，名单与其它成员不变。
+         */
+        when(schemePlanCoordinator.plan(any(), any(), any(), anyString(), anyString(), anyList(), anyLong(),
+                anyLong(), any(), any(), any(), anyInt()))
+                .thenAnswer(inv -> planGateAfterDeliverer(inv.getArgument(5), inv.getArgument(3)));
         when(react.judge(any(), any(), anyString(), any())).thenReturn(
                 "[{\"route_key\":\"game_implement\",\"sub_query\":\"实现游戏\"}]");
         AtomicInteger implementRuns = new AtomicInteger();

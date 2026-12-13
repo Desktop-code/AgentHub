@@ -24,6 +24,13 @@ public class MaRunWaitEntity {
     private Long sessionId;
     /** 方案定义 id；为空表示旧 Agent 固定串行（本刀不落） */
     private Long maDefId;
+    /**
+     * 停等时那条调用追踪的 traceId。
+     *
+     * <p>续跑（选项卡点选 / 输入框回答询问）仍是同一轮的继续，要接回这条链路，
+     * 不能因为续跑在「调用追踪」里多开一条新问题。老等待行没有该值时按原口径新开。
+     */
+    private String traceId;
     /** 方案展示名 */
     private String schemeName;
     /** FIXED_SEQUENCE / ROUTER_THEN_SEQUENCE */

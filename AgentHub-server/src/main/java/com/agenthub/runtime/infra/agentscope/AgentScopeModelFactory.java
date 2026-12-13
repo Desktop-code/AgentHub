@@ -83,6 +83,24 @@ public class AgentScopeModelFactory {
      * @throws TrialFailure 协议不支持、缺少地址或凭证无法解密
      */
     public Model open(Long instanceId) {
+        return open(instanceId, false);
+    }
+
+    /**
+     * 打开一个对话模型，并指定本次是否要模型返回思考。
+     *
+     * <p>为什么需要这个开关：引擎只会把「思考预算」写进生成参数，灵积原生实现在拿到预算
+     * 却没开 {@code enableThinking} 时会直接抛错，因此必须在装配模型时就把开关打开；
+     * ACL 桥接路径不看这个标记，它按请求扩展位翻译（见 {@code AcpRequestMapper}）。
+     * 只有需要思考的非机械交接（方案主判定 / 规划 / 收口综述 / 生成终答）传 true，
+     * 其余调用沿用 {@link #open(Long)} 的原行为。
+     *
+     * @param instanceId 已选定的实例
+     * @param think      本次是否要求思考
+     * @return AgentScope Model
+     * @throws TrialFailure 协议不支持、缺少地址或凭证无法解密
+     */
+    public Model open(Long instanceId, boolean think) {
         ModelInstance instance = instances.findById(instanceId)
                 .filter(item -> RecordStatus.isEnabled(item.getStatus()))
                 .orElseThrow(() -> new TrialFailure("模型实例不可用"));
@@ -99,7 +117,7 @@ public class AgentScopeModelFactory {
         try {
             // 灵积原生保留 AgentScope 自带实现：它有原生多模态与增量输出细节，走 ACL 反而丢能力
             if (protocol == ModelProtocol.DASHSCOPE && !baseUrl.contains(COMPATIBLE_MODE_HINT)) {
-                return dashScope(apiKey, instance.getModelId(), baseUrl);
+                return dashScope(apiKey, instance.getModelId(), baseUrl, think);
             }
             // 其余协议一律问工厂：注册了就放行，没注册（如 CUSTOM）才明确拒绝
             if (!adapters.supports(protocol)) {
@@ -181,12 +199,19 @@ public class AgentScopeModelFactory {
 
     /**
      * 灵积原生。baseUrl 为空时用 AgentScope 默认域名。
+     *
+     * @param think true 表示本次要求思考：原生实现要求先开 {@code enableThinking}，
+     *              否则引擎传下来的思考预算会被它当成配置错误直接抛错
      */
-    private Model dashScope(String apiKey, String modelId, String baseUrl) {
+    private Model dashScope(String apiKey, String modelId, String baseUrl, boolean think) {
         DashScopeChatModel.Builder builder = DashScopeChatModel.builder()
                 .apiKey(apiKey)
                 .modelName(modelId)
                 .stream(true);
+        if (think) {
+            // 只影响本次打开的实例（每次调用都新建），不会把思考开关带给其它调用
+            builder.enableThinking(true);
+        }
         if (!baseUrl.isBlank()) {
             builder.baseUrl(baseUrl);
         }

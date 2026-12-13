@@ -18,8 +18,10 @@ import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * 业务方案本轮计划的生成、落库出口与光标推进。所属域：runtime 的 application。
@@ -54,6 +56,17 @@ public final class SchemeRoundPlanTracker {
     /** 每个闸门已经发生的回修轮次；键为闸门 route_key，值从 1 开始。 */
     private final Map<String, Integer> reworkRounds = new HashMap<>();
     /**
+     * 在「回修到顶」卡上点过「让检查再判一次」的闸门。
+     *
+     * <p>到顶卡是最后一次选择机会：这张卡只能出现一次。用户选过再判一次后，
+     * 同一闸门再次不通过不能再弹回那张卡，只能按当前结论收束（或转动态补人）。
+     * 标记与回修计数一起随停等快照落库，续跑不会因为重新构造跟踪器而丢失。
+     */
+    private final Set<String> capRechecks = new HashSet<>();
+
+    /** 到顶卡「再判一次」标记在落库 map 里的键前缀；与真实闸门键区分。 */
+    public static final String CAP_RECHECK_PREFIX = "cap::";
+    /**
      * 每位成员已被「主及时纠错」交回的轮次；键为成员 route_key，值从 1 开始。
      *
      * <p>与 {@link #reworkRounds} 分开计数：主纠错不是闸门打回，两者上限互不吞并，
@@ -84,6 +97,15 @@ public final class SchemeRoundPlanTracker {
      * 计划卡与步骤只能收一次，否则刷新后会出现两张互相矛盾的 FAILED 卡。
      */
     private boolean failed;
+    /**
+     * 模型这次重新给出的执行计划（展示顺序）；动态补人提议 / 确认时写入。
+     *
+     * <p>挂在补人那句文字和它下面那一小行。顶部第一轮规划条不读这里。
+     * 为空表示这一版没有补人，前端不画第二行。
+     */
+    private List<MaPlanMember> replannedRoute = List.of();
+    /** 动态补上的成员路由键：第一轮规划条据此把补上的人挡在外面 */
+    private List<String> addedKeys = List.of();
 
     private SchemeRoundPlanTracker(TrialProgress progress, MaRoundPlan plan, int offset, int depth) {
         this.progress = progress;
@@ -315,7 +337,36 @@ public final class SchemeRoundPlanTracker {
      * 生成第一版计划卡：状态直接 EXECUTING，不发 PENDING（那是单 Agent 的待批准）。
      */
     public synchronized void start() {
-        emit(new PlanView(plan.planId(), PlanState.EXECUTING, stepsOf(plan), plan));
+        emit(viewOf(PlanState.EXECUTING, stepsOf(plan)));
+    }
+
+    /**
+     * 动态加人提议：先把「重排后的路线」挂到同一张计划卡上，不改名单、不升版本。
+     *
+     * <p>为什么单独一帧：补人提议到达时计划成员仍是开跑那一版，第一轮规划条不能
+     * 提前加上新人；但用户要能在规划条下面看到重排后的顺序。这一帧只带展示路线，
+     * 与提议短句一起到达，确认前刷新 / 回放也能停在原位置。
+     *
+     * <p>不推进光标、不发 STEP：已走过的步骤状态一个都不改。
+     *
+     * @param route     重排后的路线（完整成员，展示顺序）；空表示不画第二行
+     * @param addedKeys 本次准备补上的成员路由键
+     */
+    public synchronized void showReplannedRoute(List<MaPlanMember> route, List<String> addedKeys) {
+        this.replannedRoute = route == null ? List.of() : List.copyOf(route);
+        this.addedKeys = addedKeys == null ? List.of() : List.copyOf(addedKeys);
+        emit(viewOf(PlanState.EXECUTING, List.of()));
+    }
+
+    /**
+     * 动态加人（兼容入口）：没有重排路线时按计划原顺序展示。
+     *
+     * @param nextMembers 新版本成员（原成员前缀 + 追加成员）
+     * @param nextGates   新版本闸门声明
+     * @return 新版本号；成员为空时返回原版本（不改名单）
+     */
+    public synchronized int revise(List<MaPlanMember> nextMembers, List<MaPlanGate> nextGates) {
+        return revise(nextMembers, nextGates, List.of(), List.of());
     }
 
     /**
@@ -325,14 +376,16 @@ public final class SchemeRoundPlanTracker {
      * 视频流里某人还在出字 / 调工具时不能改名单。本方法只改计划卡与成员表，
      * 不重跑任何已完成步骤，也不发 STEP（新人上场时由 {@link #beginStepAt(String)} 另推）。
      *
-     * <p>调用方必须已通过平台校验：原成员原样保留、只在末尾追加、只来自本方案已启用候选。
-     * 本方法不代平台兜底改名单。
+     * <p>调用方必须已通过平台校验。本方法不代平台兜底改名单或改顺序。
      *
-     * @param nextMembers 新版本成员（原成员前缀 + 追加成员）
-     * @param nextGates   新版本闸门声明
+     * @param nextMembers    模型给出的整份新计划
+     * @param nextGates      新版本闸门声明
+     * @param replannedRoute 模型这次给出的执行计划（补人文字处展示）；空表示按计划原顺序展示
+     * @param addedKeys      本次补上的成员路由键；第一轮规划条据此把补上的人挡在外面
      * @return 新版本号；成员为空时返回原版本（不改名单）
      */
-    public synchronized int revise(List<MaPlanMember> nextMembers, List<MaPlanGate> nextGates) {
+    public synchronized int revise(List<MaPlanMember> nextMembers, List<MaPlanGate> nextGates,
+                                   List<MaPlanMember> replannedRoute, List<String> addedKeys) {
         if (nextMembers == null || nextMembers.isEmpty()) {
             return plan.version();
         }
@@ -341,10 +394,25 @@ public final class SchemeRoundPlanTracker {
             return plan.version();
         }
         plan = next;
-        emit(new PlanView(plan.planId(), PlanState.EXECUTING, stepsOf(plan), plan));
+        this.replannedRoute = replannedRoute == null ? List.of() : List.copyOf(replannedRoute);
+        this.addedKeys = addedKeys == null ? List.of() : List.copyOf(addedKeys);
+        emit(viewOf(PlanState.EXECUTING, stepsOf(plan)));
         log.info("方案本轮计划动态补人 planId={} version={} members={}",
                 plan.planId(), plan.version(), plan.size());
         return plan.version();
+    }
+
+    /**
+     * 构造计划快照：所有出口都带上同一条重排路线与补人键。
+     *
+     * <p>集中一处避免「光标帧忘了带路线」把前端已经画出来的第二行冲掉。
+     *
+     * @param state 计划状态
+     * @param steps 步骤；状态更新帧为空
+     * @return 计划快照
+     */
+    private PlanView viewOf(PlanState state, List<PlanStep> steps) {
+        return new PlanView(plan.planId(), state, steps, plan, replannedRoute, addedKeys);
     }
 
     /**
@@ -447,7 +515,7 @@ public final class SchemeRoundPlanTracker {
         plan = plan.withCursor(new MaPlanCursor(stepIndex, member.key(), round,
                 MaPlanCursor.STATE_EXECUTING));
         // 先推计划光标：刷新时即使该步正文还没落库，也能看到「现在走到第几步」
-        emit(new PlanView(plan.planId(), PlanState.EXECUTING, List.of(), plan));
+        emit(viewOf(PlanState.EXECUTING, List.of()));
         emitStep(stepIndex, member, StepState.RUNNING, "");
     }
 
@@ -532,7 +600,7 @@ public final class SchemeRoundPlanTracker {
             plan = plan.withCursor(new MaPlanCursor(stepIndex, member.key(), plan.cursor().round(),
                     MaPlanCursor.STATE_EXECUTING));
         }
-        emit(new PlanView(plan.planId(), PlanState.EXECUTING, List.of(), plan));
+        emit(viewOf(PlanState.EXECUTING, List.of()));
     }
 
     /**
@@ -597,7 +665,7 @@ public final class SchemeRoundPlanTracker {
         String key = member == null ? plan.cursor().currentKey() : member.key();
         plan = plan.withCursor(new MaPlanCursor(stepIndex, key, plan.cursor().round(),
                 MaPlanCursor.STATE_CANCELLED));
-        emit(new PlanView(plan.planId(), PlanState.CANCELLED, List.of(), plan));
+        emit(viewOf(PlanState.CANCELLED, List.of()));
         log.info("方案本轮计划已被用户中断 planId={} step={}", plan.planId(), stepIndex);
     }
 
@@ -617,6 +685,18 @@ public final class SchemeRoundPlanTracker {
      */
     public synchronized MaRoundPlan plan() {
         return plan;
+    }
+
+    /**
+     * 重排后的路线（展示顺序）；动态补人提议 / 确认时写入。
+     *
+     * <p>只读：回修时用它找到「被展示在交付者与闸门之间」的写文件成员；执行派工仍只认
+     * {@link MaRoundPlan#members()} 与依赖。没有补人时为空列表。
+     *
+     * @return 展示顺序的成员；没有补人时为空
+     */
+    public synchronized List<MaPlanMember> replannedRoute() {
+        return replannedRoute;
     }
 
     /**
@@ -671,9 +751,39 @@ public final class SchemeRoundPlanTracker {
 
     /**
      * @return 本轮所有闸门的已回修轮次快照；停等续跑时据此恢复上限计数
+     *
+     * <p>到顶卡「再判一次」标记也并进同一份 map（键带 {@link #CAP_RECHECK_PREFIX}），
+     * 保证停等快照能把它一起落库，续跑后不会重新弹回已经用过的到顶卡。
      */
     public synchronized Map<String, Integer> reworkCounts() {
-        return Map.copyOf(reworkRounds);
+        Map<String, Integer> counts = new HashMap<>(reworkRounds);
+        for (String key : capRechecks) {
+            counts.put(CAP_RECHECK_PREFIX + key, 1);
+        }
+        return Map.copyOf(counts);
+    }
+
+    /**
+     * 记录用户在「回修到顶」卡上选了「让检查再判一次」。
+     *
+     * <p>只标记这一个闸门；到顶卡对同一闸门只会出现一次。标记与回修轮次一起落库，
+     * 续跑后再次不通过时按当前结论收束，不再出同一张卡。
+     *
+     * @param gateKey 闸门路由键
+     */
+    public synchronized void markCapRecheck(String gateKey) {
+        String key = gateKey == null ? "" : gateKey.trim();
+        if (!key.isEmpty()) {
+            capRechecks.add(key);
+        }
+    }
+
+    /**
+     * @param gateKey 闸门路由键
+     * @return true 表示该闸门的到顶卡已经用过「再判一次」，不能再弹同一张卡
+     */
+    public synchronized boolean capRechecked(String gateKey) {
+        return gateKey != null && capRechecks.contains(gateKey.trim());
     }
 
     /**
@@ -742,6 +852,14 @@ public final class SchemeRoundPlanTracker {
             if (key.isEmpty() || count <= 0) {
                 continue;
             }
+            // 到顶卡「再判一次」标记与回修轮次同表落库：恢复时拆回独立集合
+            if (key.startsWith(CAP_RECHECK_PREFIX)) {
+                String gateKey = key.substring(CAP_RECHECK_PREFIX.length()).trim();
+                if (!gateKey.isEmpty()) {
+                    capRechecks.add(gateKey);
+                }
+                continue;
+            }
             reworkRounds.put(key, count);
             // 复检与补课仍按同一轮展示；恢复计数后不会退回第 1 轮
             stepRounds.put(key, count + 1);
@@ -767,6 +885,7 @@ public final class SchemeRoundPlanTracker {
             return;
         }
         reworkRounds.remove(key);
+        capRechecks.remove(key);
         stepRounds.remove(key);
         MaPlanGate gate = gateOf(key);
         if (gate != null && !gate.reworkToKey().isEmpty()) {
@@ -871,7 +990,7 @@ public final class SchemeRoundPlanTracker {
         String key = member == null ? plan.cursor().currentKey() : member.key();
         plan = plan.withCursor(new MaPlanCursor(stepIndex, key, plan.cursor().round(), state));
         PlanState planState = MaPlanCursor.STATE_DONE.equals(state) ? PlanState.DONE : PlanState.FAILED;
-        emit(new PlanView(plan.planId(), planState, List.of(), plan));
+        emit(viewOf(planState, List.of()));
     }
 
     private void emitStep(int stepIndex, MaPlanMember member, StepState state, String text) {

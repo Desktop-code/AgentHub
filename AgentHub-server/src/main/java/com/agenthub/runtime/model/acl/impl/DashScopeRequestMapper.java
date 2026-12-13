@@ -59,6 +59,15 @@ final class DashScopeRequestMapper {
         if (request.getMaxTokens() != null) {
             parameters.put("max_tokens", request.getMaxTokens());
         }
+        // 思考开关：灵积原生把它放在 parameters 里（不是根上）；thinking_budget 只有拿到预算才带，
+        // 避免给不认识该参数的模型版本多塞一个字段。
+        if (request.wantsThinking()) {
+            parameters.put("enable_thinking", true);
+            Integer budget = request.thinkingBudget();
+            if (budget != null) {
+                parameters.put("thinking_budget", budget);
+            }
+        }
         // 原生接口把工具定义放在 parameters 内，不同于 OpenAI 的顶层 tools
         if (request.getTools() != null && !request.getTools().isEmpty()) {
             ArrayNode tools = parameters.putArray("tools");

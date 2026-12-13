@@ -44,6 +44,7 @@ import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.UserMessage;
 import io.agentscope.core.model.ExecutionConfig;
+import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.state.InMemoryAgentStateStore;
 import io.agentscope.core.tool.Toolkit;
@@ -87,6 +88,14 @@ public class ReActTrialExecutor {
     private final WorkbenchChoiceCollector choiceCollector;
     /** 用户点停止时打断本轮，并收掉还在操作页面的浏览器 */
     private final TurnInterrupt turnInterrupt;
+
+    /**
+     * 非机械交接（方案主判定 / 规划 / 收口综述 / 生成终答）的思考预算。
+     *
+     * <p>只为这类调用要求思考：它的结论是模型自己判的，用户看不到推理就容易误解。
+     * 机械交接（代码判断的固定文案）不请求思考，也不补假思考。
+     */
+    private static final int THINKING_BUDGET = 2048;
 
     /**
      * @param models         打开模型并按轮记账
@@ -548,8 +557,9 @@ public class ReActTrialExecutor {
      */
     public String evaluate(MeterScope scope, String prompt, String userText, EffectiveLimits limits,
                            TrialProgress progress) {
+        // 判定本身是方案主自己判的结论（非机械交接）：出站要求思考，模型给了才画，不给不补
         StreamedAnswer answer = oneShotStreamed(scope, "trial-ma-main-correction", prompt, userText, limits,
-                "方案主判定超时", "方案主判定失败", progress);
+                "方案主判定超时", "方案主判定失败", progress, true);
         return answer.text();
     }
 
@@ -572,6 +582,25 @@ public class ReActTrialExecutor {
     }
 
     /**
+     * 等待卡「这次选择是否已经带来所需内容」判定：单轮、不挂工具，正文是机器 JSON。
+     *
+     * <p>与 {@link #evaluateWaitStop} 同一条单轮出站能力，只换内部用途标记；
+     * 只用于用户点选已列选项后判断「现在就续跑」还是「等用户下一条消息补内容」。
+     * 失败 / 超时由调用方按「已带来内容」降级，不打断原有续跑。
+     *
+     * @param scope    方案模型 / 会话
+     * @param prompt   判定系统提示（含 JSON 契约）
+     * @param userText 当前问题 + 可选项 + 用户这次选择
+     * @param limits   本次判定上限（1 次 LLM、不挂工具）
+     * @return 模型原文；超时或失败时抛 {@link TrialFailure}
+     */
+    public String evaluateAnswerReady(MeterScope scope, String prompt, String userText, EffectiveLimits limits) {
+        StreamedAnswer answer = oneShotStreamed(scope, "trial-ma-answer-ready", prompt, userText, limits,
+                "回答内容判定超时", "回答内容判定失败", null);
+        return answer.text();
+    }
+
+    /**
      * 方案本轮计划的「模型综述」：平台汇总发出后的一次单轮补充，不挂工具、不流进对话。
      *
      * <p>与 {@link #evaluate} 同一条单轮出站能力，只换内部用途标记：正文是机器 JSON，
@@ -588,8 +617,9 @@ public class ReActTrialExecutor {
      */
     public StreamedAnswer evaluateRoundSummary(MeterScope scope, String prompt, String userText,
                                                EffectiveLimits limits) {
+        // 收口综述是方案主模型写的（非机械交接）：要求思考，随正文一起交回同一张收口卡
         return oneShotStreamed(scope, "trial-ma-round-summary", prompt, userText, limits,
-                "方案综述超时", "方案综述失败", null);
+                "方案综述超时", "方案综述失败", null, true);
     }
 
     /**
@@ -624,8 +654,9 @@ public class ReActTrialExecutor {
      */
     public StreamedAnswer summarizeStreamed(MeterScope scope, String prompt, String userText,
                                             EffectiveLimits limits, TrialProgress progress) {
+        // 终答由方案主模型写出（非机械交接）：要求思考，交给 relay 挂在「方案结论：X」那一条上
         return oneShotStreamed(scope, "trial-router-summarize", prompt, userText, limits,
-                "父模型汇总超时", "终答汇总失败", progress);
+                "父模型汇总超时", "终答汇总失败", progress, true);
     }
 
     /**
@@ -645,7 +676,11 @@ public class ReActTrialExecutor {
      */
     public String plan(MeterScope scope, String prompt, String userText, EffectiveLimits limits,
                        TrialProgress progress) {
-        return oneShot(scope, "trial-plan", prompt, userText, limits, "规划超时", "计划生成失败", progress);
+        /*
+         * 规划是模型自己排的（非机械交接）：方案主的开场计划 / 补人提议、成员自己的 P&E 计划
+         * 都要求这一轮能拿到思考。模型给了就经 progress 画出来；没给不补假文案。
+         */
+        return oneShot(scope, "trial-plan", prompt, userText, limits, "规划超时", "计划生成失败", progress, true);
     }
 
     /**
@@ -660,9 +695,21 @@ public class ReActTrialExecutor {
     private String oneShot(MeterScope scope, String agentName, String prompt, String userText,
                            EffectiveLimits limits, String timeoutLabel, String failLabel,
                            TrialProgress progress) {
+        return oneShot(scope, agentName, prompt, userText, limits, timeoutLabel, failLabel, progress, false);
+    }
+
+    /**
+     * 无工具、单轮 ReAct 调用，可要求模型返回思考；判路由、规划与没有增量出口时的汇总共用。
+     *
+     * @param think true 表示这类调用属于非机械交接（结论由模型自己判），出站要带思考开关；
+     *              模型没给思考时仍然什么都不补，不编造
+     */
+    private String oneShot(MeterScope scope, String agentName, String prompt, String userText,
+                           EffectiveLimits limits, String timeoutLabel, String failLabel,
+                           TrialProgress progress, boolean think) {
         EffectiveLimits effective = limits != null ? limits : limitResolver.resolve(null);
         RunBudget budget = new RunBudget(effective);
-        Model model = new LimitingModel(models.open(scope), budget);
+        Model model = new LimitingModel(models.open(scope, think), budget);
         Duration timeout = Duration.ofMillis(Math.min(
                 Math.max(effective.llmTimeoutMs(), 1000L),
                 Math.max(effective.timeoutMs(), 1000L)));
@@ -675,6 +722,7 @@ public class ReActTrialExecutor {
                 .toolkit(new Toolkit())
                 .maxIters(1)
                 .modelExecutionConfig(execution)
+                .generateOptions(think ? thinkingOptions() : null)
                 .build()) {
             Msg reply = agent.call(userText, RuntimeContext.builder().sessionId("trial-route").build())
                     .block(timeout);
@@ -736,9 +784,23 @@ public class ReActTrialExecutor {
     private StreamedAnswer oneShotStreamed(MeterScope scope, String agentName, String prompt, String userText,
                                           EffectiveLimits limits, String timeoutLabel, String failLabel,
                                           TrialProgress progress) {
+        return oneShotStreamed(scope, agentName, prompt, userText, limits, timeoutLabel, failLabel, progress, false);
+    }
+
+    /**
+     * 单轮流式调用，可要求模型返回思考。
+     *
+     * <p>开关只表达「这次要思考」：OpenAI 兼容族翻成 {@code enable_thinking}，灵积原生走
+     * parameters，Messages 走 thinking 块，翻译都在 ACL 的 impl 内，这里不出现厂商字段。
+     *
+     * @param think true 表示本次调用属于非机械交接，出站要带思考开关
+     */
+    private StreamedAnswer oneShotStreamed(MeterScope scope, String agentName, String prompt, String userText,
+                                          EffectiveLimits limits, String timeoutLabel, String failLabel,
+                                          TrialProgress progress, boolean think) {
         EffectiveLimits effective = limits != null ? limits : limitResolver.resolve(null);
         RunBudget budget = new RunBudget(effective);
-        Model model = new LimitingModel(models.open(scope), budget);
+        Model model = new LimitingModel(models.open(scope, think), budget);
         Duration timeout = Duration.ofMillis(Math.min(
                 Math.max(effective.llmTimeoutMs(), 1000L),
                 Math.max(effective.timeoutMs(), 1000L)));
@@ -752,6 +814,7 @@ public class ReActTrialExecutor {
                 .maxIters(1)
                 .hook(boundSession == null ? cancelHook(0) : cancelHook(boundSession))
                 .modelExecutionConfig(execution)
+                .generateOptions(think ? thinkingOptions() : null)
                 .build()) {
             TrialEventCollector collector = new TrialEventCollector(progress, budget);
             List<AgentEvent> events = agent
@@ -800,6 +863,17 @@ public class ReActTrialExecutor {
                 turnInterrupt.clear(boundSession);
             }
         }
+    }
+
+    /**
+     * 非机械交接的单轮生成参数：只要思考，不改其它采样口径。
+     *
+     * <p>传 null 表示沿用引擎与模型的默认值（与改前逐字一致）。
+     *
+     * @return 带思考预算的生成参数
+     */
+    private static GenerateOptions thinkingOptions() {
+        return GenerateOptions.builder().thinkingBudget(THINKING_BUDGET).build();
     }
 
     /**

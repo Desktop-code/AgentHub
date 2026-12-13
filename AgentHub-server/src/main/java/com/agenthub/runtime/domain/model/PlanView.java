@@ -15,20 +15,36 @@ import java.util.List;
  * <p>{@link #maPlan} 只在业务方案的本轮计划里非空：它是「方案主给一组子 Agent 排人」
  * 的完整模型（成员 / 闸门 / join / 光标），单 Agent 的 PLAN_AND_EXECUTE 仍只填前三列。
  *
- * @param planId 本次计划标识；由规划步骤生成，同一轮内稳定
- * @param state  计划所处阶段
- * @param steps  按 seq 升序的步骤；状态更新事件里为空表示「沿用已有步骤」
- * @param maPlan 业务方案本轮计划；单 Agent 计划为空
+ * <p>{@link #replannedRoute} 与 {@link #addedKeys} 只服务动态补人的展示：
+ * 前者是「重排后的路线」（成员顺序按展示重排，执行仍只看 dependsOn），
+ * 后者标出本次补进来的成员。第一轮规划条只读计划成员减去这些键，补上的人不画进那一条；
+ * 两个字段都留空时（未补人 / 旧事件）形状与改前完全一致。
+ *
+ * @param planId          本次计划标识；由规划步骤生成，同一轮内稳定
+ * @param state           计划所处阶段
+ * @param steps           按 seq 升序的步骤；状态更新事件里为空表示「沿用已有步骤」
+ * @param maPlan          业务方案本轮计划；单 Agent 计划为空
+ * @param replannedRoute  重排后的路线（完整成员，展示顺序）；空表示与计划原顺序一致
+ * @param addedKeys       动态补上的成员路由键；空表示这一版没有补人
  */
-public record PlanView(String planId, PlanState state, List<PlanStep> steps, MaRoundPlan maPlan) {
+public record PlanView(String planId, PlanState state, List<PlanStep> steps, MaRoundPlan maPlan,
+                       List<MaPlanMember> replannedRoute, List<String> addedKeys) {
 
-    /** 单 Agent 计划 / 旧事件兼容构造：没有方案级本轮计划。 */
+    /** 单 Agent 计划 / 旧事件兼容构造：没有方案级本轮计划，也没有补人路线。 */
     public PlanView(String planId, PlanState state, List<PlanStep> steps) {
-        this(planId, state, steps, null);
+        this(planId, state, steps, null, List.of(), List.of());
     }
 
+    /** 方案本轮计划兼容构造：没有动态补人路线时按计划原顺序展示。 */
+    public PlanView(String planId, PlanState state, List<PlanStep> steps, MaRoundPlan maPlan) {
+        this(planId, state, steps, maPlan, List.of(), List.of());
+    }
+
+    /** 防御性归一：容器不可变；缺省路线 / 补人键按空处理，旧事件形状不变。 */
     public PlanView {
         steps = steps == null ? List.of() : List.copyOf(steps);
+        replannedRoute = replannedRoute == null ? List.of() : List.copyOf(replannedRoute);
+        addedKeys = addedKeys == null ? List.of() : List.copyOf(addedKeys);
     }
 
     /**
@@ -36,7 +52,7 @@ public record PlanView(String planId, PlanState state, List<PlanStep> steps, MaR
      * @return 同一 planId、同一步骤换状态后的视图
      */
     public PlanView withState(PlanState state) {
-        return new PlanView(planId, state, steps, maPlan);
+        return new PlanView(planId, state, steps, maPlan, replannedRoute, addedKeys);
     }
 
     /**
@@ -44,7 +60,7 @@ public record PlanView(String planId, PlanState state, List<PlanStep> steps, MaR
      * @return 只带状态的视图，供「批准 / 执行完 / 失败 / 取消」这类状态更新使用
      */
     public PlanView stateOnly(PlanState state) {
-        return new PlanView(planId, state, List.of(), maPlan);
+        return new PlanView(planId, state, List.of(), maPlan, replannedRoute, addedKeys);
     }
 
     /**

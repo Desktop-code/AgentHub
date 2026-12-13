@@ -200,6 +200,51 @@ class MaPauseJsonTest {
     }
 
     /**
+     * 待确认补人提议随决策块落库：重排路线与补人键刷新后仍能画出第二行规划条。
+     */
+    @Test
+    void pendingAddRoundTripKeepsReplannedRoute() {
+        java.util.List<com.agenthub.runtime.domain.model.MaPlanMember> members = java.util.List.of(
+                new com.agenthub.runtime.domain.model.MaPlanMember(
+                        "design", "游戏玩法设计", com.agenthub.runtime.domain.model.MaPlanMember.ROLE_WORK),
+                new com.agenthub.runtime.domain.model.MaPlanMember(
+                        "implement", "游戏实现", com.agenthub.runtime.domain.model.MaPlanMember.ROLE_WORK),
+                new com.agenthub.runtime.domain.model.MaPlanMember(
+                        "check", "游戏体验检查", com.agenthub.runtime.domain.model.MaPlanMember.ROLE_GATE));
+        com.agenthub.runtime.domain.model.MaDynamicAddPending pending =
+                new com.agenthub.runtime.domain.model.MaDynamicAddPending(
+                        "GATE_REWORK_EXHAUSTED", 2, members, java.util.List.of(),
+                        java.util.List.of("implement"), members, null);
+
+        var back = json.readDecisionBlock(json.writeDecisionBlock("", pending)).pending();
+
+        assertThat(back).isNotNull();
+        assertThat(back.replannedRoute()).extracting(
+                com.agenthub.runtime.domain.model.MaPlanMember::key)
+                .containsExactly("design", "implement", "check");
+        assertThat(back.addedKeys()).containsExactly("implement");
+    }
+
+    /**
+     * 老等待信封没有重排路线字段：读回空路线，确认后按计划原顺序展示，不能整份提议丢失。
+     */
+    @Test
+    void oldPendingEnvelopeWithoutRouteStaysCompatible() {
+        String raw = """
+                {"maDecisionBlock":"","maPendingAdd":{"trigger":"GATE_REWORK_EXHAUSTED","version":2,
+                "members":[{"key":"design","title":"游戏玩法设计","role":"WORK"},
+                {"key":"implement","title":"游戏实现","role":"WORK"}],
+                "gates":[],"addedKeys":["implement"],"originalChoice":null}}
+                """;
+
+        var back = json.readDecisionBlock(raw).pending();
+
+        assertThat(back).isNotNull();
+        assertThat(back.replannedRoute()).isEmpty();
+        assertThat(back.addedKeys()).containsExactly("implement");
+    }
+
+    /**
      * 造一位最小成员。
      *
      * @param routeKey 路由键
