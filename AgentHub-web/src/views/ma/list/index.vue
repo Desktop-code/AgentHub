@@ -480,7 +480,12 @@
           >
             <span class="field-hint block-hint">对话入口沿用已保存的运行参数；灰项由平台固定。</span>
           </el-tooltip>
-          <el-form-item v-if="!isSerialMode">
+          <!--
+            入口以外开跑一律由方案主排本轮计划，并行或串行由计划里的依赖决定，
+            这一项不再有可配语义，整行不展示；不再看库里旧模板是串行还是并行。
+            行隐藏不清值：maContextPolicy 仍随详情回填、随保存原样提交。入口仍显示。
+          -->
+          <el-form-item v-if="!roundPlanHidesContextPolicy">
             <template #label>
               <span class="label-with-tip">
                 上下文策略
@@ -816,6 +821,15 @@ const isSerialMode = computed(
  * 入口仍显示。隐藏只影响展示，不改写 answerMode 的已存值。
  */
 const roundPlanHidesAnswerMode = computed(() => !isEntryScheme.value)
+
+/**
+ * 上下文策略是否整行隐藏。
+ *
+ * <p>与终答模式同口径：入口以外开跑一律由方案主排本轮计划，并行或串行看计划里的依赖，
+ * 这一项不再有可配语义。不再按库里旧模板是否串行判断，旧值 ROUTER_PARALLEL 也照样隐藏。
+ * 只影响展示，不改写 maContextPolicy 的已存值；入口仍显示。
+ */
+const roundPlanHidesContextPolicy = computed(() => !isEntryScheme.value)
 
 /** 方案整次超时的平台默认与硬顶；数字来自 bounds 接口，页面不写死毫秒 */
 const runTimeoutBound = ref<MaRunTimeoutBound | null>(null)

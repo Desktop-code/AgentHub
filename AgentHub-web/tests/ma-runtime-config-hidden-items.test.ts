@@ -4,7 +4,7 @@
  * <p>锁定口径：
  * <ol>
  *   <li>入口以外一律由方案主生成本轮计划，终答模式整行不展示；入口仍展示；</li>
- *   <li>上下文策略已锁定（路由后串行）时整行不展示，不再给一个灰控件；</li>
+ *   <li>上下文策略同口径：入口以外整行不展示，不再按库里旧模板是否串行判断；入口仍展示；</li>
  *   <li>「投票选优」不再作为可选项，但旧方案已存的值不改写、运行时照旧；</li>
  *   <li>隐藏只影响展示，不得清空已保存字段，也不得改其它开关的展示条件；</li>
  *   <li>页面上不再有「生成本轮计划」开关，也不再有依赖该开关显隐的行。</li>
@@ -44,18 +44,25 @@ test('终答模式只在入口以外隐藏：非入口方案一律由方案主�
   )
 })
 
-test('上下文策略锁定后整行不展示，不再留一个灰掉的下拉', () => {
+test('上下文策略在入口以外整行不展示，不再按库里旧模板判断', () => {
   const page = readSrc('src/views/ma/list/index.vue')
   const selectAt = page.indexOf('v-model="form.config.maContextPolicy"')
-  assert.ok(selectAt > 0)
+  assert.ok(selectAt > 0, '上下文策略这一项仍应保留在页面上')
   const rowStart = page.lastIndexOf('<el-form-item', selectAt)
   const rowEnd = page.indexOf('</el-form-item>', selectAt)
   const row = page.slice(rowStart, rowEnd)
-  assert.match(row.slice(0, 80), /<el-form-item v-if="!isSerialMode">/,
-    '路由后串行锁定策略时整行隐藏')
-  // 隐藏行内不再保留 :disabled 的锁定下拉与「继承前置结果（锁定）」选项
-  assert.doesNotMatch(row, /:disabled="isSerialMode"/, '锁定的灰下拉应随整行一起收掉')
-  assert.doesNotMatch(row, /继承前置结果（锁定）/, '锁定文案不再出现在隐藏行里')
+  // 与终答模式同口径：只看是不是入口，不看旧模板串行/并行
+  assert.match(row.slice(0, 90), /<el-form-item v-if="!roundPlanHidesContextPolicy">/,
+    '入口以外整行隐藏，不再按旧模板是否串行显隐')
+  assert.doesNotMatch(row, /isSerialMode/, '隐藏条件不再引用旧串行模板')
+  assert.match(
+    page,
+    /roundPlanHidesContextPolicy = computed\(\(\) => !isEntryScheme\.value\)/,
+    '隐藏条件＝非入口方案'
+  )
+  // 隐藏只影响展示：已存值仍随详情回填、随保存提交
+  assert.match(page, /maContextPolicy: state\.config\.maContextPolicy/,
+    'maContextPolicy 仍进脏检查，隐藏期间的已存值不会丢')
 })
 
 test('投票选优不再作为选项出现，但已存值不被改写', () => {
