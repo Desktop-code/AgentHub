@@ -86,20 +86,23 @@ class RouterThenSequenceRoundPlanScopeTest {
     }
 
     /**
-     * 开关关闭：不生成计划，也不应出现停等。
+     * 库里的「生成本轮计划」关着也照排：入口以外的业务方案不再读这个开关。
+     *
+     * <p>旧口径是「开关关就不排计划、按判路由组名单」，现在入口以外一律由方案主排人，
+     * 开关只作为库内残留标记，不影响是否生成计划。
      */
     @Test
-    void roundPlanSwitchOffRejected() {
-        assertFalse(RouterThenSequenceTopology.planAllowedAtDepth(
-                spec(false, false), runtime(true), 0, false, false));
+    void roundPlanSwitchOffStillPlans() {
+        assertTrue(RouterThenSequenceTopology.planAllowedAtDepth(
+                spec(false, false), runtime(false), 0, false, false));
     }
 
     /**
-     * 非「路由后串行」模板不生成计划。
+     * 非「路由后串行」模板同样由方案主排人：不再按协作模式决定是否排计划。
      */
     @Test
-    void nonSerialTemplateRejected() {
-        assertFalse(RouterThenSequenceTopology.planAllowedAtDepth(
+    void nonSerialTemplateStillPlans() {
+        assertTrue(RouterThenSequenceTopology.planAllowedAtDepth(
                 spec(false, true, AgentRuntimeConfig.TEMPLATE_ROUTER_PARALLEL), runtime(true), 0, false, false));
     }
 

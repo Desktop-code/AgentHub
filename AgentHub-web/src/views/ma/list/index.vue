@@ -167,23 +167,82 @@
       <TablePager v-model:current="query.current" v-model:size="query.size" :total="total" @change="loadRows" />
     </section>
 
-    <!-- 编辑抽屉：方案 + 配置 + 候选一次提交；不复制执行器逻辑 -->
-    <el-drawer
-      v-model="drawerVisible"
-      :title="isEntryScheme ? (form.name.trim() || MA_ENTRY_ROUTER_NAME) : (form.id ? (canEdit ? '编辑方案' : '查看方案') : '新建方案')"
-      size="920px"
-      destroy-on-close
-      class="ma-drawer"
+    <!--
+      方案编辑悬浮框：新建和修改共用这一张。外形参照工作流调试悬浮框（上右下留空、无大标题、右上角 X），
+      不搬调试页的输入和记录。点外面不关，避免没保存的内容被收掉。
+    -->
+    <Teleport to="body">
+    <aside
+      v-if="drawerVisible"
+      class="ma-float"
+      role="dialog"
+      aria-modal="false"
+      aria-label="方案编辑"
     >
+      <header class="ma-float__head">
+        <div class="ma-float__tabs" role="tablist" aria-label="方案编辑">
+          <button
+            type="button"
+            class="ma-float__tab"
+            :class="{ 'is-active': drawerTab === 'basic' }"
+            role="tab"
+            :aria-selected="drawerTab === 'basic'"
+            @click="drawerTab = 'basic'"
+          >
+            基础信息
+          </button>
+          <el-tooltip
+            :disabled="routesByJudge"
+            placement="bottom"
+            :content="`当前模板「${maTemplateLabel(form.template)}」不判路由，没有 Router 模型可配`"
+          >
+            <span class="ma-float__tab-wrap">
+              <button
+                type="button"
+                class="ma-float__tab"
+                :class="{ 'is-active': drawerTab === 'model' }"
+                role="tab"
+                :aria-selected="drawerTab === 'model'"
+                :disabled="!routesByJudge"
+                @click="drawerTab = 'model'"
+              >
+                模型配置
+              </button>
+            </span>
+          </el-tooltip>
+          <button
+            type="button"
+            class="ma-float__tab"
+            :class="{ 'is-active': drawerTab === 'canvas' }"
+            role="tab"
+            :aria-selected="drawerTab === 'canvas'"
+            @click="drawerTab = 'canvas'"
+          >
+            路由池
+          </button>
+          <button
+            type="button"
+            class="ma-float__tab"
+            :class="{ 'is-active': drawerTab === 'runtime' }"
+            role="tab"
+            :aria-selected="drawerTab === 'runtime'"
+            @click="drawerTab = 'runtime'"
+          >
+            运行配置
+          </button>
+        </div>
+        <button type="button" class="ma-float__close" aria-label="关闭" @click="closeEditor">
+          <el-icon><Close /></el-icon>
+        </button>
+      </header>
+      <div class="ma-float__body">
       <el-form ref="formRef" :model="form" :rules="formRules" :disabled="!canEdit" label-width="132px" class="ma-form">
         <!--
-          统一编辑壳：对话路由（对话入口）与普通方案共用这四个 Tab，不按类型分两套页面。
+          统一编辑壳：对话路由（对话入口）与普通方案共用这四个页签，不按类型分两套页面。
           差别只在字段可写性：入口的编码 / 备注 / 类型只读、名称可改、不出现绑根；
-          运行配置里与总分流无关的项只读。模型与路由池两边完全一致。
+          入口仍保留协作模式。入口以外不再选协作模式，并行或串行由方案主写进本轮计划。
         -->
-        <el-tabs :key="form.id ?? 'new'" v-model="drawerTab" class="ma-tabs">
-          <!-- Tab 1：基础信息。标题加粗 + 顶部实线，和下方区块拉开层次 -->
-          <el-tab-pane label="基础信息" name="basic">
+          <div v-show="drawerTab === 'basic'">
         <el-alert
           v-if="isEntryScheme"
           type="info"
@@ -231,7 +290,7 @@
               </el-form-item>
             </el-col>
           </el-row>
-          <el-row :gutter="24">
+          <el-row v-if="isEntryScheme" :gutter="24">
             <el-col :span="24">
               <el-form-item prop="template">
                 <!-- 模板口径收进问号悬浮：与 Agent 管理里「运行模式」一致，说明不占版面 -->
@@ -302,25 +361,13 @@
             />
           </el-form-item>
         </section>
-          </el-tab-pane>
+          </div>
 
           <!--
-            Tab 2：模型配置只服务「会判路由」的模板（入口 / 路由并行 / 路由后串行）。
-            固定 / 评审 / 竞争模板不调判路由模型，Tab 直接卡住不可点，避免露出空配置。
+            模型配置只服务「会判路由」的模板（入口 / 仍会用方案主模型的业务方案）。
+            不会判路由时页签不可点，避免露出空配置。
           -->
-          <el-tab-pane name="model" :disabled="!routesByJudge">
-            <template #label>
-              <span class="label-with-tip">
-                模型配置
-                <el-tooltip
-                  v-if="!routesByJudge"
-                  placement="top"
-                  :content="`当前模板「${maTemplateLabel(form.template)}」不判路由，没有 Router 模型可配`"
-                >
-                  <el-icon class="tip-icon"><QuestionFilled /></el-icon>
-                </el-tooltip>
-              </span>
-            </template>
+          <div v-show="drawerTab === 'model'">
             <!-- 判路由模型与 ROUTER 提示词：与对话路由共用同一个组件，没有第二套协议 -->
             <MaJudgePromptPanel
               v-if="routesByJudge"
@@ -396,13 +443,13 @@
                 子 Agent 各自的模型与提示词请到「Agent 管理」对应专家里配置。
               </p>
             </section>
-          </el-tab-pane>
+          </div>
 
         <!--
-          Tab 3：路由池列表。入口和普通方案都能加 Agent / 方案 / 工作流。
+          路由池列表。入口和普通方案都能加 Agent / 方案 / 工作流。
           简介只读；执行顺序只在路由后串行可改。
         -->
-        <el-tab-pane label="路由池" name="canvas">
+        <div v-show="drawerTab === 'canvas'">
           <MaRoutePoolPanel
             :candidates="form.candidates"
             :is-entry="isEntryScheme"
@@ -419,11 +466,10 @@
             :on-candidate-ma-change="onCandidateMaChange"
             :on-candidate-workflow-change="onCandidateWorkflowChange"
           />
-        </el-tab-pane>
+        </div>
 
-        <!-- Tab 4：运行配置。入口与普通方案共用一个 Tab；入口只把与总分流无关的项置灰 -->
-        <el-tab-pane label="运行配置" name="runtime">
-        <!-- 编排参数。字段一行一个，长标签不会因两列并排被挤到换行 -->
+        <!-- 运行配置。入口与普通方案共用；入口只把与总分流无关的项置灰。只改分组，不搬单 Agent 的 LLM / 工具限制。 -->
+        <div v-show="drawerTab === 'runtime'">
         <section class="form-block form-block--first">
           <h3 class="form-block__title">编排参数</h3>
           <!-- 入口只给一句短说明：这些参数与总分流无关，避免用户在灰控件上反复试 -->
@@ -434,10 +480,6 @@
           >
             <span class="field-hint block-hint">对话入口沿用已保存的运行参数；灰项由平台固定。</span>
           </el-tooltip>
-          <!--
-            字段一行一个：Label 里带问号图标后，两列并排会把长标签挤到换行，
-            纵向排列也更好按「策略 → 输出 → 规模 → 开关 → 模板专属」顺序读。
-          -->
           <el-form-item v-if="!isSerialMode">
             <template #label>
               <span class="label-with-tip">
@@ -457,8 +499,8 @@
             </el-select>
           </el-form-item>
           <!--
-            终答模式只对本轮不生成计划的方案有意义：本轮计划打开后由计划收口，这一行不再展示。
-            行隐藏不清值——answerMode 仍随详情回填、随保存原样提交，关掉计划开关就恢复原选择。
+            入口以外开跑一律生成本轮计划，终答由计划收口，这一行不再展示。
+            行隐藏不清值：answerMode 仍随详情回填、随保存原样提交。入口仍显示。
           -->
           <el-form-item v-if="!roundPlanHidesAnswerMode">
             <template #label>
@@ -511,6 +553,9 @@
               <el-checkbox label="PLAN_AND_EXECUTE">计划执行</el-checkbox>
             </el-checkbox-group>
           </el-form-item>
+        </section>
+        <section class="form-block">
+          <h3 class="form-block__title">意图</h3>
           <el-form-item>
             <template #label>
               <span class="label-with-tip">
@@ -534,31 +579,14 @@
             </template>
             <el-switch v-model="form.config.maAllowParentHistoryWhenSingle" />
           </el-form-item>
-          <!--
-            本轮计划只对业务方案的「路由后串行」生效：入口由平台固定口径，其它模板不生成计划，
-            故不在这里放一个点了却无效的开关。
-          -->
-          <el-form-item v-if="isSerialMode && !isEntryScheme">
-            <template #label>
-              <span class="label-with-tip">
-                生成本轮计划
-                <el-tooltip
-                  placement="top"
-                  content="打开后开跑先锁定成员与顺序、生成计划卡并落库，再按计划派出子 Agent；刷新后可看到执行光标。"
-                >
-                  <el-icon class="tip-icon"><QuestionFilled /></el-icon>
-                </el-tooltip>
-              </span>
-            </template>
-            <el-switch v-model="form.config.maRoundPlanEnabled" />
-            <span class="field-hint block-hint">默认关闭；旧方案保持现有分发行为。</span>
-          </el-form-item>
-          <!--
-            主及时纠错依赖本轮计划的名单与光标：只有生成本轮计划时才生效，
-            因此没有计划开关的模板不显示这个开关，避免「点开了却无效」。
-            它不依赖名单里是否存在检查 / 验收角色：没有闸门时同样可以打开并保存。
-          -->
-          <el-form-item v-if="isSerialMode && !isEntryScheme && form.config.maRoundPlanEnabled">
+        </section>
+        <!--
+          方案主：入口以外开跑一律生成本轮计划，这里不再放开关。
+          主及时纠错 / 动态加人 / 模型综述仍是计划上的补充，入口不排人所以不显示。
+        -->
+        <section v-if="!isEntryScheme" class="form-block">
+          <h3 class="form-block__title">方案主</h3>
+          <el-form-item v-if="!isEntryScheme">
             <template #label>
               <span class="label-with-tip">
                 主及时纠错
@@ -580,7 +608,7 @@
             开着时也只在闸门打回到顶 / 主纠错到顶这类「缺人走不下去」的落定点，
             由方案主从本方案已启用候选里补人，绝大多数轮次仍按开跑计划执行。
           -->
-          <el-form-item v-if="isSerialMode && !isEntryScheme && form.config.maRoundPlanEnabled">
+          <el-form-item v-if="!isEntryScheme">
             <template #label>
               <span class="label-with-tip">
                 动态加人
@@ -601,7 +629,7 @@
             模型综述同样依赖本轮计划成功收口：只有平台汇总真的会出时才显示，
             避免出现「点开了却永远没有可挂载的收口卡」。与主及时纠错、动态加人彼此独立。
           -->
-          <el-form-item v-if="isSerialMode && !isEntryScheme && form.config.maRoundPlanEnabled">
+          <el-form-item v-if="!isEntryScheme">
             <template #label>
               <span class="label-with-tip">
                 模型综述
@@ -619,8 +647,34 @@
             </span>
           </el-form-item>
         </section>
-        </el-tab-pane>
-        </el-tabs>
+        <section class="form-block">
+          <h3 class="form-block__title">运行时限</h3>
+          <el-form-item>
+            <template #label>
+              <span class="label-with-tip">
+                整次超时(ms)
+                <el-tooltip
+                  placement="top"
+                  content="留空跟平台默认。填了就用方案自己的整轮截止，不能超过平台硬顶。成员上场仍与本轮剩余时限取小。"
+                >
+                  <el-icon class="tip-icon"><QuestionFilled /></el-icon>
+                </el-tooltip>
+              </span>
+            </template>
+            <el-input-number
+              :model-value="form.config.maRunTimeoutMs ?? undefined"
+              :min="1000"
+              :max="runTimeoutMax"
+              :step="1000"
+              controls-position="right"
+              :placeholder="runTimeoutPlaceholder"
+              class="limit-input"
+              @change="onRunTimeoutChange"
+            />
+            <span class="field-hint block-hint">{{ runTimeoutHint }}</span>
+          </el-form-item>
+        </section>
+        </div>
       </el-form>
 
       <!--
@@ -646,15 +700,16 @@
         :can-edit="canEdit"
         @confirm="applyAvatar"
       />
+      </div>
 
-      <template #footer>
-        <!-- 无改动时取消/保存都禁用；有改动才可取消（还原基线）或保存 -->
-        <el-button :disabled="!formDirty" @click="cancelEdit">取消</el-button>
+      <footer class="ma-float__foot">
+        <el-button @click="closeEditor">取消</el-button>
         <el-button v-if="canEdit" type="primary" :loading="saving" :disabled="!formDirty" @click="submit">
           保存
         </el-button>
-      </template>
-    </el-drawer>
+      </footer>
+    </aside>
+    </Teleport>
   </div>
 </template>
 
@@ -677,7 +732,7 @@ defineOptions({ name: 'MaList' })
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox, type FormInstance, type FormRules } from 'element-plus'
-import { Plus, QuestionFilled, RefreshRight, Search } from '@element-plus/icons-vue'
+import { Close, Plus, QuestionFilled, RefreshRight, Search } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
 import TablePager from '@/components/TablePager.vue'
 import AgentAvatar from '@/components/agent/AgentAvatar.vue'
@@ -694,6 +749,7 @@ import {
   listMaAsrModels,
   listMaJudgeModels,
   listMaVisionModels,
+  getMaRunTimeoutBound,
   pageMaDefs,
   updateMaDef
 } from '@/api/ma'
@@ -711,6 +767,7 @@ import type {
   MaDefRow,
   MaDefSave,
   MaJudgeModelOption,
+  MaRunTimeoutBound,
   MaRuntimeConfig
 } from '@/types/ma'
 import {
@@ -755,13 +812,13 @@ const isSerialMode = computed(
 /**
  * 终答模式是否整行隐藏。
  *
- * <p>只看「真的会生成本轮计划」的情况：路由后串行、非入口、开关已打开。
- * 入口与其它模板即使库里误存了开关也不隐藏，避免把仍在生效的终答选择藏起来。
- * 隐藏只影响展示，不改写 answerMode 的已存值（关掉计划开关立即恢复原选择）。
+ * <p>入口以外开跑一律生成本轮计划，终答由计划收口，这一行不展示。
+ * 入口仍显示。隐藏只影响展示，不改写 answerMode 的已存值。
  */
-const roundPlanHidesAnswerMode = computed(
-  () => isSerialMode.value && !isEntryScheme.value && form.config.maRoundPlanEnabled === true
-)
+const roundPlanHidesAnswerMode = computed(() => !isEntryScheme.value)
+
+/** 方案整次超时的平台默认与硬顶；数字来自 bounds 接口，页面不写死毫秒 */
+const runTimeoutBound = ref<MaRunTimeoutBound | null>(null)
 /** 当前模板是否先判路由：决定是否显示「判路由模型 + ROUTER 提示词」区块 */
 const routesByJudge = computed(() => routesByJudgeTemplate(form.template))
 
@@ -898,8 +955,10 @@ function defaultConfig(): MaRuntimeConfig {
     maJudgePromptTemplateVersion: null,
     maJudgePromptOverride: {},
     maJudgePromptExtra: '',
-    // 本轮计划默认关闭：旧方案与未配置行行为不变
-    maRoundPlanEnabled: false,
+    // 入口以外不能关：新建默认打开。入口回填时仍用库里的值，执行侧不生成计划。
+    maRoundPlanEnabled: true,
+    // 空＝跟平台默认，不在这里填 600000
+    maRunTimeoutMs: null,
     // 主及时纠错默认关闭：关闭时交接不调模型，偏离仍由检查角色验收
     maTimelyCorrection: false,
     // 动态加人默认关闭：关闭时本轮计划锁名单，与现网逐字一致
@@ -1177,6 +1236,7 @@ function editableSnapshot(state: MaFormState = form) {
       maJudgePromptExtra: (state.config.maJudgePromptExtra || '').trim(),
       // 本轮计划开关进脏检查：只拨开关也算有改动
       maRoundPlanEnabled: state.config.maRoundPlanEnabled === true,
+      maRunTimeoutMs: state.config.maRunTimeoutMs ?? null,
       // 主及时纠错开关同样进脏检查
       maTimelyCorrection: state.config.maTimelyCorrection === true,
       // 动态加人开关同样进脏检查：只拨开关也算有改动
@@ -1210,29 +1270,53 @@ const formDirty = computed(() => {
 })
 
 /**
- * 取消：把基本信息、编排参数、候选池还原到打开抽屉时的数据，抽屉保持打开。
- * 仅在有改动时可点；还原后取消/保存再次禁用。
+ * 关掉方案编辑。只由右上角 X 和底部「取消」调用，点外面不关。
+ * 未保存的草稿随关闭丢掉，下次打开按服务端详情重填。
  */
-function cancelEdit() {
-  if (!formDirty.value || !formBaseline.value) return
-  const baseline = formBaseline.value
-  form.id = baseline.id
-  form.code = baseline.code
-  form.name = baseline.name
-  form.description = baseline.description
-  form.template = baseline.template
-  form.avatarConfig = baseline.avatarConfig ? { ...baseline.avatarConfig } : null
-  form.enabled = baseline.enabled
-  form.config = {
-    ...baseline.config,
-    maChildRunModesAllowed: [...(baseline.config.maChildRunModesAllowed || [])],
-    // 覆盖对象同样深拷贝，避免还原后再编辑把基线也改了
-    maJudgePromptOverride: { ...(baseline.config.maJudgePromptOverride || {}) }
+function closeEditor() {
+  drawerVisible.value = false
+}
+
+/**
+ * 整次超时占位与硬顶。bounds 还没回来时不写死毫秒，只提示跟平台默认。
+ */
+const runTimeoutPlaceholder = computed(() => {
+  const bound = runTimeoutBound.value
+  if (!bound) return '跟平台默认'
+  return `平台默认 ${bound.defaultValue}`
+})
+
+/** 输入上限跟平台硬顶；bounds 未到时不另设一个假顶 */
+const runTimeoutMax = computed(() => runTimeoutBound.value?.max)
+
+/**
+ * 运行时限旁的一句说明。默认和硬顶都来自 bounds。
+ */
+const runTimeoutHint = computed(() => {
+  const bound = runTimeoutBound.value
+  if (!bound) return '留空表示跟平台默认；填写后不能超过平台硬顶。'
+  return `留空表示跟平台默认（${bound.defaultValue}）。填写后用方案自己的值，不能超过平台硬顶 ${bound.max}。`
+})
+
+/**
+ * 清空整次超时写 null，避免 0 被当成方案自己的截止。
+ *
+ * @param value 输入框抛出的数字；清空时是空
+ */
+function onRunTimeoutChange(value: number | undefined) {
+  form.config.maRunTimeoutMs = value === undefined || value === null || Number.isNaN(value) ? null : value
+}
+
+/**
+ * 打开编辑前拉一次整次超时 bounds。失败不挡编辑，保存仍由后端按硬顶拒绝。
+ */
+async function loadRunTimeoutBound() {
+  try {
+    const { data } = await getMaRunTimeoutBound()
+    runTimeoutBound.value = data.data || null
+  } catch {
+    runTimeoutBound.value = null
   }
-  applyJudgePromptFromConfig(form.config)
-  form.candidates = baseline.candidates.map((item) => ({ ...item }))
-  // 清掉校验红字，避免还原后仍残留「必填」提示
-  void nextTick(() => formRef.value?.clearValidate())
 }
 
 const formRules: FormRules = {
@@ -1412,6 +1496,11 @@ function fillForm(detail: MaDefDetail) {
   form.enabled = detail.enabled
   form.config = { ...defaultConfig(), ...(detail.config || {}) }
   form.config.maTemplate = form.template
+  // 入口以外不能关本轮计划：回填时就写成开，避免库里的旧开关看起来还能关
+  if (!isEntryRouterTemplate(form.template)) {
+    form.config.maRoundPlanEnabled = true
+  }
+  form.config.maRunTimeoutMs = detail.config?.maRunTimeoutMs ?? null
   if (form.template === MA_LIST_TEMPLATE_ROUTER_THEN_SEQUENCE) {
     form.config.maContextPolicy = 'PRIOR_SUMMARY_ONLY'
   }
@@ -1680,7 +1769,28 @@ function normalizeConfig(): MaRuntimeConfig {
   const modes = new Set(config.maChildRunModesAllowed || [])
   modes.add('REACT')
   config.maChildRunModesAllowed = Array.from(modes)
+  config.maRunTimeoutMs = form.config.maRunTimeoutMs ?? null
+  // 入口以外保存也写成开，和页面上不再提供开关一致
+  if (!isEntryScheme.value) {
+    config.maRoundPlanEnabled = true
+  }
   return config
+}
+
+/**
+ * 整次超时：留空通过；填了必须落在 1000～平台硬顶。bounds 未到时只拦下限，超顶交给后端。
+ *
+ * @return 不合法时的中文原因；合法返回空
+ */
+function validateRunTimeout(): string | null {
+  const raw = form.config.maRunTimeoutMs
+  if (raw === null || raw === undefined) return null
+  const max = runTimeoutBound.value?.max
+  if (raw < 1000 || (max != null && raw > max)) {
+    const cap = max != null ? String(max) : '平台硬顶'
+    return `整次超时超出平台硬顶：允许 1000～${cap}`
+  }
+  return null
 }
 
 /**
@@ -1745,6 +1855,12 @@ async function submit() {
   if (!formRef.value) return
   const valid = await formRef.value.validate().catch(() => false)
   if (!valid) return
+  const timeoutError = validateRunTimeout()
+  if (timeoutError) {
+    drawerTab.value = 'runtime'
+    ElMessage.warning(timeoutError)
+    return
+  }
   // 三类候选都必须选到目标才算填完，否则保存会被后端拒绝（或静默丢行）
   if (form.candidates.some((item) => candidateTargetMissing(item))) {
     ElMessage.warning('候选池存在未选择目标的行，请先补齐或移除')
@@ -1864,6 +1980,7 @@ async function openFromQuery() {
 }
 
 onMounted(async () => {
+  void loadRunTimeoutBound()
   await loadRows()
   await openFromQuery()
 })
@@ -1952,17 +2069,7 @@ watch(
   margin: 0 8px;
 }
 
-/* 候选池相关样式已随表格迁到 MaRoutePoolPanel.vue（组件内 scoped 自持），
-   这里只留抽屉级与 Tab 级布局 */
-
-/* 抽屉里的 Tab：内容区顶部不再叠一层大留白 */
-.ma-tabs :deep(.el-tabs__header) {
-  margin: 0 0 12px;
-}
-
-.ma-tabs :deep(.el-tabs__content) {
-  padding-top: 4px;
-}
+/* 候选池相关样式已随表格迁到 MaRoutePoolPanel.vue（组件内 scoped 自持） */
 
 .empty-guide {
   padding: 18px 12px;
@@ -2073,16 +2180,111 @@ watch(
   font-weight: 600;
 }
 
-/* 抽屉加宽后左右留白同步加大，表格不贴边 */
-.ma-drawer :deep(.el-drawer__body) {
-  padding: 20px 24px 8px;
+/*
+ * 方案编辑悬浮框：贴右，上右下留空，不挡页签条。
+ * 宽度沿用原来抽屉的 920。没有遮罩，点外面不关。
+ */
+.ma-float {
+  position: fixed;
+  top: 52px;
+  right: 12px;
+  bottom: 12px;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  width: 920px;
+  max-width: calc(100vw - 24px);
+  overflow: hidden;
+  border: 1px solid rgb(15 23 42 / 8%);
+  border-radius: 10px;
+  background: var(--ah-surface, #fff);
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.12);
 }
 
-/* 窄屏兜底：size 是行内宽度，只能靠 !important 收回到视口内，避免右侧被裁掉 */
-@media (max-width: 1000px) {
-  .ma-drawer {
-    width: 94vw !important;
-  }
+.ma-float__head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--ah-border, #ebeef5);
+}
+
+.ma-float__tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+
+.ma-float__tab-wrap {
+  display: inline-flex;
+}
+
+.ma-float__tab {
+  padding: 4px 12px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ah-text-regular, #4b5563);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ma-float__tab:hover:not(:disabled) {
+  background: var(--ah-neutral-tint, #f3f4f6);
+}
+
+.ma-float__tab.is-active {
+  background: var(--ah-primary-tint, rgb(99 91 255 / 12%));
+  color: var(--ah-primary, #635bff);
+}
+
+.ma-float__tab:disabled {
+  color: var(--ah-text-faint, #9ca3af);
+  cursor: not-allowed;
+}
+
+.ma-float__close {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ah-text-faint, #9ca3af);
+  cursor: pointer;
+}
+
+.ma-float__close:hover {
+  background: var(--ah-neutral-tint, #f3f4f6);
+  color: var(--ah-text-regular, #4b5563);
+}
+
+.ma-float__body {
+  flex: 1;
+  min-height: 0;
+  padding: 16px 24px 8px;
+  overflow: auto;
+}
+
+.ma-float__foot {
+  display: flex;
+  flex: none;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 24px;
+  border-top: 1px solid var(--ah-border, #ebeef5);
+}
+
+.limit-input {
+  width: 220px;
 }
 
 /* Label 旁问号：与 Agent 管理里的字段提示图标同一套观感 */

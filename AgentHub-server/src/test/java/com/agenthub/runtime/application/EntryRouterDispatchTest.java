@@ -7,10 +7,17 @@ import com.agenthub.agent.domain.model.AgentStatus;
 import com.agenthub.agent.domain.model.MaCandidate;
 import com.agenthub.agent.domain.repository.AgentDefRepository;
 import com.agenthub.agent.domain.repository.AgentRouteRepository;
+import com.agenthub.runtime.application.router.Candidate;
+import com.agenthub.runtime.application.router.RouterTexts;
+import com.agenthub.runtime.application.router.SchemePlanCoordinator;
 import com.agenthub.runtime.domain.model.EffectiveLimits;
+import com.agenthub.runtime.domain.model.MaPlanMember;
 import com.agenthub.runtime.domain.model.MaRunSpec;
+import com.agenthub.runtime.domain.model.MemberConclusion;
+import com.agenthub.runtime.domain.model.MemberConclusionCapture;
 import com.agenthub.runtime.domain.model.TrialPlan;
 import com.agenthub.runtime.domain.model.TrialTurn;
+import com.agenthub.runtime.domain.service.MemberConclusionCaptureHolder;
 import com.agenthub.runtime.domain.service.RuntimeLimitResolver;
 import com.agenthub.runtime.infra.agentscope.ReActTrialExecutor;
 import org.junit.jupiter.api.AfterEach;
@@ -24,14 +31,19 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.nullable;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -54,6 +66,7 @@ class EntryRouterDispatchTest {
     private static final String SINGLE = "年假制度是怎么规定的";
 
     private ReActTrialExecutor react;
+    private SchemePlanCoordinator schemePlanCoordinator;
     private RouterTrialExecutor executor;
     private ThreadPoolTaskExecutor pool;
 
@@ -68,13 +81,16 @@ class EntryRouterDispatchTest {
         TrialBindingLoader loader = mock(TrialBindingLoader.class);
         TrialMemoryCoordinator memory = mock(TrialMemoryCoordinator.class);
         SystemPromptAssembler prompts = mock(SystemPromptAssembler.class);
+        schemePlanCoordinator = mock(SchemePlanCoordinator.class);
         pool = new ThreadPoolTaskExecutor();
         pool.setCorePoolSize(2);
         pool.setMaxPoolSize(2);
         pool.setQueueCapacity(8);
         pool.initialize();
+        // 入口以外的方案由方案主排人：窄测按真实装配注入规划器桩，缺它内层会明确失败
         executor = new RouterTrialExecutor(mock(AgentRouteRepository.class), agents, loader, react, prompts,
-                limitResolver, memory, mock(PlanTrialExecutor.class), new ChildPlanApprovalRegistry(), pool);
+                limitResolver, memory, mock(PlanTrialExecutor.class), new ChildPlanApprovalRegistry(), pool,
+                schemePlanCoordinator);
 
         when(limitResolver.resolve(nullable(AgentDef.class))).thenReturn(limits);
         when(memory.recallDurable(any(), any())).thenReturn(new TrialMemoryCoordinator.Augmented("", List.of()));
@@ -89,7 +105,15 @@ class EntryRouterDispatchTest {
         when(agents.findByIds(any())).thenReturn(List.of(
                 agent(POLICY_ID, "制度知识专家", "检索制度与知识"),
                 agent(REPORT_ID, "报告撰写专家", "起草正式报告")));
-        when(react.execute(any(), anyString(), anyLong(), anyLong(), any())).thenReturn(turn("子答"));
+        // 子执行同时交出结论：计划里的普通成员缺结论会停在这一位，窄测没有停等边界
+        when(react.execute(any(), anyString(), anyLong(), anyLong(), any())).thenAnswer(invocation -> {
+            sealMemberConclusion();
+            return turn("子答");
+        });
+        // 方案主桩：把本轮候选按方案顺序排成一份无依赖计划
+        when(schemePlanCoordinator.plan(any(), any(), any(), anyString(), anyString(), anyList(), anyLong(),
+                anyLong(), any(), any(), any(), anyInt()))
+                .thenAnswer(invocation -> planAll(invocation.getArgument(5), invocation.getArgument(3)));
         when(react.judge(any(), anyString(), anyString(), any())).thenAnswer(invocation -> {
             String prompt = invocation.getArgument(1);
             String user = invocation.getArgument(2);
@@ -109,18 +133,24 @@ class EntryRouterDispatchTest {
         pool.shutdown();
     }
 
-    /** 点名方案：模型就算只肯返回知识问答，入口摘要也必须是企业综合台，并且整句交给方案再分。 */
+    /**
+     * 点名方案：模型就算只肯返回知识问答，入口摘要也必须是企业综合台。
+     *
+     * <p>入口这一段（认出点名方案、整句交给它）不变；进入方案后不再判路由，
+     * 由内层方案主自己排本轮计划。因此这里锁「入口摘要只认方案」+「内层交给方案主」。
+     */
     @Test
     void namedSchemeIsNotStolenByKnowledgeExpert() {
         RouterTrialExecutor.RoutedTurn turn = executor.execute(parent(), entry(), NAMED, NAMED, 7L, 1L, null, null);
 
         assertTrue(turn.summary().contains("企业综合台"), turn.summary());
         assertFalse(turn.summary().contains("知识问答"), turn.summary());
-        CapturedJudge judge = captureJudge();
-        String joined = String.join("\n", judge.prompts);
-        assertTrue(joined.contains("制度知识专家"), joined);
-        assertTrue(joined.contains("报告撰写专家"), joined);
-        assertTrue(judge.users.stream().anyMatch(NAMED::equals), judge.users.toString());
+        // 内层方案由方案主排人：名单来自方案候选，内层这一次不再花判路由
+        ArgumentCaptor<MaRunSpec> planned = ArgumentCaptor.forClass(MaRunSpec.class);
+        verify(schemePlanCoordinator).plan(any(), planned.capture(), any(), anyString(), anyString(), anyList(),
+                anyLong(), anyLong(), any(), any(), any(), anyInt());
+        assertEquals(SCHEME_ID, planned.getValue().maId());
+        verify(react, never()).judge(any(), any(), anyString(), any());
     }
 
     /** 没点名，但制度与报告两项都在：同样交给综合台，不留下模型选中的知识问答。 */
@@ -152,19 +182,45 @@ class EntryRouterDispatchTest {
         assertTrue(prompt.contains("多项交付"), prompt);
     }
 
-    /** 普通方案即使问句带了方案名，也不走入口纠偏。这里没有入口模板，模型结果原样留下。 */
+    /** 普通方案即使问句带了方案名，也不走入口纠偏。入口以外的方案由方案主排人。 */
     @Test
     void ordinarySchemeDoesNotApplyEntryPreference() {
         MaRunSpec ordinary = new MaRunSpec(8L, "scene", "场景", "ROUTER_PARALLEL",
                 runtime("ROUTER_PARALLEL"), List.of(agentRow(KNOWLEDGE_ID, "knowledge", 1)),
                 null, 99L, false);
-        when(react.judge(any(), anyString(), anyString(), any()))
-                .thenReturn("[{\"route_key\":\"knowledge\",\"sub_query\":\"查一下\"}]");
 
         RouterTrialExecutor.RoutedTurn turn = executor.execute(parent(), ordinary, NAMED, NAMED, 7L, 5L, null, null);
 
+        // 名单由方案主给出：普通方案不再按入口点名纠偏，也不再调判路由
         assertTrue(turn.summary().contains("知识问答"), turn.summary());
-        verify(react, atLeastOnce()).judge(any(), anyString(), anyString(), any());
+        verify(react, never()).judge(any(), any(), anyString(), any());
+        verify(schemePlanCoordinator, times(1)).plan(any(), any(), any(), anyString(), anyString(),
+                anyList(), anyLong(), anyLong(), any(), any(), any(), anyInt());
+    }
+
+    /**
+     * 方案主桩：把本轮候选按方案顺序排成一份无依赖计划。
+     *
+     * @param candidates 本轮候选
+     * @param userText   用户原文（作为每位成员的任务）
+     * @return 合法计划结果
+     */
+    private static SchemePlanCoordinator.PlanOutcome planAll(List<Candidate> candidates, String userText) {
+        List<MaPlanMember> members = new ArrayList<>();
+        for (Candidate candidate : candidates) {
+            String key = candidate.route() == null ? "" : candidate.route().getRouteKey();
+            members.add(new MaPlanMember(key, RouterTexts.childLabel(candidate.agent()),
+                    MaPlanMember.ROLE_WORK, userText, List.of()));
+        }
+        return new SchemePlanCoordinator.PlanOutcome(members, Map.of(), "{}");
+    }
+
+    /** 计划里的普通成员缺结论会停在这一位；窄测没有停等边界，桩里直接交出结论。 */
+    private static void sealMemberConclusion() {
+        MemberConclusionCapture capture = MemberConclusionCaptureHolder.current();
+        if (capture != null) {
+            capture.accept(MemberConclusion.of("已按职责处理"));
+        }
     }
 
     private CapturedJudge captureJudge() {

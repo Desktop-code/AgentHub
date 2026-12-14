@@ -1,9 +1,9 @@
 /**
  * 方案配置页「动态加人」开关的展示与落值契约。所属域：runtime（前端配置页）。
  *
- * <p>锁三条口径：默认关、只在「路由后串行 + 非入口方案 + 本轮计划已打开」时露出、
- * 只拨开关也算有改动（进脏检查）。不得把它挂到「必须有检查角色 / 必须有闸门」上，
- * 也不得让入口方案（智能网关）露出补人开关。
+ * <p>锁三条口径：默认关、只在入口以外的方案露出、只拨开关也算有改动（进脏检查）。
+ * 不得把它挂到「必须有检查角色 / 必须有闸门」上，也不得让入口方案（智能网关）露出补人开关。
+ * 入口以外开跑一律生成本轮计划，因此不再要求串行模板或库里「生成本轮计划」开关为开。
  *
  * <p>运行（在 AgentHub-web 目录）：
  *   node --experimental-strip-types --test tests/ma-dynamic-add-config.test.ts
@@ -27,20 +27,21 @@ function readSrc(rel: string): string {
   return readFileSync(join(WEB_ROOT, rel), 'utf8')
 }
 
-test('动态加人开关只在串行 + 非入口 + 本轮计划已打开时露出', () => {
+test('动态加人开关在入口以外露出，不再依赖串行模板或本轮计划开关', () => {
   const page = readSrc('src/views/ma/list/index.vue')
   const switchAt = page.indexOf('v-model="form.config.maDynamicAdd"')
   assert.ok(switchAt > 0, '应能找到动态加人开关')
-  // 取开关前一段模板：v-if 与提示都应落在这一段里
-  const context = page.slice(Math.max(0, switchAt - 1600), switchAt + 160)
+  // 只取这条开关自己的 el-form-item：避免把上一行的 :disabled 也算进来
+  const context = page.slice(page.lastIndexOf('<el-form-item', switchAt), switchAt + 160)
 
   assert.match(
     context,
-    /v-if="isSerialMode && !isEntryScheme && form\.config\.maRoundPlanEnabled"/,
-    '显示条件：路由后串行、非入口方案、本轮计划已打开'
+    /<el-form-item v-if="!isEntryScheme">/,
+    '显示条件：入口以外的方案'
   )
-  // 入口方案不露出：补人只对本轮计划业务方案有意义
-  assert.match(context, /!isEntryScheme/)
+  // 入口以外一律生成本轮计划，所以不再按串行模板或旧开关显隐
+  assert.doesNotMatch(context, /isSerialMode|maRoundPlanEnabled/,
+    '不再依赖串行模板或「生成本轮计划」开关')
   // 不要求先有检查角色 / 闸门才能开关
   assert.doesNotMatch(context, /hasGate|gateCount|检查角色才|:disabled=/)
 })

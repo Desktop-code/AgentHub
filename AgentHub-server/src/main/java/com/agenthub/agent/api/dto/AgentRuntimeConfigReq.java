@@ -134,6 +134,11 @@ public class AgentRuntimeConfigReq {
     private Boolean maRoundPlanEnabled;
 
     /**
+     * 方案整次超时（毫秒）。空表示跟平台默认；有值由保存侧按平台硬顶拒绝，不在注解里写死上限。
+     */
+    private Long maRunTimeoutMs;
+
+    /**
      * 业务方案是否打开主及时纠错：默认关闭，旧方案与未配置行行为不变。
      * <p>关闭时交接不额外调模型；打开后仅在非闸门成员交卷、即将交给下一位时判断一次严重偏离。
      * 未带该字段的更新保留库内原值。

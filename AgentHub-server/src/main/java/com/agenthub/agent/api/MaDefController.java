@@ -7,6 +7,7 @@ import com.agenthub.agent.api.dto.MaDefPageReq;
 import com.agenthub.agent.api.dto.MaDefRowResp;
 import com.agenthub.agent.api.dto.MaDefSaveReq;
 import com.agenthub.agent.api.dto.MaJudgeModelOptionResp;
+import com.agenthub.agent.api.dto.RuntimeLimitsViewResp;
 import com.agenthub.agent.application.MaDefAppService;
 import com.agenthub.common.api.PageResult;
 import com.agenthub.common.api.Result;
@@ -80,6 +81,19 @@ public class MaDefController {
     @GetMapping("/by-root/{agentId:\\d+}")
     public Result<MaDefRowResp> getByRoot(@PathVariable Long agentId) {
         return Result.ok(service.getByRoot(agentId));
+    }
+
+    /**
+     * 方案运行配置里「整次超时」的平台默认与硬顶。
+     *
+     * <p>数字与 Agent 运行配置页同一份 bounds，页面不另写一套毫秒。
+     *
+     * @return 默认值与硬顶
+     */
+    @SaCheckPermission(MaPermissions.VIEW)
+    @GetMapping("/runtime-limits")
+    public Result<RuntimeLimitsViewResp.LimitBoundView> runtimeLimits() {
+        return Result.ok(service.runTimeoutBound());
     }
 
     /**

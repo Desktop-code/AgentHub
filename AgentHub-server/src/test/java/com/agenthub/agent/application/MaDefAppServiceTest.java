@@ -6,6 +6,7 @@ import com.agenthub.agent.api.dto.MaDefPageReq;
 import com.agenthub.agent.api.dto.MaDefRowResp;
 import com.agenthub.agent.api.dto.MaDefSaveReq;
 import com.agenthub.agent.domain.model.AgentDef;
+import com.agenthub.agent.domain.model.AgentPromptBinding;
 import com.agenthub.agent.domain.model.AgentRunMode;
 import com.agenthub.agent.domain.model.AgentStatus;
 import com.agenthub.agent.domain.model.AgentRuntimeConfig;
@@ -18,6 +19,8 @@ import com.agenthub.model.domain.repository.ModelInstanceRepository;
 import com.agenthub.agent.domain.service.MaTenantProvider;
 import com.agenthub.audit.domain.OperLogWriter;
 import com.agenthub.common.api.PageResult;
+import com.agenthub.agent.api.dto.AgentRuntimeConfigReq;
+import com.agenthub.common.config.RuntimeLimitsProperties;
 import com.agenthub.common.error.BizException;
 import com.agenthub.common.web.OperatorContext;
 import com.agenthub.workflow.domain.repository.WorkflowDefRepository;
@@ -72,9 +75,12 @@ class MaDefAppServiceTest {
         when(tenant.currentTenantId()).thenReturn(TENANT);
         OperatorContext operator = mock(OperatorContext.class);
         when(operator.requireUserId()).thenReturn(1L);
+        // 带 config 的保存会走提示词闸；本类不测提示词，空绑定即可穿过
+        AgentPromptAppService prompts = mock(AgentPromptAppService.class);
+        when(prompts.normalize(any(), any())).thenReturn(AgentPromptBinding.empty());
         service = new MaDefAppService(mas, agents, tenant, operator, mock(OperLogWriter.class),
                 mock(WorkflowDefRepository.class), mock(ModelInstanceRepository.class),
-                mock(AgentPromptAppService.class));
+                prompts, new RuntimeLimitsProperties());
 
         when(mas.findByTenantAndCode(eq(TENANT), any())).thenReturn(Optional.empty());
         when(mas.countEnabledCandidates(any())).thenReturn(Map.of());
@@ -523,6 +529,54 @@ class MaDefAppServiceTest {
         req.setEnabled(1);
         req.setCandidates(List.of());
         return req;
+    }
+
+    /**
+     * 入口以外保存把本轮计划写成开，整次超时在硬顶内原样落库。
+     */
+    @Test
+    void nonEntrySaveForcesRoundPlanAndStoresTimeout() {
+        MaDefSaveReq req = request(null, candidate(99L));
+        AgentRuntimeConfigReq config = new AgentRuntimeConfigReq();
+        config.setMaRoundPlanEnabled(false);
+        config.setMaRunTimeoutMs(600_000L);
+        req.setConfig(config);
+
+        service.create(req);
+
+        String json = stored.get().getConfigJson();
+        assertTrue(json.contains("\"maRoundPlanEnabled\":true"));
+        assertTrue(json.contains("\"maRunTimeoutMs\":600000"));
+    }
+
+    /**
+     * 整次超时留空：不写成平台默认毫秒，执行时才跟平台默认。
+     */
+    @Test
+    void blankSchemeRunTimeoutStaysUnset() {
+        MaDefSaveReq req = request(null, candidate(99L));
+        AgentRuntimeConfigReq config = new AgentRuntimeConfigReq();
+        req.setConfig(config);
+
+        service.create(req);
+
+        AgentRuntimeConfig parsed = AgentRuntimeConfig.parse(stored.get().getConfigJson(), "ROUTER");
+        assertNull(parsed.maRunTimeoutMsOrNull());
+        assertTrue(parsed.maRoundPlanOn());
+    }
+
+    /**
+     * 超过平台硬顶的整次超时不能保存。
+     */
+    @Test
+    void schemeRunTimeoutOverCapRejected() {
+        MaDefSaveReq req = request(null, candidate(99L));
+        AgentRuntimeConfigReq config = new AgentRuntimeConfigReq();
+        config.setMaRunTimeoutMs(1_200_001L);
+        req.setConfig(config);
+
+        BizException ex = assertThrows(BizException.class, () -> service.create(req));
+        assertTrue(ex.getMessage().contains("整次超时"));
     }
 
     /** 新建请求：默认路由并行 + 一条候选。 */

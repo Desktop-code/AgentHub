@@ -2,8 +2,8 @@
  * 方案配置页「主及时纠错」开关的展示契约。所属域：runtime（前端配置页）。
  *
  * <p>锁一条产品口径：主及时纠错是独立的方案级开关，不是检查 / 验收闸门。
- * 开关只看「路由后串行 + 非入口方案 + 本轮计划已打开」，不得改成
- * 「必须先有检查角色才显示 / 才允许保存」，也不得在无闸门时隐藏或禁用。
+ * 开关只看「入口以外的方案」，不得改成「必须先有检查角色才显示 / 才允许保存」，
+ * 也不得在无闸门时隐藏或禁用。入口以外一律生成本轮计划，因此不再要求串行模板或旧开关为开。
  *
  * <p>运行（在 AgentHub-web 目录）：
  *   node --experimental-strip-types --test tests/ma-timely-correction-config.test.ts
@@ -27,20 +27,21 @@ function readSrc(rel: string): string {
   return readFileSync(join(WEB_ROOT, rel), 'utf8')
 }
 
-test('主及时纠错开关只看串行 + 非入口 + 本轮计划，不要求名单里有检查角色', () => {
+test('主及时纠错开关在入口以外露出，不要求名单里有检查角色', () => {
   const page = readSrc('src/views/ma/list/index.vue')
   const switchAt = page.indexOf('v-model="form.config.maTimelyCorrection"')
   assert.ok(switchAt > 0, '应能找到主及时纠错开关')
-  // 取开关前一段模板：v-if 与提示都应落在这一段里
-  const context = page.slice(Math.max(0, switchAt - 1400), switchAt + 120)
+  // 只取这条开关自己的 el-form-item：避免把上一行的 :disabled 也算进来
+  const context = page.slice(page.lastIndexOf('<el-form-item', switchAt), switchAt + 120)
 
   assert.match(
     context,
-    /v-if="isSerialMode && !isEntryScheme && form\.config\.maRoundPlanEnabled"/,
-    '显示条件仍是：路由后串行、非入口方案、本轮计划已打开'
+    /<el-form-item v-if="!isEntryScheme">/,
+    '显示条件：入口以外的方案'
   )
-  // 入口方案不显示：这是原有口径，本刀不得改掉
-  assert.match(context, /!isEntryScheme/)
+  // 入口以外一律生成本轮计划，所以不再按串行模板或旧开关显隐
+  assert.doesNotMatch(context, /isSerialMode|maRoundPlanEnabled/,
+    '不再依赖串行模板或「生成本轮计划」开关')
   // 不得要求先有检查角色，也不得在无闸门时禁用
   assert.doesNotMatch(context, /hasGate|gateCount|检查角色才|:disabled=/)
 })
@@ -51,9 +52,10 @@ test('主及时纠错补了一句「不是检查或验收」的说明，没有�
     '配置页应说明没有检查角色时也能打开')
   assert.match(page, /主只在成员交卷后判断是否严重偏离/,
     '说明要写清主只判断偏离，不替代检查')
-  // 本轮计划开关的显示条件是既有口径，不能被这刀改成依赖闸门
-  const planAt = page.indexOf('v-model="form.config.maRoundPlanEnabled"')
-  assert.ok(planAt > 0)
-  const planContext = page.slice(Math.max(0, planAt - 900), planAt + 120)
-  assert.match(planContext, /v-if="isSerialMode && !isEntryScheme"/)
+  // 生成本轮计划开关已从页面收掉：入口以外一律由方案主排人，方案主下的开关只按入口分流
+  assert.doesNotMatch(page, /v-model="form\.config\.maRoundPlanEnabled"/,
+    '页面不再露出「生成本轮计划」开关')
+  const timelyAt = page.indexOf('v-model="form.config.maTimelyCorrection"')
+  const timelyRow = page.slice(page.lastIndexOf('<el-form-item', timelyAt), timelyAt)
+  assert.match(timelyRow, /v-if="!isEntryScheme"/)
 })

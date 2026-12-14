@@ -29,7 +29,9 @@ import com.agenthub.agent.domain.service.MaRouteKeys;
 import com.agenthub.agent.domain.service.MaTenantProvider;
 import com.agenthub.agent.domain.service.RoutePoolDedupPolicy;
 import com.agenthub.audit.domain.OperLogWriter;
+import com.agenthub.agent.api.dto.RuntimeLimitsViewResp;
 import com.agenthub.common.api.PageResult;
+import com.agenthub.common.config.RuntimeLimitsProperties;
 import com.agenthub.common.error.BizException;
 import com.agenthub.common.error.ErrorCode;
 import com.agenthub.common.text.TextClip;
@@ -97,6 +99,8 @@ public class MaDefAppService {
      * <p>方案（含入口）的 ROUTER 模板引用同样落在 {@code ma_def.config_json}，由它统一校验。
      */
     private final AgentPromptAppService prompts;
+    /** 方案整次超时的平台默认与硬顶；页面占位和保存校验都读这一份，不在页面写死毫秒 */
+    private final RuntimeLimitsProperties runtimeLimits;
 
     /**
      * @param mas             方案仓储
@@ -107,11 +111,13 @@ public class MaDefAppService {
      * @param workflowDefs    工作流定义（刀5B 工作流候选）
      * @param modelInstances  判路由模型下拉
      * @param prompts         ROUTER 提示词保存闸 / 回显
+     * @param runtimeLimits  平台运行限制默认与硬顶
      */
     public MaDefAppService(MaDefRepository mas, AgentDefRepository agents,
                            MaTenantProvider tenantProvider, OperatorContext operatorContext,
                            OperLogWriter operLogWriter, WorkflowDefRepository workflowDefs,
-                           ModelInstanceRepository modelInstances, AgentPromptAppService prompts) {
+                           ModelInstanceRepository modelInstances, AgentPromptAppService prompts,
+                           RuntimeLimitsProperties runtimeLimits) {
         this.mas = mas;
         this.agents = agents;
         this.tenantProvider = tenantProvider;
@@ -120,6 +126,20 @@ public class MaDefAppService {
         this.workflowDefs = workflowDefs;
         this.modelInstances = modelInstances;
         this.prompts = prompts;
+        this.runtimeLimits = runtimeLimits;
+    }
+
+    /**
+     * 方案运行配置页的整次超时占位：平台默认与硬顶。
+     *
+     * @return 只含整次超时这一项，数字与 Agent 运行配置页同一份 YAML
+     */
+    public RuntimeLimitsViewResp.LimitBoundView runTimeoutBound() {
+        RuntimeLimitsProperties.Bound bound = runtimeLimits.getTimeoutMs();
+        RuntimeLimitsViewResp.LimitBoundView view = new RuntimeLimitsViewResp.LimitBoundView();
+        view.setDefaultValue(bound.getDefault());
+        view.setMax(bound.getMax());
+        return view;
     }
 
     /**
@@ -272,6 +292,7 @@ public class MaDefAppService {
         // 历史并行类 / 串行类在这里收成两种协作模式，落库不再保留旧模板码
         String template = MaDefPolicy.assertTemplate(req.getTemplate().trim());
         AgentRuntimeConfig config = mergeConfig(req.getConfig(), template, null);
+        assertSchemeRunTimeout(config.getMaRunTimeoutMs());
         MaDefPolicy.assertSerialContextLocked(template, config);
         applyJudgePrompt(config, req.getConfig());
         String configJson = AgentRuntimeConfig.toStorageJson(config, AgentRunMode.ROUTER.name());
@@ -349,6 +370,7 @@ public class MaDefAppService {
             template = MaDefPolicy.assertTemplate(template);
         }
         AgentRuntimeConfig config = mergeConfig(req.getConfig(), template, existing.getConfigJson());
+        assertSchemeRunTimeout(config.getMaRunTimeoutMs());
         MaDefPolicy.assertSerialContextLocked(template, config);
         applyJudgePrompt(config, req.getConfig());
         String configJson = AgentRuntimeConfig.toStorageJson(config, AgentRunMode.ROUTER.name());
@@ -532,8 +554,33 @@ public class MaDefAppService {
             if (req.getMaModelSummaryEnabled() != null) {
                 config.setMaModelSummaryEnabled(req.getMaModelSummaryEnabled());
             }
+            // 整次超时：页面总是带上这一项。null 就是留空、跟平台默认，不能因为「没值」把库内旧超时留着。
+            config.setMaRunTimeoutMs(req.getMaRunTimeoutMs());
+        }
+        // 入口以外不能关「生成本轮计划」。旧方案即使库里是关，这次保存也写成开；执行侧同样不再读这个开关。
+        if (!AgentRuntimeConfig.isEntryRouterTemplate(template)) {
+            config.setMaRoundPlanEnabled(Boolean.TRUE);
         }
         return config;
+    }
+
+    /**
+     * 方案整次超时：空跟平台默认；有值必须落在 1000～平台硬顶。
+     *
+     * @param raw 请求里的毫秒；可空
+     * @throws BizException 低于下限或超过平台硬顶
+     */
+    private void assertSchemeRunTimeout(Long raw) {
+        // 空和 0 都是「留空、跟平台默认」，不按超顶拒绝
+        if (raw == null || raw <= 0) {
+            return;
+        }
+        long max = runtimeLimits.getTimeoutMs().getMax();
+        long floor = 1000L;
+        if (raw < floor || raw > max) {
+            throw new BizException(ErrorCode.BAD_REQUEST,
+                    "整次超时超出平台硬顶：允许 " + floor + "～" + max + "（当前 " + raw + "）");
+        }
     }
 
     /**
@@ -952,6 +999,7 @@ public class MaDefAppService {
         resp.setCompeteStrategy(config.competeStrategyOrDefault());
         // 本轮计划开关回显：缺省按关闭，前端据此渲染唯一真实开关
         resp.setMaRoundPlanEnabled(config.maRoundPlanOn());
+        resp.setMaRunTimeoutMs(config.maRunTimeoutMsOrNull());
         // 主及时纠错同样缺省按关闭回显，开关与计划彼此独立
         resp.setMaTimelyCorrection(config.maTimelyCorrectionOn());
         // 动态加人同一口径回显；未配置 / 旧方案为 false，页面据此渲染真实开关

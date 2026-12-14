@@ -229,13 +229,22 @@ class WorkbenchRouteStickyTest {
         return agent;
     }
 
-    /** 两条候选的方案来源（ROUTER_PARALLEL，未配判路由模型时回落父 Agent 槽）。 */
+    /**
+     * 两条候选的方案来源（入口方案：沿用 / 强制换线只作用在入口分流这条判路由链上）。
+     *
+     * <p>入口以外已改由方案主排人、不再走判路由，线路沿用与手动换线这些语义仍归入口分流，
+     * 因此本类用入口方案的执行来源继续锁同一套行为，断言与改前逐字一致。
+     *
+     * <p>入口行在库里一定是平台默认接待（{@code is_reception_default=1}）：默认位只能落在入口行上，
+     * 入口行也不允许取消默认。所以这里 {@code receptionDefault} 传 true，与真实运行状态一致。
+     */
     private MaRunSpec spec() {
         AgentRuntimeConfig runtime = AgentRuntimeConfig.parse("{}", AgentRunMode.ROUTER.name());
-        runtime.setMaTemplate("ROUTER_PARALLEL");
-        return new MaRunSpec(5L, "ma_demo", "演示方案", "ROUTER_PARALLEL", runtime,
+        runtime.setMaTemplate(AgentRuntimeConfig.TEMPLATE_ENTRY_ROUTER);
+        return new MaRunSpec(5L, "ma_demo", "对话入口", "对话入口",
+                AgentRuntimeConfig.TEMPLATE_ENTRY_ROUTER, runtime,
                 List.of(candidate(CHILD_AFTER_SALE, "after_sale", 1), candidate(CHILD_ORDER, "order", 2)),
-                null, 99L);
+                null, 99L, true);
     }
 
     private MaCandidate candidate(Long agentId, String key, int sortNo) {

@@ -69,6 +69,7 @@ import com.agenthub.runtime.domain.service.TrialTexts;
 import com.agenthub.runtime.domain.service.VisionOcrTexts;
 import com.agenthub.runtime.domain.service.WorkbenchChoiceJson;
 import com.agenthub.runtime.domain.service.WorkflowRunJson;
+import com.agenthub.runtime.application.router.RouterThenSequenceTopology;
 import com.agenthub.runtime.application.router.MaPauseSignal;
 import com.agenthub.runtime.application.router.MaRoundPlanJournal;
 import com.agenthub.runtime.application.router.RoundPlanClosing;
@@ -1552,8 +1553,8 @@ public class TrialRunAppService {
     /**
      * 业务方案是否按「本轮计划」的停等口径执行。所属域：runtime。
      *
-     * <p>判定必须与 {@code SchemeRoundPlanTracker} 的生成条件对齐：智能网关、入口模板、
-     * 非「路由后串行」、开关关闭都不算；否则会出现「没生成计划却开了停等」或反之。
+     * <p>判定与 {@link RouterThenSequenceTopology#businessSchemePlans} 对齐：
+     * 入口以外开跑一律生成计划，停等跟着计划走。智能网关和入口模板仍然只分流。
      * 嵌套深度不在这里判：调试 / 试跑入口只跑根层，嵌套停等仍由工作台的既有口径覆盖。
      *
      * @param spec 方案执行来源；可空
@@ -1561,12 +1562,7 @@ public class TrialRunAppService {
      * @implNote 包可见：让同包单测直接锁住「试跑页也开停等」的判定边界，不另起公开 API
      */
     static boolean roundPlanPauseAllowed(MaRunSpec spec) {
-        if (spec == null || spec.receptionDefault()
-                || AgentRuntimeConfig.isEntryRouterTemplate(spec.template())) {
-            return false;
-        }
-        AgentRuntimeConfig runtime = spec.runtime();
-        return runtime != null && runtime.isRouterThenSequence() && runtime.maRoundPlanOn();
+        return RouterThenSequenceTopology.businessSchemePlans(spec);
     }
 
     /**

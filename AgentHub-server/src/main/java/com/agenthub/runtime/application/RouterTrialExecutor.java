@@ -196,10 +196,15 @@ public class RouterTrialExecutor {
     private final CriticLoopTopology criticLoopTopology;
     /** 竞争模板拓扑：跳过判路由的同题并行 → 选优，评委提示词与降级口径都在拓扑类里 */
     private final CompeteTopology competeTopology;
-    /** 方案主本轮计划生成；未装配 / 旧方案 / 智能网关为空，行为与改前一致 */
+    /** 方案主本轮计划生成；未装配时入口以外的业务方案无法排人，会明确失败 */
     private final SchemePlanCoordinator schemePlanCoordinator;
     /** 线路工作区播种；窄测 / 旧装配为空时不播种，只保留临时目录隔离 */
     private final WorkspaceSeedService workspaceSeed;
+
+    /**
+     * 外层整轮还剩多少毫秒。嵌套方案上场时写入，内层整次超时与它取小；根层不设置。
+     */
+    private static final ThreadLocal<long[]> nestedRemainMs = new ThreadLocal<>();
 
     /**
      * 兼容构造：未装配工作流委托（窄测沿用）。
@@ -1157,6 +1162,37 @@ public class RouterTrialExecutor {
     }
 
     /**
+     * 这一轮方案的墙钟。旧 Agent 试跑仍用 Agent 自己的限制。
+     *
+     * <p>方案留空整次超时时用平台默认，不借用绑定 Agent 的超时。填了就用方案的值，并与硬顶取小。
+     * 嵌套方案上场时再与外层剩余取小，和成员上场的口径一致。
+     *
+     * @param parent  旧 Agent 试跑的根；方案链路可空
+     * @param spec    方案来源；空表示不是方案
+     * @param runtime 已解析的运行配置
+     * @return 本轮生效限制
+     */
+    private EffectiveLimits schemeRoundLimits(AgentDef parent, MaRunSpec spec, AgentRuntimeConfig runtime) {
+        EffectiveLimits base = limitResolver.resolve(parent);
+        if (spec == null) {
+            return base;
+        }
+        Long configured = runtime == null ? null : runtime.maRunTimeoutMsOrNull();
+        long own;
+        // 窄测里的 resolver 往往只桩了 resolve，没有 YAML。留空时退回 resolve(null)，避免误用父 Agent 超时。
+        if (limitResolver.properties() == null || limitResolver.properties().getTimeoutMs() == null) {
+            own = configured == null ? limitResolver.resolve(null).timeoutMs() : Math.max(1000L, configured);
+        } else {
+            own = limitResolver.schemeRoundTimeoutMs(configured);
+        }
+        long[] remain = nestedRemainMs.get();
+        if (remain != null) {
+            own = Math.min(own, remain[0]);
+        }
+        return base.withTimeoutMs(own);
+    }
+
+    /**
      * 一轮编排的实际执行体。所属域：runtime。
      *
      * <p>与 {@link #execute} 分开的原因只有一个：入口负责「推理暂存的进入 / 退出」，
@@ -1165,11 +1201,12 @@ public class RouterTrialExecutor {
     private RoutedTurn executeScoped(AgentDef parent, MaRunSpec spec, String userText, String modelUser,
                                      long userId, long sessionId, TrialProgress progress, RouteHint hint,
                                      Long schemeObsParent) {
-        EffectiveLimits parentLimits = limitResolver.resolve(parent);
         // 方案优先：模板与上下文策略以 ma_def.config_json 为准，避免执行时又读回 Agent 镜像
         AgentRuntimeConfig runtime = spec != null
                 ? spec.runtime()
                 : AgentRuntimeConfig.parse(parent.getRuntimeConfigJson(), parent.getRunMode());
+        // 方案填了整次超时就用方案自己的值；留空用平台默认。嵌套上场再与外层剩余取小。
+        EffectiveLimits parentLimits = schemeRoundLimits(parent, spec, runtime);
         // 共享草稿区（MA-P1 刀7）：只有选中 SHARED_SCRATCH 才开板；板是「本轮 run 级」状态，
         // 挂在线程上下文里随根执行传下去，根结束（成功 / 失败 / 取消）后 close 丢弃，不落库、不跨轮复用
         ScratchBoard scratch = runtime.scratchOn() ? new ScratchBoard() : null;
@@ -1259,6 +1296,9 @@ public class RouterTrialExecutor {
         TurnNotes outerNotes = TurnNotes.current();
         boolean outermostEntry = MaNestedContext.depth() == 0;
         MaNestedContext.enter(schemeRouteKey);
+        // 内层方案是外层的一名成员：自己的整次超时不能超过这一轮还剩的时间
+        long[] previousRemain = nestedRemainMs.get();
+        nestedRemainMs.set(new long[]{Math.max(1000L, (deadlineNanos - System.nanoTime()) / 1_000_000L)});
         // 内层方案与父线路共用作用域时也要记一层「仍在跑」：外层收口 / 上交前必须等到它归零
         WorkspaceScope nestedScope = WorkspaceScopeContext.current();
         WorkspaceRunJournal.enterNested(nestedScope);
@@ -1295,6 +1335,11 @@ public class RouterTrialExecutor {
             }
             throw pause;
         } finally {
+            if (previousRemain == null) {
+                nestedRemainMs.remove();
+            } else {
+                nestedRemainMs.set(previousRemain);
+            }
             WorkspaceRunJournal.exitNested(nestedScope);
             MaNestedContext.exit();
             if (trace != null) {
@@ -1369,6 +1414,11 @@ public class RouterTrialExecutor {
     private RoutedTurn executeTemplates(AgentDef parent, MaRunSpec spec, String userText, String modelUser,
                                         long userId, long sessionId, TrialProgress progress,
                                         AgentRuntimeConfig runtime, EffectiveLimits parentLimits, RouteHint hint) {
+        // 入口以外一律由方案主写本轮计划（并行或串行看计划里的依赖）。入口和旧 Agent 试跑仍走下面的模板分支。
+        if (RouterThenSequenceTopology.businessSchemePlans(spec)) {
+            return routerThenSequenceTopology.execute(parent, spec, userText, modelUser, userId, sessionId, progress,
+                    runtime, parentLimits, rootId(parent), rootName(parent, spec));
+        }
         // 模板早分支：评审环与固定模板都不判路由，整条执行链与判路由路径完全分开，避免语义互相污染
         if (runtime.isCriticLoop()) {
             // 评审环不判路由：执行者 / 评审者 / 轮次口径都在拓扑类里，根 id 仍按执行器解析后传入

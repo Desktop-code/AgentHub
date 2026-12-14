@@ -7,6 +7,8 @@ import com.agenthub.agent.domain.model.AgentStatus;
 import com.agenthub.agent.domain.model.MaCandidate;
 import com.agenthub.agent.domain.repository.AgentDefRepository;
 import com.agenthub.agent.domain.repository.AgentRouteRepository;
+import com.agenthub.runtime.application.router.MaNestedContext;
+import com.agenthub.runtime.application.router.SchemePlanCoordinator;
 import com.agenthub.runtime.domain.model.EffectiveLimits;
 import com.agenthub.runtime.domain.model.MaRunSpec;
 import com.agenthub.runtime.domain.model.TrialPlan;
@@ -50,11 +52,13 @@ class ReceptionRoutingPromptTest {
     private static final long ORDER_ID = 20L;
 
     private TrialBindingLoader loader;
+    private AgentDefRepository agents;
     private ReActTrialExecutor react;
     private SystemPromptAssembler prompts;
     private RuntimeLimitResolver limitResolver;
     private TrialMemoryCoordinator memory;
     private PlanTrialExecutor planRunner;
+    private SchemePlanCoordinator schemePlanCoordinator;
     private ThreadPoolTaskExecutor pool;
     private RouterTrialExecutor executor;
 
@@ -64,20 +68,22 @@ class ReceptionRoutingPromptTest {
     @BeforeEach
     void setUp() {
         AgentRouteRepository routes = mock(AgentRouteRepository.class);
-        AgentDefRepository agents = mock(AgentDefRepository.class);
+        agents = mock(AgentDefRepository.class);
         loader = mock(TrialBindingLoader.class);
         react = mock(ReActTrialExecutor.class);
         prompts = mock(SystemPromptAssembler.class);
         limitResolver = mock(RuntimeLimitResolver.class);
         memory = mock(TrialMemoryCoordinator.class);
         planRunner = mock(PlanTrialExecutor.class);
+        schemePlanCoordinator = mock(SchemePlanCoordinator.class);
         pool = new ThreadPoolTaskExecutor();
         pool.setCorePoolSize(2);
         pool.setMaxPoolSize(2);
         pool.setQueueCapacity(8);
         pool.initialize();
+        // 入口以外的方案由方案主排人：本类只测入口提示词，注入规划器桩避免非入口用例落到「未装配」
         executor = new RouterTrialExecutor(routes, agents, loader, react, prompts, limitResolver, memory,
-                planRunner, new ChildPlanApprovalRegistry(), pool);
+                planRunner, new ChildPlanApprovalRegistry(), pool, schemePlanCoordinator);
 
         when(limitResolver.resolve(any())).thenReturn(limits);
         when(prompts.build(any(), any())).thenReturn("");
@@ -154,13 +160,30 @@ class ReceptionRoutingPromptTest {
         assertTrue(business.turn().getAssistantText().contains("子答"));
     }
 
-    /** 普通方案不出现接待口径，避免把其它编排也当成工作台网关。 */
+    /**
+     * 入口以外的方案不出现接待口径：判路由兜底文案按「首位候选」表述。
+     *
+     * <p>这条锁的是判路由兜底文案，本次口径变化没有改它。当前功能里：
+     * <ul>
+     *   <li>根层非入口方案一律由方案主排计划，不再调判路由，所以这条文案在根层不会出现；</li>
+     *   <li>入口行在库里一定是平台默认接待（默认位只能落在入口行上，入口行也不允许取消默认），
+     *       因此不能用「入口模板 + 非默认接待」来构造这条口径；</li>
+     *   <li>判路由仍在「入口以外的方案处于不可直接排计划的层级」时调用（嵌套一层且外层派了多位），
+     *       这里按这个真实层级进入，断言与改前逐字一致。</li>
+     * </ul>
+     */
     @Test
     void nonReceptionSchemeDoesNotMentionReceptionAssistant() {
         when(react.judge(any(), any(), anyString(), any()))
                 .thenReturn("[{\"route_key\":\"order\",\"sub_query\":\"查订单\"}]");
 
-        executor.execute(parent(), ordinarySpec(), "查订单", "查订单", 7L, 5L, null, null);
+        // 嵌套一层：外层这一层派了多位，内层不进计划层，仍按判路由选人
+        MaNestedContext.enter("entry");
+        try {
+            executor.execute(parent(), ordinarySpec(), "这个怎么处理", "这个怎么处理", 7L, 5L, null, null);
+        } finally {
+            MaNestedContext.exit();
+        }
 
         String prompt = captureJudgePrompt();
         // 兜底文案按「首位候选」表述，而不是「接待助手」
@@ -195,24 +218,36 @@ class ReceptionRoutingPromptTest {
         return agent;
     }
 
-    /** 默认接待方案：第一条是接待助手。 */
+    /** 默认接待方案：入口行 + 第一条候选是接待助手，与库里的入口行一致。 */
     private MaRunSpec receptionSpec() {
         return spec(true);
     }
 
-    /** 普通方案：同候选池，但不是平台默认接待。 */
+    /**
+     * 普通方案（入口以外的场景方案）：模板是意图路由分发，不是平台默认接待。
+     *
+     * <p>根层这类方案由方案主排计划、不调判路由；本条用例把它放在嵌套一层（外层派了多位）的真实层级上，
+     * 那里仍按判路由选人，兜底文案才可能出现。
+     */
     private MaRunSpec ordinarySpec() {
-        return spec(false);
+        AgentRuntimeConfig runtime = AgentRuntimeConfig.parse("{}", AgentRunMode.ROUTER.name());
+        runtime.setMaTemplate(AgentRuntimeConfig.TEMPLATE_ROUTER_PARALLEL);
+        return new MaRunSpec(8L, "scene", "场景方案", "场景说明", AgentRuntimeConfig.TEMPLATE_ROUTER_PARALLEL,
+                runtime, candidates(), null, 99L, false);
     }
 
     private MaRunSpec spec(boolean receptionDefault) {
         AgentRuntimeConfig runtime = AgentRuntimeConfig.parse("{}", AgentRunMode.ROUTER.name());
-        runtime.setMaTemplate("ROUTER_PARALLEL");
-        List<MaCandidate> candidates = List.of(
+        runtime.setMaTemplate(AgentRuntimeConfig.TEMPLATE_ENTRY_ROUTER);
+        return new MaRunSpec(5L, "reception_default", "默认接待", AgentRuntimeConfig.TEMPLATE_ENTRY_ROUTER,
+                runtime, candidates(), null, 99L, receptionDefault);
+    }
+
+    /** 两条候选：接待助手在首位，订单助手第二，顺序与库里默认接待一致。 */
+    private List<MaCandidate> candidates() {
+        return List.of(
                 candidate(ASSISTANT_ID, "reception_assistant", 1),
                 candidate(ORDER_ID, "order", 2));
-        return new MaRunSpec(5L, "reception_default", "默认接待", "ROUTER_PARALLEL", runtime,
-                candidates, null, 99L, receptionDefault);
     }
 
     private MaCandidate candidate(Long agentId, String key, int sortNo) {

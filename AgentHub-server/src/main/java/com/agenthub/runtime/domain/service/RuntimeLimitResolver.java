@@ -51,6 +51,20 @@ public class RuntimeLimitResolver {
         return properties;
     }
 
+    /**
+     * 方案这一轮的整次超时。留空用平台默认，填了的值再与硬顶取小。
+     *
+     * <p>成员上场不走这里：成员仍用自己的整次超时和本轮剩余时限取小。
+     *
+     * @param configured 方案上填写的毫秒；空表示跟平台默认
+     * @return 至少 1000 毫秒的整轮墙钟
+     */
+    public long schemeRoundTimeoutMs(Long configured) {
+        RuntimeLimitsProperties.Bound bound = properties.getTimeoutMs();
+        long raw = configured == null ? bound.getDefault() : Math.min(configured, bound.getMax());
+        return Math.max(1000L, raw);
+    }
+
     private static long pickLong(Long agentValue, RuntimeLimitsProperties.Bound bound, long floor) {
         long base = agentValue == null ? bound.getDefault() : agentValue;
         long capped = Math.min(base, bound.getMax());
