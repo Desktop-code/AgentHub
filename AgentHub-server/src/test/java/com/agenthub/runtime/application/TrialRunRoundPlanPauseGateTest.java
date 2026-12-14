@@ -29,11 +29,11 @@ class TrialRunRoundPlanPauseGateTest {
     }
 
     /**
-     * 开关关闭的旧方案：行为与现网一致，不开停等。
+     * 开关关着的旧方案也按计划停等：入口以外不再读这个开关。
      */
     @Test
-    void legacySchemeWithoutToggleKeepsOldBehavior() {
-        assertFalse(TrialRunAppService.roundPlanPauseAllowed(
+    void legacySchemeWithoutToggleStillPauses() {
+        assertTrue(TrialRunAppService.roundPlanPauseAllowed(
                 spec(AgentRuntimeConfig.TEMPLATE_ROUTER_THEN_SEQUENCE, false, false)));
     }
 
@@ -56,11 +56,11 @@ class TrialRunRoundPlanPauseGateTest {
     }
 
     /**
-     * 非「路由后串行」的方案不生成本轮计划，自然也不按计划停等。
+     * 非「路由后串行」的方案同样由方案主排人，停等跟着计划走：不再按模板拒绝。
      */
     @Test
-    void nonSerialTemplateNeverPausesForRoundPlan() {
-        assertFalse(TrialRunAppService.roundPlanPauseAllowed(
+    void nonSerialTemplateStillPausesForRoundPlan() {
+        assertTrue(TrialRunAppService.roundPlanPauseAllowed(
                 spec(AgentRuntimeConfig.TEMPLATE_ROUTER_PARALLEL, true, false)));
     }
 

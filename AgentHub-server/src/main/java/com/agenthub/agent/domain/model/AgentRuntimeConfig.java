@@ -307,13 +307,20 @@ public class AgentRuntimeConfig {
     private String competeStrategy;
 
     /**
-     * 业务方案是否生成本轮计划。默认关闭，旧方案与未配置的行行为与现在一致。
+     * 业务方案是否生成本轮计划。库内缺省仍是关闭，避免把单 Agent 配置一起洗开。
      *
-     * <p>只有「路由后串行」业务方案会读取本开关；智能网关（{@code ENTRY_ROUTER} /
-     * {@code is_reception_default=1}）即使误开也不会生成计划，入口职责不变。
-     * 打开后开跑先产出计划卡并落库，再按成员顺序派工；本刀仍是单路串行。
+     * <p>入口以外的业务方案在执行侧不再读这个开关：开跑一律由方案主排人。
+     * 智能网关（{@code ENTRY_ROUTER} / {@code is_reception_default=1}）即使误开也不生成计划。
      */
     private Boolean maRoundPlanEnabled;
+
+    /**
+     * 方案自己的整次超时（毫秒）。空表示跟平台默认；有值不得超过平台硬顶。
+     *
+     * <p>只决定这一轮方案的整轮截止。成员上场仍用成员自己的整次超时和本轮剩余时限取小，
+     * 不把单 Agent 的 LLM / 工具限制搬到方案上。
+     */
+    private Long maRunTimeoutMs;
 
     /**
      * 业务方案是否打开「主及时纠错」。默认关闭；null / 旧方案未配置一律视为关闭。
@@ -501,12 +508,19 @@ public class AgentRuntimeConfig {
     }
 
     /**
-     * @return 业务方案是否打开「本轮计划」；空 / 未配置按关闭处理
-     * <p>打开后开跑先产出计划卡并落库，再按成员顺序派工。智能网关在调用侧排除，
-     * 不靠本开关承担入口职责。
+     * @return 库内「本轮计划」标记是否为开；空 / 未配置按关闭处理
+     * <p>入口以外的执行不再靠这个标记决定是否排人，保存侧会把非入口写成打开。
+     * 智能网关在调用侧排除，不靠本开关承担入口职责。
      */
     public boolean maRoundPlanOn() {
         return Boolean.TRUE.equals(maRoundPlanEnabled);
+    }
+
+    /**
+     * @return 方案整次超时；空表示跟平台默认，不在这里填默认毫秒
+     */
+    public Long maRunTimeoutMsOrNull() {
+        return maRunTimeoutMs == null || maRunTimeoutMs <= 0 ? null : maRunTimeoutMs;
     }
 
     /**
@@ -981,6 +995,9 @@ public class AgentRuntimeConfig {
         out.setMaDynamicAdd(Boolean.TRUE.equals(source.getMaDynamicAdd()));
         // 模型综述：同样只有显式 true 才生效，缺省 / 旧配置一律关闭
         out.setMaModelSummaryEnabled(Boolean.TRUE.equals(source.getMaModelSummaryEnabled()));
+        // 方案整次超时：空 / 非正数视为跟平台默认，不在归一化时夹硬顶（保存侧单独拒绝超顶）
+        Long runTimeout = source.getMaRunTimeoutMs();
+        out.setMaRunTimeoutMs(runTimeout == null || runTimeout <= 0 ? null : runTimeout);
         // 子运行模式：无论请求里给没给，都按白名单清洗并补 REACT；不存在「空集合」这种落库值
         out.setMaChildRunModesAllowed(new ArrayList<>(normalizeChildRunModes(source.getMaChildRunModesAllowed())));
         return out;

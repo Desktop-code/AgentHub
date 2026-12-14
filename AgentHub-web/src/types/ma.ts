@@ -78,11 +78,15 @@ export interface MaRuntimeConfig {
   /** ROUTER 提示词追加区（append-only） */
   maJudgePromptExtra?: string
   /**
-   * 业务方案是否生成本轮计划：默认关闭，旧方案与未配置行行为不变。
-   *
-   * <p>只对「路由后串行」业务方案生效；智能网关即使误开也不生成。
+   * 库内「本轮计划」标记。入口以外保存后为打开，页面不再提供开关；
+   * 执行侧也不再靠它决定是否排人。入口不生成计划。
    */
   maRoundPlanEnabled?: boolean
+  /**
+   * 方案整次超时（毫秒）。空表示跟平台默认；有值不得超过平台硬顶。
+   * 只决定这一轮的整轮截止，不替代成员自己的超时。
+   */
+  maRunTimeoutMs?: number | null
   /**
    * 主及时纠错：默认关闭。
    *
@@ -109,6 +113,12 @@ export interface MaRuntimeConfig {
    * 依赖本轮计划，旧终答路径不读取本开关。
    */
   maModelSummaryEnabled?: boolean
+}
+
+/** 方案整次超时的平台默认与硬顶，和 Agent 运行配置页同一份 bounds */
+export interface MaRunTimeoutBound {
+  defaultValue: number
+  max: number
 }
 
 /** 方案编辑页「判路由模型」下拉项：只含启用中、用途属于对话形态的实例 */

@@ -3,10 +3,11 @@
  *
  * <p>锁定口径：
  * <ol>
- *   <li>生成本轮计划已打开时，终答模式整行不展示；关掉开关立即恢复；</li>
+ *   <li>入口以外一律由方案主生成本轮计划，终答模式整行不展示；入口仍展示；</li>
  *   <li>上下文策略已锁定（路由后串行）时整行不展示，不再给一个灰控件；</li>
  *   <li>「投票选优」不再作为可选项，但旧方案已存的值不改写、运行时照旧；</li>
- *   <li>隐藏只影响展示，不得清空已保存字段，也不得改其它开关的展示条件。</li>
+ *   <li>隐藏只影响展示，不得清空已保存字段，也不得改其它开关的展示条件；</li>
+ *   <li>页面上不再有「生成本轮计划」开关，也不再有依赖该开关显隐的行。</li>
  * </ol>
  *
  * <p>运行（在 AgentHub-web 目录）：
@@ -31,15 +32,15 @@ function readSrc(rel: string): string {
   return readFileSync(join(WEB_ROOT, rel), 'utf8')
 }
 
-test('终答模式只在「真的会生成本轮计划」时隐藏：串行 + 非入口 + 开关已开', () => {
+test('终答模式只在入口以外隐藏：非入口方案一律由方案主收口', () => {
   const page = readSrc('src/views/ma/list/index.vue')
   assert.match(page, /<el-form-item v-if="!roundPlanHidesAnswerMode">/,
     '终答模式整行由 roundPlanHidesAnswerMode 控制显隐')
-  // 条件写在一个 computed 里：入口与其它模板即使库里误存开关也不隐藏
+  // 入口以外开跑一律生成本轮计划，终答由计划收口，不再看协作模式或库里的开关
   assert.match(
     page,
-    /roundPlanHidesAnswerMode = computed\(\s*\n\s*\(\) => isSerialMode\.value && !isEntryScheme\.value && form\.config\.maRoundPlanEnabled === true/,
-    '隐藏条件＝路由后串行、非入口方案、本轮计划已打开'
+    /roundPlanHidesAnswerMode = computed\(\(\) => !isEntryScheme\.value\)/,
+    '隐藏条件＝非入口方案（不再要求串行模板与开关）'
   )
 })
 
@@ -81,16 +82,20 @@ test('其余运行配置项保持可见，不因这刀被藏起或改含义', ()
     'form.config.multiIntentEnabled',
     'form.config.maAllowParentHistoryWhenSingle',
     'form.config.maxRouteChildren',
-    'form.config.maRoundPlanEnabled',
-    'form.config.maTimelyCorrection'
+    'form.config.maTimelyCorrection',
+    'form.config.maDynamicAdd',
+    'form.config.maModelSummaryEnabled'
   ]) {
     assert.match(page, new RegExp(`v-model="${model.replace(/\./g, '\\.')}"`), `${model} 仍应在页面上`)
   }
-  // 本轮计划与主及时纠错的显示条件沿用既有口径，本刀不改
-  assert.match(page, /v-if="isSerialMode && !isEntryScheme"/, '生成本轮计划开关条件不变')
-  assert.match(
-    page,
-    /v-if="isSerialMode && !isEntryScheme && form\.config\.maRoundPlanEnabled"/,
-    '主及时纠错开关条件不变'
-  )
+  // 生成本轮计划开关已从页面收掉：入口以外一律由方案主排人，页面不再提供这个开关
+  assert.doesNotMatch(page, /v-model="form\.config\.maRoundPlanEnabled"/,
+    '页面不再露出「生成本轮计划」开关')
+  // 方案主下的开关只按入口分流，不再依赖串行模板或旧开关
+  const timelyAt = page.indexOf('v-model="form.config.maTimelyCorrection"')
+  assert.ok(timelyAt > 0)
+  const timelyRow = page.slice(page.lastIndexOf('<el-form-item', timelyAt), timelyAt)
+  assert.match(timelyRow, /v-if="!isEntryScheme"/, '主及时纠错只按入口分流')
+  assert.doesNotMatch(timelyRow, /isSerialMode|maRoundPlanEnabled/,
+    '主及时纠错不再依赖串行模板或本轮计划开关')
 })

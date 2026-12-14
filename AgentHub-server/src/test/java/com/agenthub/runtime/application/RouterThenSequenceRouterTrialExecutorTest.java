@@ -201,6 +201,41 @@ class RouterThenSequenceRouterTrialExecutorTest {
         return new SchemePlanCoordinator.PlanOutcome(members, base.gateTargets(), base.raw());
     }
 
+    /**
+     * 方案主桩（指定名单版）：按给定 route_key 顺序排一份无依赖计划。
+     *
+     * <p>用于锁「名单由方案主决定」的用例：平台只按计划派工，不再按问句名称推算条数。
+     *
+     * @param keys     本轮计划成员 route_key（顺序即执行顺序）
+     * @param userText 用户原文（作为每位成员的任务）
+     * @return 合法计划结果
+     */
+    private static SchemePlanCoordinator.PlanOutcome plannedOutcome(List<String> keys, String userText) {
+        List<MaPlanMember> members = new ArrayList<>(keys.size());
+        for (String key : keys) {
+            members.add(new MaPlanMember(key, key, MaPlanMember.ROLE_WORK, userText, List.of()));
+        }
+        return new SchemePlanCoordinator.PlanOutcome(members, Map.of(), "{}");
+    }
+
+    /**
+     * 方案主桩（串行链版）：每位依赖前一位，锁「按计划顺序交接前置结论」。
+     *
+     * @param keys     本轮计划成员 route_key（顺序即执行顺序）
+     * @param userText 用户原文（作为每位成员的任务）
+     * @return 合法计划结果
+     */
+    private static SchemePlanCoordinator.PlanOutcome plannedChain(List<String> keys, String userText) {
+        List<MaPlanMember> members = new ArrayList<>(keys.size());
+        String previous = null;
+        for (String key : keys) {
+            members.add(new MaPlanMember(key, key, MaPlanMember.ROLE_WORK, userText,
+                    previous == null ? List.of() : List.of(previous)));
+            previous = key;
+        }
+        return new SchemePlanCoordinator.PlanOutcome(members, Map.of(), "{}");
+    }
+
     @AfterEach
     void tearDown() {
         pool.shutdown();
@@ -413,79 +448,85 @@ class RouterThenSequenceRouterTrialExecutorTest {
     }
 
     /**
-     * 方案内层职责覆盖：问句同时打中制度检索与报告撰写两位，两位都要派出，且不再问判路由模型。
+     * 入口以外的方案由方案主排人：名单里有两位，就派两位，且不再问判路由模型。
      *
-     * <p>复现现网那条会丢专家的问句。判路由模型在这里被配成只会输出一位——
-     * 如果实现仍靠模型决定条数，这条断言就会失败。
+     * <p>旧口径是「问句打中谁就派谁」的规则覆盖；现在名单由方案主给出，平台只按计划派工。
+     * 这条锁住：判路由模型一次都不调，第二位拿到的是本步子问 + 前置结论。
      */
     @Test
-    void coveredMembersDispatchBothPolicyAndWriterWithoutJudge() {
+    void plannedMembersDispatchBothPolicyAndWriterWithoutJudge() {
         AgentDef parent = null;
         MaRunSpec spec = coveringSpec("ROUTER_THEN_SEQUENCE");
-        // 模型只会回一位；覆盖命中就不该走到它
         String question = "请综合台根据公司制度整理知识要点，并起草一份报告";
-        when(react.judge(any(), any(), anyString(), any())).thenReturn(
-                "[{\"route_key\":\"MA_Report_Writer\",\"sub_query\":\"只写报告\"}]");
-        when(react.execute(any(), anyString(), anyLong(), anyLong(), any())).thenReturn(turn("甲"), turn("乙"));
+        // 方案主给出的名单：制度检索 → 报告撰写；平台不再按名称决定条数
+        when(schemePlanCoordinator.plan(any(), any(), any(), anyString(), anyString(), anyList(), anyLong(),
+                anyLong(), any(), any(), any(), anyInt()))
+                .thenReturn(plannedChain(List.of("MA_KB_Policy", "MA_Report_Writer"), question));
+        stubGatePass(-1L, "制度要点", "报告正文");
 
         executor.execute(parent, spec, question, question, 7L, 51L, null);
 
-        // 命中两位就派两位，顺序按 sortOrder：制度知识专家(30) 在报告撰写专家(40) 之前
+        // 名单两位就派两位，顺序按计划：制度知识专家在报告撰写专家之前
         ArgumentCaptor<String> texts = ArgumentCaptor.forClass(String.class);
         verify(react, times(2)).execute(any(), texts.capture(), anyLong(), anyLong(), any());
         verify(react, never()).judge(any(), any(), any(), any());
         assertTrue(texts.getAllValues().get(0).contains("公司制度"), texts.getAllValues().get(0));
-        // 第二位拿到的是同一条整句 + 前置结论，不是模型编的子问
+        // 第二位拿到的是同一条整句 + 前置结论
         String second = texts.getAllValues().get(1);
         assertTrue(second.contains("公司制度"), second);
         assertTrue(second.contains("【前置专家结论】"), second);
-        assertTrue(!second.contains("只写报告"), second);
     }
 
     /**
-     * 方案内层职责覆盖：单问只打中一位时也只派这一位，不把无关成员带上，也不再问模型。
+     * 方案主只排了一位时也只派这一位，不把候选池里的其它成员带上，也不再问模型。
      */
     @Test
-    void coveredMembersDispatchSingleWithoutJudge() {
+    void plannedMemberDispatchSingleWithoutJudge() {
         AgentDef parent = null;
         MaRunSpec spec = coveringSpec("ROUTER_THEN_SEQUENCE");
         String question = "查询下退款制度";
-        when(react.execute(any(), anyString(), anyLong(), anyLong(), any())).thenReturn(turn("答"));
+        when(schemePlanCoordinator.plan(any(), any(), any(), anyString(), anyString(), anyList(), anyLong(),
+                anyLong(), any(), any(), any(), anyInt()))
+                .thenReturn(plannedOutcome(List.of("MA_KB_Policy"), question));
+        stubGatePass(-1L, "答");
 
         executor.execute(parent, spec, question, question, 7L, 52L, null);
 
         // 只剩制度知识专家一位：报告撰写专家、退款客服专家都不该被带上
-        verify(react, times(1)).execute(any(), anyString(), anyLong(), anyLong(), any());
+        ArgumentCaptor<TrialPlan> plans = ArgumentCaptor.forClass(TrialPlan.class);
+        verify(react, times(1)).execute(plans.capture(), anyString(), anyLong(), anyLong(), any());
+        assertEquals("制度知识专家", plans.getValue().getAgentName());
         verify(react, never()).judge(any(), any(), any(), any());
     }
 
     /**
-     * 方案内层职责覆盖：一位都没打中时仍走现网判定模型，行为不变。
+     * 一位都没被规则打中也不影响排人：入口以外一律由方案主写名单，不再回落判路由模型。
      */
     @Test
-    void uncoveredQuestionStillCallsJudge() {
+    void uncoveredQuestionStillPlannedBySchemeMain() {
         AgentDef parent = null;
         MaRunSpec spec = coveringSpec("ROUTER_THEN_SEQUENCE");
         String question = "你好";
-        when(react.judge(any(), any(), anyString(), any())).thenReturn(
-                "[{\"route_key\":\"MA_Report_Writer\",\"sub_query\":\"寒暄兜底\"}]");
-        when(react.execute(any(), anyString(), anyLong(), anyLong(), any())).thenReturn(turn("答"));
+        when(schemePlanCoordinator.plan(any(), any(), any(), anyString(), anyString(), anyList(), anyLong(),
+                anyLong(), any(), any(), any(), anyInt()))
+                .thenReturn(plannedOutcome(List.of("MA_Report_Writer"), question));
+        stubGatePass(-1L, "答");
 
         executor.execute(parent, spec, question, question, 7L, 53L, null);
 
-        verify(react, times(1)).judge(any(), any(), any(), any());
+        verify(react, never()).judge(any(), any(), any(), any());
         verify(react, times(1)).execute(any(), anyString(), anyLong(), anyLong(), any());
     }
 
     /**
-     * 方案内层覆盖只认子 Agent 成员：方案 / 工作流目标不参与名称匹配，仍交给模型判断。
+     * 候选里的目标方案外壳不会被平台按名称带上名单：名单只认方案主写进来的成员。
      */
     @Test
-    void coverageIgnoresDelegatedTargets() {
+    void delegatedTargetNeverJoinsRosterByName() {
         AgentDef parent = null;
         MaRunSpec spec = coveringSpec("ROUTER_THEN_SEQUENCE");
         String question = "查询下退款制度";
-        // 目标方案外壳即使名字里带「退款」，也不能被覆盖判定当成一名成员
+        // 目标方案外壳即使名字里带「退款」，也不该成为名单成员
         AgentDef shell = new AgentDef();
         shell.setName("退款制度查询方案");
         shell.setCode("refund_scheme");
@@ -505,12 +546,18 @@ class RouterThenSequenceRouterTrialExecutorTest {
         MaRunSpec withTarget = new MaRunSpec(spec.maId(), spec.code(), spec.name(), spec.description(),
                 spec.template(), spec.runtime(), rows, null, spec.judgeModelInstanceId(), false,
                 java.util.Map.of(99L, target), java.util.Map.of());
-        when(react.execute(any(), anyString(), anyLong(), anyLong(), any())).thenReturn(turn("答"));
+        when(schemePlanCoordinator.plan(any(), any(), any(), anyString(), anyString(), anyList(), anyLong(),
+                anyLong(), any(), any(), any(), anyInt()))
+                .thenReturn(plannedOutcome(List.of("MA_KB_Policy"), question));
+        stubGatePass(-1L, "答");
 
         executor.execute(parent, withTarget, question, question, 7L, 54L, null);
 
-        // 只有制度知识专家被派出：目标方案没有被覆盖判定带上
-        verify(react, times(1)).execute(any(), anyString(), anyLong(), anyLong(), any());
+        // 只有制度知识专家被派出：目标方案没有被带进名单
+        ArgumentCaptor<TrialPlan> plans = ArgumentCaptor.forClass(TrialPlan.class);
+        verify(react, times(1)).execute(plans.capture(), anyString(), anyLong(), anyLong(), any());
+        assertEquals("制度知识专家", plans.getValue().getAgentName());
+        verify(react, never()).judge(any(), any(), any(), any());
     }
 
     /**
@@ -758,22 +805,21 @@ class RouterThenSequenceRouterTrialExecutorTest {
     }
 
     /**
-     * 旧方案没开本轮计划：分发照旧，不推任何计划 / 步骤事件。
+     * 旧方案没开「生成本轮计划」也照样排计划：分发跟着计划走，不再回落判路由组名单。
      */
     @Test
-    void legacySchemeWithoutToggleKeepsOldBehavior() {
+    void legacySchemeWithoutToggleStillPlans() {
         MaRunSpec spec = roundPlanSpec(false, false);
-        when(react.judge(any(), any(), anyString(), any())).thenReturn(
-                "[{\"route_key\":\"game_implement\",\"sub_query\":\"实现游戏\"}]");
-        when(react.execute(any(), anyString(), anyLong(), anyLong(), any())).thenReturn(turn("可玩版本"));
+        stubGatePass(62L, "可玩版本", "点评完成");
         TrialProgress progress = mock(TrialProgress.class);
 
         executor.execute(null, spec, "做一个游戏", "做一个游戏", 7L, 62L, progress);
 
-        // 分发照旧（成员仍被派出），只是不产生计划 / 步骤事件
+        // 名单由方案主给出：不再调判路由，计划 / 步骤事件照常推送
+        verify(react, never()).judge(any(), any(), any(), any());
         verify(react, atLeastOnce()).execute(any(), anyString(), anyLong(), anyLong(), any());
-        verify(progress, never()).plan(any());
-        verify(progress, never()).step(any());
+        verify(progress, atLeastOnce()).plan(any());
+        verify(progress, atLeastOnce()).step(any());
     }
 
     /**

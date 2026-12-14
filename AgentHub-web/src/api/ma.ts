@@ -6,7 +6,18 @@
  */
 import request from '@/utils/request'
 import type { PageResult, Result } from '@/types'
-import type { MaDefDetail, MaDefRow, MaDefSave, MaJudgeModelOption } from '@/types/ma'
+import type { MaDefDetail, MaDefRow, MaDefSave, MaJudgeModelOption, MaRunTimeoutBound } from '@/types/ma'
+
+/**
+ * 方案整次超时的平台默认与硬顶。
+ *
+ * <p>失败按普通请求处理：拦截器照常给中文错误，调用方在 {@code loadRunTimeoutBound} 里兜底。
+ *
+ * @return 默认毫秒与硬顶毫秒，页面不另写死一套
+ */
+export function getMaRunTimeoutBound() {
+  return request.get<Result<MaRunTimeoutBound>>('/api/agent/multi-agents/runtime-limits')
+}
 
 /**
  * 分页查询方案。

@@ -7,12 +7,19 @@ import com.agenthub.agent.domain.model.AgentStatus;
 import com.agenthub.agent.domain.model.MaCandidate;
 import com.agenthub.agent.domain.repository.AgentDefRepository;
 import com.agenthub.agent.domain.repository.AgentRouteRepository;
+import com.agenthub.runtime.application.router.Candidate;
+import com.agenthub.runtime.application.router.RouterTexts;
+import com.agenthub.runtime.application.router.SchemePlanCoordinator;
 import com.agenthub.runtime.application.router.WorkflowTargetRunner;
 import com.agenthub.runtime.domain.model.EffectiveLimits;
+import com.agenthub.runtime.domain.model.MaPlanMember;
 import com.agenthub.runtime.domain.model.MaRunSpec;
+import com.agenthub.runtime.domain.model.MemberConclusion;
+import com.agenthub.runtime.domain.model.MemberConclusionCapture;
 import com.agenthub.runtime.domain.model.TrialPlan;
 import com.agenthub.runtime.domain.model.TrialTurn;
 import com.agenthub.runtime.domain.model.WorkflowRunSpec;
+import com.agenthub.runtime.domain.service.MemberConclusionCaptureHolder;
 import com.agenthub.runtime.domain.service.RuntimeLimitResolver;
 import com.agenthub.runtime.domain.service.TrialProgress;
 import com.agenthub.runtime.infra.agentscope.ReActTrialExecutor;
@@ -32,6 +39,8 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.nullable;
@@ -64,6 +73,7 @@ class EntryMultiQuestionDispatchTest {
 
     private ReActTrialExecutor react;
     private WorkflowTargetRunner workflowTargets;
+    private SchemePlanCoordinator schemePlanCoordinator;
     private RouterTrialExecutor executor;
     private ThreadPoolTaskExecutor pool;
     private AgentDefRepository agents;
@@ -80,14 +90,16 @@ class EntryMultiQuestionDispatchTest {
         TrialMemoryCoordinator memory = mock(TrialMemoryCoordinator.class);
         SystemPromptAssembler prompts = mock(SystemPromptAssembler.class);
         workflowTargets = mock(WorkflowTargetRunner.class);
+        schemePlanCoordinator = mock(SchemePlanCoordinator.class);
         pool = new ThreadPoolTaskExecutor();
         pool.setCorePoolSize(3);
         pool.setMaxPoolSize(3);
         pool.setQueueCapacity(16);
         pool.initialize();
+        // 入口以外的方案由方案主排人：窄测按真实装配注入规划器桩，缺它内层会明确失败
         executor = new RouterTrialExecutor(mock(AgentRouteRepository.class), agents, loader, react, prompts,
                 limitResolver, memory, mock(PlanTrialExecutor.class), new ChildPlanApprovalRegistry(), pool,
-                workflowTargets);
+                workflowTargets, schemePlanCoordinator, null);
 
         when(limitResolver.resolve(nullable(AgentDef.class))).thenReturn(limits);
         when(memory.recallDurable(any(), any())).thenReturn(new TrialMemoryCoordinator.Augmented("", List.of()));
@@ -104,12 +116,20 @@ class EntryMultiQuestionDispatchTest {
         when(agents.findByIds(any())).thenReturn(List.of(
                 agent(POLICY_ID, "制度知识专家", "检索制度与知识"),
                 agent(REPORT_ID, "报告撰写专家", "起草正式报告")));
-        when(react.execute(any(), anyString(), anyLong(), anyLong(), any())).thenReturn(turn("子答"));
+        // 子执行同时交出结论：计划里的普通成员缺结论会停在这一位，窄测没有停等边界
+        when(react.execute(any(), anyString(), anyLong(), anyLong(), any())).thenAnswer(invocation -> {
+            sealMemberConclusion();
+            return turn("子答");
+        });
+        // 方案主桩：把本轮候选按方案顺序排成一份无依赖计划
+        when(schemePlanCoordinator.plan(any(), any(), any(), anyString(), anyString(), anyList(), anyLong(),
+                anyLong(), any(), any(), any(), anyInt()))
+                .thenAnswer(invocation -> planAll(invocation.getArgument(5), invocation.getArgument(3)));
         when(react.judge(any(), anyString(), anyString(), any())).thenAnswer(invocation -> {
             String prompt = invocation.getArgument(1);
             String user = invocation.getArgument(2);
             if (prompt.contains("制度知识专家")) {
-                // 方案内部仍按既有口径选人：这里只给一位，避免把内层也变多意图
+                // 内层方案已由方案主排人：这里只在入口 / 单兵链路被问到时给一位
                 return "[{\"route_key\":\"policy\",\"sub_query\":\"整理制度要点\"}]";
             }
             if (user.contains("工作流")) {
@@ -145,9 +165,12 @@ class EntryMultiQuestionDispatchTest {
         ArgumentCaptor<String> query = ArgumentCaptor.forClass(String.class);
         verify(workflowTargets, times(1)).run(any(), any(), query.capture(), anyLong(), anyLong(), anyLong(), any());
         assertTrue(query.getValue().contains("根据公司制度整理知识要点"), query.getValue());
-        // 方案内部也真的跑了：内层判路由 + 子执行都在
-        verify(react, atLeastOnce()).judge(any(), anyString(), anyString(), any());
+        // 方案内部也真的跑了：子执行照常上场。
+        // 这一问入口同时派了方案与工作流两路，内层是「多链」，按既有边界不进计划层
+        // （嵌套计划只在单链上开放），因此这里锁「内层真的跑起来」+「内层没有排计划」。
         verify(react, atLeastOnce()).execute(any(), anyString(), anyLong(), anyLong(), any());
+        verify(schemePlanCoordinator, times(0)).plan(any(), any(), any(), anyString(), anyString(), anyList(),
+                anyLong(), anyLong(), any(), any(), any(), anyInt());
         // 两问各自的正文都在终答里，且没有被跨问汇总成一段「方案结论」
         assertTrue(routed.turn().getAssistantText().contains("工作流已出报告"), routed.turn().getAssistantText());
     }
@@ -173,6 +196,10 @@ class EntryMultiQuestionDispatchTest {
         assertTrue(routed.summary().contains("企业综合台"), routed.summary());
         assertFalse(routed.summary().contains("制度要点与报告"), routed.summary());
         verify(workflowTargets, times(0)).run(any(), any(), anyString(), anyLong(), anyLong(), anyLong(), any());
+        // 这一问只派了一条链，内层处在可直接排计划的层级：由内层方案主排人，不再走判路由
+        verify(schemePlanCoordinator, times(1)).plan(any(), any(), any(), anyString(), anyString(), anyList(),
+                anyLong(), anyLong(), any(), any(), any(), anyInt());
+        verify(react, times(0)).judge(any(), any(), anyString(), any());
     }
 
     /** 单问制度咨询：仍由判路由选中的专家处理，入口块只有一条路线。 */
@@ -437,5 +464,30 @@ class EntryMultiQuestionDispatchTest {
         TrialTurn turn = new TrialTurn();
         turn.setAssistantText(text);
         return turn;
+    }
+
+    /**
+     * 方案主桩：把本轮候选按方案顺序排成一份无依赖计划。
+     *
+     * @param candidates 本轮候选
+     * @param userText   用户原文（作为每位成员的任务）
+     * @return 合法计划结果
+     */
+    private static SchemePlanCoordinator.PlanOutcome planAll(List<Candidate> candidates, String userText) {
+        List<MaPlanMember> members = new ArrayList<>();
+        for (Candidate candidate : candidates) {
+            String key = candidate.route() == null ? "" : candidate.route().getRouteKey();
+            members.add(new MaPlanMember(key, RouterTexts.childLabel(candidate.agent()),
+                    MaPlanMember.ROLE_WORK, userText, List.of()));
+        }
+        return new SchemePlanCoordinator.PlanOutcome(members, Map.of(), "{}");
+    }
+
+    /** 采集槽开着的成员直接交出结论，避免窄测走到「不允许停等」的缺结论失败。 */
+    private static void sealMemberConclusion() {
+        MemberConclusionCapture capture = MemberConclusionCaptureHolder.current();
+        if (capture != null) {
+            capture.accept(MemberConclusion.of("已按职责处理"));
+        }
     }
 }

@@ -77,4 +77,14 @@ class RuntimeLimitResolverTest {
         assertEquals(5_000L, limits.timeoutMs());
         assertTrue(limits.timeoutMs() <= props.getTimeoutMs().getMax());
     }
+
+    /**
+     * 方案整次超时：留空用平台默认，填了与硬顶取小。
+     */
+    @Test
+    void schemeRoundTimeoutUsesDefaultWhenBlankAndCapsWhenSet() {
+        assertEquals(props.getTimeoutMs().getDefault(), resolver.schemeRoundTimeoutMs(null));
+        assertEquals(600_000L, resolver.schemeRoundTimeoutMs(600_000L));
+        assertEquals(props.getTimeoutMs().getMax(), resolver.schemeRoundTimeoutMs(props.getTimeoutMs().getMax() + 1));
+    }
 }

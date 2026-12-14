@@ -2,7 +2,6 @@ package com.agenthub.runtime.application;
 
 import com.agenthub.agent.domain.model.AgentDef;
 import com.agenthub.agent.domain.model.AgentQuery;
-import com.agenthub.agent.domain.model.AgentRunMode;
 import com.agenthub.agent.domain.model.AgentRuntimeConfig;
 import com.agenthub.agent.domain.model.AgentStatus;
 import com.agenthub.agent.domain.model.MaDef;
@@ -347,31 +346,18 @@ public class TrialSessionQueryService {
     /**
      * 方案是否会在本轮生成「本轮计划」。
      *
-     * <p>判据与 {@code RouterThenSequenceTopology.planAllowedAtDepth} 对齐，不能只看配置 JSON 里
-     * 残留的模板码：
-     * <ul>
-     *   <li>库内顶层模板必须是 {@code ROUTER_THEN_SEQUENCE}（历史固定串行虽在运行时收成串行，
-     *       但不生成本轮计划，右栏不能跟着隐藏明细）；</li>
-     *   <li>平台默认接待与入口模板不生成计划，它们只做识别与分发；</li>
-     *   <li>方案配置里的「本轮计划」开关必须打开。</li>
-     * </ul>
+     * <p>入口以外一律生成，右栏在计划帧到达前就进入计划卡，避免先闪出旧的执行明细。
+     * 平台默认接待与入口模板不生成计划，它们只做识别与分发。不按库里的协作模式或开关另开一套。
      *
      * @param ma 方案定义；可空
      * @return true 表示右栏应只留本轮计划卡（计划帧未到也先收口）
      */
     private boolean roundPlanEnabledOf(MaDef ma) {
-        if (ma == null || ma.getConfigJson() == null || ma.getConfigJson().isBlank()) {
+        if (ma == null || Integer.valueOf(1).equals(ma.getIsReceptionDefault())
+                || AgentRuntimeConfig.isEntryRouterTemplate(ma.getTemplate())) {
             return false;
         }
-        // 顶层模板是权威值：配置 JSON 里的同名字段可能落后于方案保存后的模板
-        String template = ma.getTemplate();
-        if (!AgentRuntimeConfig.TEMPLATE_ROUTER_THEN_SEQUENCE.equals(template)
-                || AgentRuntimeConfig.isEntryRouterTemplate(template)
-                || Integer.valueOf(1).equals(ma.getIsReceptionDefault())) {
-            return false;
-        }
-        AgentRuntimeConfig config = AgentRuntimeConfig.parse(ma.getConfigJson(), AgentRunMode.ROUTER.name());
-        return config.maRoundPlanOn();
+        return true;
     }
 
     /**

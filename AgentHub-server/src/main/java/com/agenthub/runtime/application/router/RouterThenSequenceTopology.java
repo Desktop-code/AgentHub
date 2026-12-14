@@ -189,7 +189,7 @@ public final class RouterThenSequenceTopology {
         long deadlineNanos = System.nanoTime() + Math.max(parentLimits.timeoutMs(), 1000L) * 1_000_000L;
         ObsTraceScope trace = ObsTraceHolder.current();
         RouteSpan route = RouteSpan.open(trace, "router-then-sequence", rootId);
-        // 本轮计划只在业务方案打开；智能网关 / 旧方案 / 嵌套层保持现网行为
+            // 本轮计划：入口以外的业务方案一律生成；智能网关 / 入口 / 嵌套过深不生成
         SchemeRoundPlanTracker roundPlan = null;
         try {
             RouterClock.assertBefore(deadlineNanos);
@@ -205,9 +205,9 @@ public final class RouterThenSequenceTopology {
             }
             int cap = runtime.maxRouteChildrenOrDefault();
             /*
-             * 本轮计划层：业务方案 + 路由后串行 + 方案开关打开，且位于可直接停等的层级。
-             * 打开后不再走「判路由命中 → 代码按候选顺序组名单」，而是让方案主一次产出
-             * 结构化计划（成员、顺序、依赖）；判路由调用直接跳过，避免两套排人逻辑打架。
+             * 本轮计划层：入口以外的业务方案，且位于可直接停等的层级。
+             * 不再走「判路由命中 → 代码按候选顺序组名单」，而是让方案主一次产出
+             * 结构化计划（成员、依赖；并行或串行看 dependsOn）；判路由调用直接跳过。
              */
             boolean planLayer = planAllowedAtDepth(spec, runtime, MaNestedContext.depth(),
                     SoleChainHolder.allows(), MaRoundPlanScope.current() != null);
@@ -406,8 +406,22 @@ public final class RouterThenSequenceTopology {
     }
 
     /**
-     * 是否在这一层生成本轮计划：业务方案 + 路由后串行 + 方案开关打开，
-     * 且位于「可以直接停等」的层级。
+     * 入口以外的业务方案是否由方案主排人。
+     *
+     * <p>不看库里的协作模式，也不看「生成本轮计划」开关：旧的意图路由分发、以及开关关着的方案，
+     * 开跑同样生成计划。入口模板和平台默认接待仍只做识别与分发。旧 Agent 试跑（没有方案来源）不在此列。
+     *
+     * @param spec 方案执行来源；可空
+     * @return true 表示这一层应走方案主计划
+     */
+    public static boolean businessSchemePlans(MaRunSpec spec) {
+        return spec != null
+                && !spec.receptionDefault()
+                && !AgentRuntimeConfig.isEntryRouterTemplate(spec.template());
+    }
+
+    /**
+     * 是否在这一层生成本轮计划：入口以外的业务方案一律生成，且位于「可以直接停等」的层级。
      *
      * <p>为什么允许 depth=1：主页对话挂的是入口方案（智能网关），真正执行业务方案的是
      * 嵌套一层的方案拓扑。若这里只认根层，主页永远没有计划卡，停等却已在 depth=1 开启，
@@ -420,9 +434,10 @@ public final class RouterThenSequenceTopology {
      *       计划覆盖掉——两层业务方案嵌套不在本刀范围。</li>
      * </ul>
      * 智能网关 / 入口模板本身永不生成计划：入口只做识别与分发。
+     * 并行还是串行不在方案上另选，由方案主写进本轮计划的依赖。
      *
      * @param spec          方案执行来源；旧 Agent 试跑为空
-     * @param runtime       已归一化配置
+     * @param runtime       已归一化配置；入口以外不再用它决定是否生成计划
      * @param depth         当前嵌套层级
      * @param soleChain     外层是否只派了这一条链
      * @param planBound     当前线程是否已绑定外层计划
@@ -430,18 +445,10 @@ public final class RouterThenSequenceTopology {
      */
     static boolean planAllowedAtDepth(MaRunSpec spec, AgentRuntimeConfig runtime, int depth,
                                       boolean soleChain, boolean planBound) {
-        if (spec == null || spec.receptionDefault()
-                || AgentRuntimeConfig.isEntryRouterTemplate(spec.template())
-                || !AgentRuntimeConfig.TEMPLATE_ROUTER_THEN_SEQUENCE.equals(spec.template())
-                || !runtime.isRouterThenSequence() || !runtime.maRoundPlanOn()) {
+        if (!businessSchemePlans(spec)) {
             return false;
         }
-        // 方案自带配置是「执行时覆盖 config」的权威口径：两处任一说关闭都不生成，
-        // 避免上游传入的 runtime 与方案实际模板 / 开关不一致时凭空多出计划卡
-        AgentRuntimeConfig specRuntime = spec.runtime();
-        if (specRuntime != null && (!specRuntime.isRouterThenSequence() || !specRuntime.maRoundPlanOn())) {
-            return false;
-        }
+        // runtime 留在签名上，既有调用点不用改形；入口以外是否排人不再读模板或开关
         if (depth == 0) {
             return true;
         }
