@@ -1,7 +1,7 @@
 package com.agenthub.runtime.application.router;
 
+import com.agenthub.runtime.domain.service.modelreply.ModelReplyJson;
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.util.Iterator;
 import java.util.Optional;
@@ -20,8 +20,6 @@ import java.util.Optional;
  * </ul>
  */
 public final class MaRoundSummaryTexts {
-
-    private static final ObjectMapper JSON = new ObjectMapper();
 
     /** 综述正文硬顶：只求一段短说明，超长截断，不把模型写成第二篇长文。 */
     static final int SUMMARY_LIMIT = 600;
@@ -63,7 +61,7 @@ public final class MaRoundSummaryTexts {
      * @return 结构化输入；没有可用字段时为空串
      */
     public static String summaryInput(String closingJson) {
-        JsonNode root = readObject(closingJson);
+        JsonNode root = ModelReplyJson.strictObject(closingJson);
         if (root == null) {
             return "";
         }
@@ -91,11 +89,12 @@ public final class MaRoundSummaryTexts {
      * @return 综述正文；空回复或不可用时为空
      */
     public static Optional<String> parse(String reply) {
-        String raw = stripFence(reply);
+        ModelReplyJson.FencedObject parsed = ModelReplyJson.fencedObject(reply);
+        String raw = parsed.text();
         if (raw.isEmpty()) {
             return Optional.empty();
         }
-        JsonNode root = readObject(raw);
+        JsonNode root = parsed.object();
         if (root != null) {
             return clip(textOf(root.path("summary")));
         }
@@ -189,37 +188,6 @@ public final class MaRoundSummaryTexts {
             return String.format("%.1f KB", kb);
         }
         return String.format("%.1f MB", kb / 1024.0);
-    }
-
-    /** 去掉模型偶尔包上的 ``` 代码围栏。 */
-    private static String stripFence(String raw) {
-        String text = raw == null ? "" : raw.trim();
-        if (!text.startsWith("```")) {
-            return text;
-        }
-        int firstBreak = text.indexOf('\n');
-        if (firstBreak < 0) {
-            return "";
-        }
-        String body = text.substring(firstBreak + 1).trim();
-        if (body.endsWith("```")) {
-            body = body.substring(0, body.length() - 3).trim();
-        }
-        return body;
-    }
-
-    /** 解析 JSON 对象；空 / 非法 / 非对象都返回 null。 */
-    private static JsonNode readObject(String raw) {
-        String text = raw == null ? "" : raw.trim();
-        if (!text.startsWith("{")) {
-            return null;
-        }
-        try {
-            JsonNode node = JSON.readTree(text);
-            return node != null && node.isObject() ? node : null;
-        } catch (Exception ex) {
-            return null;
-        }
     }
 
     private static String textOf(JsonNode node) {

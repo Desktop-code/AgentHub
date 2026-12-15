@@ -1,5 +1,6 @@
 package com.agenthub.runtime.domain.service;
 
+import com.agenthub.runtime.domain.service.modelreply.ModelReplyJson;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -65,7 +66,7 @@ public final class CompeteVerdictParser {
         }
         // 只要回复里出现过结构化 JSON，就只按 JSON 解析：不再退回「全文包含 key」，
         // 否则 "reason" 里的 a 这类字符会被误判成赢家
-        Optional<JsonNode> root = extractJsonNode(reply);
+        Optional<JsonNode> root = ModelReplyJson.firstValue(reply);
         if (root.isPresent()) {
             return tryParseJson(root.get(), keyByLower);
         }
@@ -130,40 +131,6 @@ public final class CompeteVerdictParser {
             }
         }
         return best == null ? Optional.empty() : Optional.of(new Verdict(best, ""));
-    }
-
-    private static Optional<JsonNode> extractJsonNode(String reply) {
-        String text = reply.trim();
-        // 容忍模型包一层 markdown 代码块
-        if (text.startsWith("```")) {
-            int firstNl = text.indexOf('\n');
-            int lastFence = text.lastIndexOf("```");
-            if (firstNl > 0 && lastFence > firstNl) {
-                text = text.substring(firstNl + 1, lastFence).trim();
-            }
-        }
-        int objStart = text.indexOf('{');
-        int arrayStart = text.indexOf('[');
-        int start;
-        char endChar;
-        if (objStart >= 0 && (arrayStart < 0 || objStart <= arrayStart)) {
-            start = objStart;
-            endChar = '}';
-        } else if (arrayStart >= 0) {
-            start = arrayStart;
-            endChar = ']';
-        } else {
-            return Optional.empty();
-        }
-        int end = text.lastIndexOf(endChar);
-        if (end <= start) {
-            return Optional.empty();
-        }
-        try {
-            return Optional.of(JSON.readTree(text.substring(start, end + 1)));
-        } catch (Exception ex) {
-            return Optional.empty();
-        }
     }
 
     private static String firstText(JsonNode node, String... fields) {

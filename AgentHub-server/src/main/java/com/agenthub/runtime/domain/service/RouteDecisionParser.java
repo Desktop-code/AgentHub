@@ -1,5 +1,6 @@
 package com.agenthub.runtime.domain.service;
 
+import com.agenthub.runtime.domain.service.modelreply.ModelReplyJson;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -107,7 +108,7 @@ public final class RouteDecisionParser {
     }
 
     private static List<Item> tryParseJson(String reply, Map<String, String> keyByLower, int cap, String fallback) {
-        Optional<JsonNode> root = extractJsonNode(reply);
+        Optional<JsonNode> root = ModelReplyJson.firstValue(reply);
         if (root.isEmpty()) {
             return List.of();
         }
@@ -210,43 +211,6 @@ public final class RouteDecisionParser {
             return List.of();
         }
         return List.of(new Item(bestKey, fallback));
-    }
-
-    private static Optional<JsonNode> extractJsonNode(String reply) {
-        if (reply == null || reply.isBlank()) {
-            return Optional.empty();
-        }
-        String text = reply.trim();
-        // 容忍模型包一层 markdown 代码块
-        if (text.startsWith("```")) {
-            int firstNl = text.indexOf('\n');
-            int lastFence = text.lastIndexOf("```");
-            if (firstNl > 0 && lastFence > firstNl) {
-                text = text.substring(firstNl + 1, lastFence).trim();
-            }
-        }
-        int arrayStart = text.indexOf('[');
-        int objStart = text.indexOf('{');
-        int start;
-        char endChar;
-        if (arrayStart >= 0 && (objStart < 0 || arrayStart < objStart)) {
-            start = arrayStart;
-            endChar = ']';
-        } else if (objStart >= 0) {
-            start = objStart;
-            endChar = '}';
-        } else {
-            return Optional.empty();
-        }
-        int end = text.lastIndexOf(endChar);
-        if (end <= start) {
-            return Optional.empty();
-        }
-        try {
-            return Optional.of(JSON.readTree(text.substring(start, end + 1)));
-        } catch (Exception ex) {
-            return Optional.empty();
-        }
     }
 
     private static String textOf(JsonNode node, String field) {

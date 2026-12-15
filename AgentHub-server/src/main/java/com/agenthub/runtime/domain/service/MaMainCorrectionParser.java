@@ -1,8 +1,8 @@
 package com.agenthub.runtime.domain.service;
 
 import com.agenthub.runtime.domain.model.MaMainVerdict;
+import com.agenthub.runtime.domain.service.modelreply.ModelReplyJson;
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.util.Locale;
 import java.util.Optional;
@@ -23,8 +23,6 @@ import java.util.Optional;
  */
 public final class MaMainCorrectionParser {
 
-    private static final ObjectMapper JSON = new ObjectMapper();
-
     /** 原因只进短交接下方与停等问题，超长截断。 */
     private static final int REASON_LIMIT = 120;
 
@@ -42,7 +40,7 @@ public final class MaMainCorrectionParser {
         if (reply == null || reply.isBlank()) {
             return Optional.empty();
         }
-        Optional<JsonNode> root = extractJsonNode(reply);
+        Optional<JsonNode> root = ModelReplyJson.firstObject(reply);
         if (root.isEmpty() || !root.get().isObject()) {
             return Optional.empty();
         }
@@ -72,28 +70,6 @@ public final class MaMainCorrectionParser {
                     MaMainVerdict.Kind.NEED_USER;
             default -> null;
         };
-    }
-
-    private static Optional<JsonNode> extractJsonNode(String reply) {
-        String text = reply.trim();
-        // 容忍模型包一层 markdown 代码块
-        if (text.startsWith("```")) {
-            int firstNl = text.indexOf('\n');
-            int lastFence = text.lastIndexOf("```");
-            if (firstNl > 0 && lastFence > firstNl) {
-                text = text.substring(firstNl + 1, lastFence).trim();
-            }
-        }
-        int start = text.indexOf('{');
-        int end = text.lastIndexOf('}');
-        if (start < 0 || end <= start) {
-            return Optional.empty();
-        }
-        try {
-            return Optional.of(JSON.readTree(text.substring(start, end + 1)));
-        } catch (Exception ex) {
-            return Optional.empty();
-        }
     }
 
     private static String firstText(JsonNode node, String... fields) {

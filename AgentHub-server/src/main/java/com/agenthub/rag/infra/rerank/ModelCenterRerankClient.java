@@ -5,6 +5,7 @@ import com.agenthub.model.application.ModelOutboundFactory;
 import com.agenthub.model.domain.model.ModelCapability;
 import com.agenthub.model.domain.model.ModelInstance;
 import com.agenthub.model.domain.model.ModelProtocol;
+import com.agenthub.model.domain.service.ModelProtocols;
 import com.agenthub.model.domain.model.ModelProvider;
 import com.agenthub.model.domain.repository.ModelCredentialRepository;
 import com.agenthub.model.domain.repository.ModelInstanceRepository;
@@ -179,7 +180,7 @@ public class ModelCenterRerankClient implements RerankClient {
 
     private ModelProtocol parseProtocol(ModelProvider provider) {
         try {
-            return ModelProtocol.valueOf(provider.getProtocol().trim().toUpperCase());
+            return ModelProtocols.parse(provider.getProtocol());
         } catch (Exception ex) {
             throw new RerankException("供应商协议非法：" + provider.getProtocol());
         }

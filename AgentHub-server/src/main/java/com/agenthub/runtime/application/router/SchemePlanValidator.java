@@ -1,8 +1,8 @@
 package com.agenthub.runtime.application.router;
 
 import com.agenthub.runtime.domain.model.MaPlanMember;
+import com.agenthub.runtime.domain.service.modelreply.ModelReplyJson;
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
@@ -35,8 +35,6 @@ import java.util.Set;
 public class SchemePlanValidator {
 
     private static final Logger log = LoggerFactory.getLogger(SchemePlanValidator.class);
-
-    private static final ObjectMapper JSON = new ObjectMapper();
 
     /** 单个 task 的最大字符数：计划卡只承载一句话，不写长文。 */
     static final int MAX_TASK_CHARS = 500;
@@ -202,29 +200,22 @@ public class SchemePlanValidator {
      * @return JSON 根；失败时 null
      */
     private static JsonNode readJson(String raw, List<String> errors) {
-        String text = raw == null ? "" : raw.trim();
-        if (text.startsWith("```")) {
-            int firstLine = text.indexOf('\n');
-            int lastFence = text.lastIndexOf("```");
-            if (firstLine >= 0 && lastFence > firstLine) {
-                text = text.substring(firstLine + 1, lastFence).trim();
+        ModelReplyJson.WholeJson result = ModelReplyJson.wholeJson(raw);
+        return switch (result.outcome()) {
+            case PARSED -> result.node();
+            case EMPTY -> {
+                errors.add("方案主没有输出计划 JSON");
+                yield null;
             }
-        }
-        if (text.isEmpty()) {
-            errors.add("方案主没有输出计划 JSON");
-            return null;
-        }
-        try {
-            JsonNode root = JSON.readTree(text);
-            if (root == null || (!root.isObject() && !root.isArray())) {
+            case NOT_STRUCTURED -> {
                 errors.add("计划 JSON 不是对象或数组");
-                return null;
+                yield null;
             }
-            return root;
-        } catch (Exception ex) {
-            errors.add("计划 JSON 解析失败：" + ex.getClass().getSimpleName());
-            return null;
-        }
+            case MALFORMED -> {
+                errors.add("计划 JSON 解析失败：" + result.parseError());
+                yield null;
+            }
+        };
     }
 
     /**

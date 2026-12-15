@@ -1,6 +1,7 @@
 package com.agenthub.runtime.model.acl.impl;
 
 import com.agenthub.model.domain.model.ModelProtocol;
+import com.agenthub.model.domain.service.ModelProtocols;
 import com.agenthub.runtime.model.acl.ModelProviderAdapter;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.netty.channel.ChannelOption;
@@ -106,7 +107,7 @@ public class ModelAdapterFactory {
         }
         ModelProtocol parsed;
         try {
-            parsed = ModelProtocol.valueOf(protocol.trim().toUpperCase());
+            parsed = ModelProtocols.parse(protocol);
         } catch (IllegalArgumentException ex) {
             throw new IllegalArgumentException("未知的供应商协议 " + protocol, ex);
         }

@@ -5,6 +5,7 @@ import com.agenthub.model.application.ModelOutboundFactory;
 import com.agenthub.model.domain.model.ModelCapability;
 import com.agenthub.model.domain.model.ModelInstance;
 import com.agenthub.model.domain.model.ModelProtocol;
+import com.agenthub.model.domain.service.ModelProtocols;
 import com.agenthub.model.domain.model.ModelProvider;
 import com.agenthub.model.domain.repository.ModelInstanceRepository;
 import com.agenthub.model.domain.repository.ModelProviderRepository;
@@ -35,7 +36,6 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -240,7 +240,7 @@ public class ModelCenterEmbeddingClient implements EmbeddingClient {
             throw new EmbeddingException("Embedding 供应商未配置协议");
         }
         try {
-            return ModelProtocol.valueOf(provider.getProtocol().trim().toUpperCase(Locale.ROOT));
+            return ModelProtocols.parse(provider.getProtocol());
         } catch (IllegalArgumentException ex) {
             throw new EmbeddingException("Embedding 供应商协议非法：" + provider.getProtocol());
         }

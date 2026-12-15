@@ -1,7 +1,7 @@
 package com.agenthub.runtime.domain.service;
 
+import com.agenthub.runtime.domain.service.modelreply.ModelReplyJson;
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.util.Locale;
 import java.util.Optional;
@@ -18,8 +18,6 @@ import java.util.Optional;
  * 失败信息由调用方记到 obs（{@code ma.critic_parse=fail}），用户侧仍拿到可用执行稿。
  */
 public final class CriticVerdictParser {
-
-    private static final ObjectMapper JSON = new ObjectMapper();
 
     /** 通过：终稿＝当前执行稿 */
     public static final String DECISION_ACCEPT = "ACCEPT";
@@ -64,7 +62,7 @@ public final class CriticVerdictParser {
      * @return 判定；永不为 null
      */
     public static Verdict parse(String reply) {
-        Optional<JsonNode> root = extractJsonObject(reply);
+        Optional<JsonNode> root = ModelReplyJson.firstObject(reply);
         if (root.isEmpty() || !root.get().isObject()) {
             return new Verdict(DECISION_ACCEPT, "", false);
         }
@@ -79,37 +77,6 @@ public final class CriticVerdictParser {
             return new Verdict(DECISION_ACCEPT, feedback, true);
         }
         return new Verdict(DECISION_REVISE, feedback.isEmpty() ? DEFAULT_FEEDBACK : feedback, true);
-    }
-
-    /**
-     * 抽第一个 JSON 对象：容忍 markdown 代码块与前后废话，取首个 '{' 到末个 '}'。
-     *
-     * @param reply 模型原文
-     * @return 解析成功的 JSON 根节点；没有 '{' 或解析失败为空
-     */
-    private static Optional<JsonNode> extractJsonObject(String reply) {
-        if (reply == null || reply.isBlank()) {
-            return Optional.empty();
-        }
-        String text = reply.trim();
-        // 模型常包一层 ```json 围栏：先剥围栏，避免把围栏当成 JSON 内容
-        if (text.startsWith("```")) {
-            int firstNl = text.indexOf('\n');
-            int lastFence = text.lastIndexOf("```");
-            if (firstNl > 0 && lastFence > firstNl) {
-                text = text.substring(firstNl + 1, lastFence).trim();
-            }
-        }
-        int start = text.indexOf('{');
-        int end = text.lastIndexOf('}');
-        if (start < 0 || end <= start) {
-            return Optional.empty();
-        }
-        try {
-            return Optional.of(JSON.readTree(text.substring(start, end + 1)));
-        } catch (Exception ex) {
-            return Optional.empty();
-        }
     }
 
     private static String textOf(JsonNode node, String field) {
