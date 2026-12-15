@@ -1,8 +1,8 @@
 package com.agenthub.runtime.domain.service;
 
 import com.agenthub.runtime.domain.model.PlanStep;
+import com.agenthub.runtime.domain.service.modelreply.ModelReplyJson;
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -17,8 +17,6 @@ import java.util.Optional;
  * 解析不出任何有效步骤时返回空列表，由调用方决定降级（退化为单步 ReAct）。
  */
 public final class PlanOutputParser {
-
-    private static final ObjectMapper JSON = new ObjectMapper();
 
     /** 单步标题上限，超出截断，避免模型把整段正文塞进标题 */
     private static final int TITLE_MAX = 120;
@@ -36,7 +34,7 @@ public final class PlanOutputParser {
      */
     public static List<PlanStep> parse(String reply, int maxSteps) {
         int cap = Math.max(1, maxSteps);
-        Optional<JsonNode> root = extract(reply);
+        Optional<JsonNode> root = ModelReplyJson.firstValue(reply);
         if (root.isEmpty()) {
             return List.of();
         }
@@ -77,49 +75,6 @@ public final class PlanOutputParser {
             steps.add(new PlanStep(seq++, title, detail));
         }
         return steps;
-    }
-
-    /**
-     * 从可能包着 markdown 代码块或前后废话的文本里取第一个 JSON 数组/对象。
-     *
-     * @param reply 模型原文，可空
-     * @return 解析成功的节点；失败为空
-     */
-    private static Optional<JsonNode> extract(String reply) {
-        if (reply == null || reply.isBlank()) {
-            return Optional.empty();
-        }
-        String text = reply.trim();
-        // 容忍 ```json ... ``` 包裹
-        if (text.startsWith("```")) {
-            int firstNl = text.indexOf('\n');
-            int lastFence = text.lastIndexOf("```");
-            if (firstNl > 0 && lastFence > firstNl) {
-                text = text.substring(firstNl + 1, lastFence).trim();
-            }
-        }
-        int arrayStart = text.indexOf('[');
-        int objStart = text.indexOf('{');
-        int start;
-        char endChar;
-        if (arrayStart >= 0 && (objStart < 0 || arrayStart < objStart)) {
-            start = arrayStart;
-            endChar = ']';
-        } else if (objStart >= 0) {
-            start = objStart;
-            endChar = '}';
-        } else {
-            return Optional.empty();
-        }
-        int end = text.lastIndexOf(endChar);
-        if (end <= start) {
-            return Optional.empty();
-        }
-        try {
-            return Optional.of(JSON.readTree(text.substring(start, end + 1)));
-        } catch (Exception ex) {
-            return Optional.empty();
-        }
     }
 
     private static String textOf(JsonNode node, String field) {

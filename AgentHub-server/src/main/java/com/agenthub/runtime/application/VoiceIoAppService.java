@@ -7,6 +7,7 @@ import com.agenthub.model.domain.model.ModelCapability;
 import com.agenthub.model.domain.model.ModelCredential;
 import com.agenthub.model.domain.model.ModelInstance;
 import com.agenthub.model.domain.model.ModelProtocol;
+import com.agenthub.model.domain.service.ModelProtocols;
 import com.agenthub.model.domain.model.ModelProvider;
 import com.agenthub.model.domain.model.SpeechRequest;
 import com.agenthub.model.domain.repository.ModelCredentialRepository;
@@ -201,7 +202,7 @@ public class VoiceIoAppService {
             return ModelProtocol.CUSTOM;
         }
         try {
-            return ModelProtocol.valueOf(raw.trim().toUpperCase(Locale.ROOT));
+            return ModelProtocols.parse(raw);
         } catch (IllegalArgumentException ex) {
             return ModelProtocol.CUSTOM;
         }

@@ -11,9 +11,9 @@ import com.agenthub.runtime.domain.model.MaRunSpec;
 import com.agenthub.runtime.domain.model.MeterScope;
 import com.agenthub.runtime.domain.service.TrialFailure;
 import com.agenthub.runtime.domain.service.TrialProgress;
+import com.agenthub.runtime.domain.service.modelreply.ModelReplyJson;
 import com.agenthub.runtime.infra.agentscope.ReActTrialExecutor;
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -52,8 +52,6 @@ import java.util.Set;
 public class MaDynamicAdd {
 
     private static final Logger log = LoggerFactory.getLogger(MaDynamicAdd.class);
-
-    private static final ObjectMapper JSON = new ObjectMapper();
 
     private final ReActTrialExecutor react;
     private final SchemePlanPromptFactory prompts;
@@ -538,23 +536,8 @@ public class MaDynamicAdd {
      * @return 根节点；不可解析时 null
      */
     private static JsonNode readJson(String raw) {
-        String text = raw == null ? "" : raw.trim();
-        if (text.startsWith("```")) {
-            int firstLine = text.indexOf('\n');
-            int lastFence = text.lastIndexOf("```");
-            if (firstLine >= 0 && lastFence > firstLine) {
-                text = text.substring(firstLine + 1, lastFence).trim();
-            }
-        }
-        if (text.isEmpty()) {
-            return null;
-        }
-        try {
-            JsonNode root = JSON.readTree(text);
-            return root == null || (!root.isObject() && !root.isArray()) ? null : root;
-        } catch (Exception ex) {
-            return null;
-        }
+        ModelReplyJson.WholeJson result = ModelReplyJson.wholeJson(raw);
+        return result.outcome() == ModelReplyJson.WholeOutcome.PARSED ? result.node() : null;
     }
 
     /**
