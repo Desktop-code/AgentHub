@@ -250,19 +250,6 @@ public class TrialBindingLoader {
     }
 
     /**
-     * 前置校验：对话主模型必须在。带图与否都要查——没有 CHAT 模型时任何一轮都跑不起来，
-     * 提前用明确文案拒绝，好过让后续装配抛一句「Agent 没有可用的对话模型」。
-     *
-     * @param agentId Agent
-     * @return CHAT 槽可用实例 id
-     * @throws TrialFailure CHAT 槽未绑定可用模型
-     */
-    public Long requireChatModel(Long agentId) {
-        return findChatModel(agentId).orElseThrow(() -> new TrialFailure(
-                "当前 Agent 未配置对话(CHAT)模型，无法执行。请前往「模型配置」Tab 绑定 CHAT 模型。"));
-    }
-
-    /**
      * 解析详情（含 failover_priority / degraded_purpose），供观测。
      *
      * @param agentId Agent

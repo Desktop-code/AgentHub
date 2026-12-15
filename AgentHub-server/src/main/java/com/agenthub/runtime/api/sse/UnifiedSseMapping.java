@@ -91,12 +91,4 @@ public final class UnifiedSseMapping {
             case LENGTH, CONTENT_FILTER, ERROR, TIMEOUT, CANCELLED -> "FAILED";
         };
     }
-
-    /**
-     * @param reason 统一结束原因，可空
-     * @return 是否属于「降级/异常」结束，供出站层决定是否补 error 提示
-     */
-    public static boolean isDegraded(UnifiedFinishReason reason) {
-        return reason != null && !"SUCCESS".equals(legacyStatus(reason));
-    }
 }

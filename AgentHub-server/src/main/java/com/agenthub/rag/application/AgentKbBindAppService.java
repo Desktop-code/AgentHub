@@ -151,16 +151,6 @@ public class AgentKbBindAppService {
     }
 
     /**
-     * 知识库被删除时清理全部绑定，避免留下指向不存在库的悬空行。
-     *
-     * @param kbId       知识库
-     * @param operatorId 操作人
-     */
-    public void removeByKbId(Long kbId, Long operatorId) {
-        binds.logicalDeleteByKbId(kbId, operatorId);
-    }
-
-    /**
      * 取某 Agent 当前可用的知识库（运行时用）。
      * <p>
      * 过滤顺序：绑定启用 → KB 可访问 → KB 状态与隔离模式可用。

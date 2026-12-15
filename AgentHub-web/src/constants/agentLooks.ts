@@ -188,9 +188,6 @@ export const AGENT_COLOR_OPTIONS: string[] = [
   '#64748B'
 ]
 
-/** 未配置颜色时的默认色（主题紫） */
-export const AGENT_DEFAULT_COLOR = '#635BFF'
-
 /** 用户气泡未上传头像时的中性底色 */
 export const USER_AVATAR_FALLBACK_COLOR = '#94A3B8'
 

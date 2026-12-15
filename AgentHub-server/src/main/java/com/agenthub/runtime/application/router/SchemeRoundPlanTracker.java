@@ -725,15 +725,6 @@ public final class SchemeRoundPlanTracker {
     }
 
     /**
-     * @param stepIndex 步序号（从 1 开始）
-     * @return true 表示该步是闸门角色
-     */
-    public synchronized boolean isGateStep(int stepIndex) {
-        MaPlanMember member = memberAt(stepIndex);
-        return member != null && MaPlanMember.ROLE_GATE.equals(member.role());
-    }
-
-    /**
      * @param key 路由键
      * @return 步序号；不在计划里返回 0
      */

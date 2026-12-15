@@ -32,16 +32,6 @@ export function citationsOf(card: ParticipantCard): WorkbenchCitationView[] {
 }
 
 /**
- * 正文已经落地时，引用贴在结果框里。
- *
- * @param card 参与者卡片
- * @return true 表示画在结果框内部
- */
-export function hasAnswerCitations(card: ParticipantCard): boolean {
-  return !!card.answer && citationsOf(card).length > 0
-}
-
-/**
  * 工作流产物区已经有正文时，引用贴在那一块结果下面。
  *
  * @param card 参与者卡片
@@ -49,17 +39,4 @@ export function hasAnswerCitations(card: ParticipantCard): boolean {
  */
 export function hasWorkflowCitations(card: ParticipantCard): boolean {
   return !!(card.workflow?.answer || '').trim() && citationsOf(card).length > 0
-}
-
-/**
- * 这一步已经结束，但没有成文正文。出处仍挂在原卡上，不插进还在生成的过程里。
- *
- * @param card 参与者卡片
- * @return true 表示在结果框外单独挂引用
- */
-export function hasOrphanCitations(card: ParticipantCard): boolean {
-  if (card.answer || (card.workflow?.answer || '').trim() || card.pending === true) {
-    return false
-  }
-  return citationsOf(card).length > 0
 }

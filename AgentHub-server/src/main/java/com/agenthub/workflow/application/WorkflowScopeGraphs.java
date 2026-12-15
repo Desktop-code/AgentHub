@@ -109,20 +109,6 @@ public final class WorkflowScopeGraphs {
     }
 
     /**
-     * 去掉范围前缀，还原用户原始编码。
-     *
-     * @param prefix 范围前缀
-     * @param value  可能带前缀的 id / code / 文案
-     * @return 还原后的值；没有前缀时原样返回
-     */
-    public static String unprefix(String prefix, String value) {
-        if (value == null || value.isEmpty() || prefix == null || prefix.isEmpty()) {
-            return value == null ? "" : value;
-        }
-        return value.replace(prefix, "");
-    }
-
-    /**
      * 复制一张图并给节点 id / code 加范围前缀；边 id 不变，source / target 改成前缀后的 id。
      *
      * <p>节点展示名保持用户原文；没有名字的节点用原始 code 兜底，避免步骤卡只剩一串前缀。

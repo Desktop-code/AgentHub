@@ -744,13 +744,6 @@ public class AgentRuntimeConfig {
     }
 
     /**
-     * @return 本方案是否启用投票选优（模板合法且汇总码为 VOTE）
-     */
-    public boolean voteModeOn() {
-        return answerModeEnum() == RouterAnswerMode.VOTE;
-    }
-
-    /**
      * @return 单意图是否继承父历史；空视为 true（与现网一致）
      */
     public boolean allowParentHistoryWhenSingleOn() {

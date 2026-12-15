@@ -79,13 +79,6 @@ public class WorkflowRunClockKeeper {
     }
 
     /**
-     * @return 平台硬顶（毫秒），来自 {@code agenthub.workflow.wall-ms}
-     */
-    public long platformWallMs() {
-        return properties.effectiveWallMs();
-    }
-
-    /**
      * 建本轮时限账本：上限 = min(工作流配置, 平台硬顶)，截止时刻首次调度时落库。
      *
      * <p>为什么截止要落库而不是每次调度现算：卡片要能刷新、离开再进、回放。

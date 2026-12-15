@@ -242,16 +242,6 @@ public class RagSearchTool {
     }
 
     /**
-     * 供排障：当前 Agent 的可用知识库数量（不进模型）。
-     *
-     * @param agentId Agent
-     * @return 可用库数
-     */
-    public int usableKbCount(Long agentId) {
-        return binds.listUsableForAgent(agentId).size();
-    }
-
-    /**
      * 说明向量库实现类型，便于单测断言「DENSE_ONLY 也能跑」。
      *
      * @return 固定字符串

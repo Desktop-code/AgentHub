@@ -100,19 +100,4 @@ public class MaCandidate {
         }
         return TARGET_AGENT;
     }
-
-    /**
-     * 目标主键：MA 目标返回 maDefId，工作流目标返回 workflowDefId，Agent 目标返回 agentId。
-     *
-     * @return 目标主键；都没填时为空
-     */
-    public Long targetRefId() {
-        if (isMaTarget()) {
-            return maDefId;
-        }
-        if (isWorkflowTarget()) {
-            return workflowDefId;
-        }
-        return agentId;
-    }
 }

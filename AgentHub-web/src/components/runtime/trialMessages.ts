@@ -21,7 +21,6 @@ import type {
   TrialWorkspaceConflictView
 } from '@/types/runtime'
 import { readUserMessage } from './userMessageImages.ts'
-import { renderSimpleMarkdown } from '../../utils/simpleMarkdown.ts'
 import { nextBlockId } from './trialTimeline.ts'
 import { readSandboxMarker } from './sandboxMarker.ts'
 import { workspaceConflictReceiptOf } from './workspaceConflictContext.ts'
@@ -2921,30 +2920,6 @@ export type ProcessLane = {
 }
 
 /**
- * 按事件顺序拆成时间线（单意图或兼容旧数据）。
- * 多意图请用 {@link processLanes}，避免第二路塞进第一路依据。
- */
-export function processSteps(blocks: AssistantBlock[]): ProcessStep[] {
-  const steps: ProcessStep[] = []
-  for (const lane of processLanes(blocks)) {
-    if (lane.kind === 'decision' || lane.kind === 'note') {
-      if (lane.body?.trim()) {
-        steps.push({ type: 'route', title: lane.title, text: lane.body.trim() })
-      }
-      continue
-    }
-    const meta: string[] = []
-    // route_key 是内部定位键，不对终端用户展示（工作台 / 运行气泡）
-    if (lane.body?.trim()) {
-      meta.push(lane.body.trim())
-    }
-    steps.push({ type: 'route', title: lane.title, text: meta.join('\n') })
-    steps.push(...lane.steps)
-  }
-  return steps
-}
-
-/**
  * 调试皮肤把「没有参与者身份、又没被任何泳道接住」的推理和工具收成的那一条标题。
  *
  * <p>只给 {@link lanesForDebugSkin} 使用。工作台投影不读它，因此不会多出一张匿名卡。
@@ -3713,30 +3688,6 @@ function toolCallBody(line: string): string {
   }
   const stripped = cleaned.replace(/^调用工具\s+[^\s，,·]+\s*/, '').trim()
   return stripped || '（无参数）'
-}
-
-/**
- * 思考正文按二级标题切开；终态与终答同一套 renderSimpleMarkdown（加粗/列表/表格）。
- * 流式过程由 ChatPanel 走 renderStreamingMarkdown，避免半截表刷源码。
- * 「分析推理」段单独浅底，便于和普通思考区分。
- * @param source 引擎给出的思考
- */
-export function reasoningSections(source: string): { tone: 'plain' | 'analysis'; html: string }[] {
-  const text = (source || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim()
-  if (!text) {
-    return []
-  }
-  return text
-    .split(/\n(?=## )/)
-    .map((chunk) => chunk.trim())
-    .filter(Boolean)
-    .map((chunk) => {
-      const title = /^##\s+(.+)$/m.exec(chunk)?.[1] || ''
-      return {
-        tone: title.includes('分析推理') ? 'analysis' as const : 'plain' as const,
-        html: renderSimpleMarkdown(chunk)
-      }
-    })
 }
 
 /**

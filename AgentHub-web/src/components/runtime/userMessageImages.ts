@@ -23,9 +23,6 @@ export const MAX_USER_ATTACHMENTS = 9
 /** 已发送和待发默认直接露出的个数，其余折叠 */
 export const ATTACHMENT_PREVIEW_COUNT = 3
 
-/** 单轮非图片文件个数。与附件总数同一上限，合计另卡在 MAX_USER_ATTACHMENTS */
-export const MAX_USER_FILES = MAX_USER_ATTACHMENTS
-
 /** 允许的文档扩展名。可执行文件不在这里。录音也走文件通道，入口预处理再转写。 */
 const DOC_EXT = new Set([
   'pdf',

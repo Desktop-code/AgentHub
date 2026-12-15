@@ -45,11 +45,4 @@ public record PromptLayout(int headChars, List<String> lockedBlocks, List<String
     public boolean structured() {
         return headChars > 0;
     }
-
-    /**
-     * @return true 表示该版模板至少有一个锁定段（出站前必须能找到它）
-     */
-    public boolean hasLockedBlock() {
-        return !lockedBlocks.isEmpty();
-    }
 }

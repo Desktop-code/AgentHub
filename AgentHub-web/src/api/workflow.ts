@@ -41,11 +41,6 @@ export function getWorkflowDef(id: number) {
   return request.get<Result<WorkflowDefRow>>(`/api/workflow/defs/${id}`)
 }
 
-/** 改名称与说明；code 不可改 */
-export function updateWorkflowDef(id: number, data: { name: string; description?: string }) {
-  return request.put<Result<WorkflowDefRow>>(`/api/workflow/defs/${id}`, data)
-}
-
 /**
  * 逻辑删除定义；历史发布版本与运行记录保留，删除后应用触发失效。
  *

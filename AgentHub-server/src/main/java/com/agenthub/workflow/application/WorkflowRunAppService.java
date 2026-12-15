@@ -733,23 +733,6 @@ public class WorkflowRunAppService {
     }
 
     /**
-     * 只读节点运行态，供对话回放按 runId 现算卡片节点产出。
-     *
-     * <p>为什么单独开一个入口：{@link #get(Long)} 会为人工卡点做超时懒结算（有副作用），
-     * 也会组装待办；刷新时间线只需要节点行本身。这里不加权限注解、不写库、不触发调度，
-     * 调用方已经通过会话归属校验，不会越权读到别人的 run。
-     *
-     * @param runId run 主键；可空
-     * @return 按图顺序的节点行；runId 为空时为空表
-     */
-    public List<WorkflowNodeRun> cardNodes(Long runId) {
-        if (runId == null) {
-            return List.of();
-        }
-        return nodeRuns.listByRunId(runId);
-    }
-
-    /**
      * 批量取多张卡片对应的 run 头（只读）。回放补全需要 run 上的图快照来还原子图框。
      *
      * <p>一次刷新通常只有一两张工作流卡；这里按主键逐个读，避免为一个展示旁路新增批量查询。

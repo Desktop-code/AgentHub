@@ -426,12 +426,3 @@ export interface WorkflowReleaseInputSchema {
   /** 声明里的必填键（properties ∩ required） */
   requiredKeys?: string[]
 }
-
-/** OpenAPI 触发响应（POST /api/open/workflow/runs） */
-export interface WorkflowAppInvokeResult {
-  runId: number
-  status: string
-  workflowId: number
-  releaseId: number
-  triggerType: string
-}

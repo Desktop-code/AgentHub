@@ -412,15 +412,6 @@ public class PromptAssembler {
     }
 
     /**
-     * L1 是否参与组装。关闭时本类不阻断，仅供排障；正常部署必须打开。
-     *
-     * @return true 表示启用
-     */
-    public boolean isConstraintEnabled() {
-        return constraintEnabled;
-    }
-
-    /**
      * 取 L1 并写入结果。关闭 L1 时直接返回空串（仅在 constraint-enabled=false 时发生）。
      */
     private String loadConstraint(String locale, PromptAssemblyResult result) {
