@@ -9,6 +9,7 @@ import com.agenthub.model.domain.model.ModelProvider;
 import com.agenthub.model.domain.repository.ModelCredentialRepository;
 import com.agenthub.model.domain.repository.ModelInstanceRepository;
 import com.agenthub.model.domain.repository.ModelProviderRepository;
+import com.agenthub.model.domain.service.DashScopeBases;
 import com.agenthub.model.domain.service.ModelCredentialResolver;
 import com.agenthub.model.domain.service.ModelTemperaturePolicy;
 import com.agenthub.runtime.domain.service.CauseDigest;
@@ -45,9 +46,6 @@ import java.util.stream.Collectors;
 public class AgentScopeModelFactory {
 
     private static final Logger log = LoggerFactory.getLogger(AgentScopeModelFactory.class);
-
-    /** DashScope 走原生接口的判定特征；含该片段时其语义是 OpenAI 兼容协议 */
-    private static final String COMPATIBLE_MODE_HINT = "compatible-mode";
 
     private final ModelInstanceRepository instances;
     private final ModelProviderRepository providers;
@@ -116,7 +114,7 @@ public class AgentScopeModelFactory {
         ModelProtocol protocol = parseProtocol(protocolText);
         try {
             // 灵积原生保留 AgentScope 自带实现：它有原生多模态与增量输出细节，走 ACL 反而丢能力
-            if (protocol == ModelProtocol.DASHSCOPE && !baseUrl.contains(COMPATIBLE_MODE_HINT)) {
+            if (protocol == ModelProtocol.DASHSCOPE && !DashScopeBases.compatibleMode(baseUrl)) {
                 return dashScope(apiKey, instance.getModelId(), baseUrl, think);
             }
             // 其余协议一律问工厂：注册了就放行，没注册（如 CUSTOM）才明确拒绝

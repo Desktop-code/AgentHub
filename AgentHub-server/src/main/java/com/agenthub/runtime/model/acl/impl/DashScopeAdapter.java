@@ -1,5 +1,6 @@
 package com.agenthub.runtime.model.acl.impl;
 
+import com.agenthub.model.domain.service.DashScopeBases;
 import com.agenthub.runtime.model.acl.ModelProviderAdapter;
 import com.agenthub.runtime.model.acl.UnifiedChatRequest;
 import com.agenthub.runtime.model.acl.UnifiedChatResponse;
@@ -43,9 +44,6 @@ public class DashScopeAdapter implements ModelProviderAdapter {
     private static final String SSE_ENABLE_HEADER = "X-DashScope-SSE";
     /** 默认供应商标识，仅在配置未指定时兜底 */
     private static final String DEFAULT_PROVIDER = "dashscope";
-    /** 兼容模式 baseUrl 的特征片段 */
-    private static final String COMPATIBLE_MODE_HINT = "compatible-mode";
-
     private final AdapterEndpointConfig config;
     private final WebClient webClient;
     private final ObjectMapper json;
@@ -67,7 +65,7 @@ public class DashScopeAdapter implements ModelProviderAdapter {
         this.json = json;
         this.requestMapper = new DashScopeRequestMapper(json);
         this.responseMapper = new DashScopeResponseMapper(json);
-        this.compatibleDelegate = config.getBaseUrl().contains(COMPATIBLE_MODE_HINT)
+        this.compatibleDelegate = DashScopeBases.compatibleMode(config.getBaseUrl())
                 ? buildCompatibleDelegate(config, webClient, json)
                 : null;
     }

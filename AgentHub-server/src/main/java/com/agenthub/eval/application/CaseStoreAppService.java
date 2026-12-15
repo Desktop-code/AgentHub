@@ -1,6 +1,7 @@
 package com.agenthub.eval.application;
 
 import com.agenthub.audit.domain.OperLogWriter;
+import com.agenthub.common.EnableFlag;
 import com.agenthub.common.api.PageResult;
 import com.agenthub.common.error.BizException;
 import com.agenthub.common.error.ErrorCode;
@@ -466,10 +467,7 @@ public class CaseStoreAppService {
      * 启停取值：只接受 1/0。
      */
     private int exactEnabled(Integer raw) {
-        if (raw == null || (raw != EvalSuite.ENABLED && raw != EvalSuite.DISABLED)) {
-            throw new BizException(ErrorCode.BAD_REQUEST, "启用状态只能是 1 或 0");
-        }
-        return raw;
+        return EnableFlag.exact(raw, "启用状态只能是 1 或 0");
     }
 
     /**

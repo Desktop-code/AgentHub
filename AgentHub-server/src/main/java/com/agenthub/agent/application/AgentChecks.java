@@ -1,9 +1,10 @@
 package com.agenthub.agent.application;
 
 import com.agenthub.agent.domain.model.AgentRunMode;
-import com.agenthub.agent.domain.model.AgentStatus;
+import com.agenthub.common.EnableFlag;
 import com.agenthub.common.error.BizException;
 import com.agenthub.common.error.ErrorCode;
+import com.agenthub.common.text.FieldText;
 import com.agenthub.model.domain.model.ModelCapability;
 
 /**
@@ -30,14 +31,7 @@ public final class AgentChecks {
      * @return 去掉首尾空白的文本
      */
     public static String requiredText(String raw, int max, String label) {
-        if (raw == null || raw.isBlank()) {
-            throw new BizException(ErrorCode.BAD_REQUEST, label + "不能为空");
-        }
-        String text = raw.trim();
-        if (text.length() > max) {
-            throw new BizException(ErrorCode.BAD_REQUEST, label + "最长 " + max);
-        }
-        return text;
+        return FieldText.requiredText(raw, max, label);
     }
 
     /**
@@ -47,14 +41,7 @@ public final class AgentChecks {
      * @return 空白变成 null
      */
     public static String optionalText(String raw, int max, String label) {
-        if (raw == null || raw.isBlank()) {
-            return null;
-        }
-        String text = raw.trim();
-        if (text.length() > max) {
-            throw new BizException(ErrorCode.BAD_REQUEST, label + "最长 " + max);
-        }
-        return text;
+        return FieldText.optionalText(raw, max, label);
     }
 
     /**
@@ -169,10 +156,7 @@ public final class AgentChecks {
      * @return 1 或 0
      */
     public static int initialStatus(Integer raw) {
-        if (raw == null) {
-            return AgentStatus.ENABLED;
-        }
-        return exactStatus(raw);
+        return EnableFlag.initial(raw, "状态只能是 1 正常或 0 停用");
     }
 
     /**
@@ -193,10 +177,7 @@ public final class AgentChecks {
      * @return 1 或 0
      */
     public static int exactStatus(Integer raw) {
-        if (raw == null || (raw != AgentStatus.ENABLED && raw != AgentStatus.DISABLED)) {
-            throw new BizException(ErrorCode.BAD_REQUEST, "状态只能是 1 正常或 0 停用");
-        }
-        return raw;
+        return EnableFlag.exact(raw, "状态只能是 1 正常或 0 停用");
     }
 
     private static int bounded(Integer raw, String label) {

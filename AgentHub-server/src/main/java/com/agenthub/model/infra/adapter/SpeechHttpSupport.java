@@ -52,19 +52,18 @@ public class SpeechHttpSupport {
     }
 
     /**
-     * 拼接 baseUrl 与相对路径，去掉重复斜杠。
+     * 拼接 baseUrl 与相对路径。空白地址在拼接前拒绝；拼接规则与探活相同。
      *
      * @param baseUrl 供应商地址（通常已带 /v1）
      * @param path    以 / 开头的路径
      * @return 完整 URL
+     * @throws BizException 地址空白时「模型供应商未配置 baseUrl」
      */
     public String join(String baseUrl, String path) {
         if (baseUrl == null || baseUrl.isBlank()) {
             throw new BizException(ErrorCode.BAD_REQUEST, "模型供应商未配置 baseUrl");
         }
-        String base = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
-        String suffix = path.startsWith("/") ? path : "/" + path;
-        return base + suffix;
+        return ModelHttpSupport.join(baseUrl, path);
     }
 
     /**

@@ -5,6 +5,7 @@ import com.agenthub.common.error.ErrorCode;
 import com.agenthub.model.domain.model.ModelCapability;
 import com.agenthub.model.domain.model.ModelProtocol;
 import com.agenthub.model.domain.model.SpeechRequest;
+import com.agenthub.model.domain.service.DashScopeBases;
 import com.agenthub.model.domain.service.SpeechGateway;
 import com.agenthub.model.domain.service.SpeechOptions;
 import com.agenthub.model.domain.service.SpeechParams;
@@ -43,9 +44,6 @@ import java.util.Set;
  */
 @Component
 public class SpeechClient implements SpeechGateway {
-
-    /** DashScope 兼容模式基址特征；与试跑装配的判定保持一致 */
-    private static final String COMPATIBLE_MODE_HINT = "compatible-mode";
 
     /** DashScope 原生合成支持的音频格式；aac / flac 只有兼容口才有 */
     private static final Set<String> NATIVE_FORMATS = Set.of("mp3", "wav", "opus", "pcm");
@@ -424,15 +422,7 @@ public class SpeechClient implements SpeechGateway {
      */
     private boolean nativeDashScope(SpeechRequest request) {
         return request.protocol() == ModelProtocol.DASHSCOPE
-                && !isCompatibleMode(request.baseUrl());
-    }
-
-    /**
-     * @param baseUrl 供应商地址
-     * @return 是否 compatible-mode 基址
-     */
-    private boolean isCompatibleMode(String baseUrl) {
-        return baseUrl != null && baseUrl.contains(COMPATIBLE_MODE_HINT);
+                && !DashScopeBases.compatibleMode(request.baseUrl());
     }
 
     /**

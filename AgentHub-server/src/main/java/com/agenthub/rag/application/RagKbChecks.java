@@ -2,6 +2,7 @@ package com.agenthub.rag.application;
 
 import com.agenthub.common.error.BizException;
 import com.agenthub.common.error.ErrorCode;
+import com.agenthub.common.text.FieldText;
 
 /**
  * 知识库入参检查与默认值。所属域：rag。
@@ -42,14 +43,7 @@ public final class RagKbChecks {
      * @throws BizException 为空或超长
      */
     public static String requiredText(String raw, int max, String label) {
-        if (raw == null || raw.isBlank()) {
-            throw new BizException(ErrorCode.BAD_REQUEST, label + "不能为空");
-        }
-        String text = raw.trim();
-        if (text.length() > max) {
-            throw new BizException(ErrorCode.BAD_REQUEST, label + "最长 " + max);
-        }
-        return text;
+        return FieldText.requiredText(raw, max, label);
     }
 
     /**
@@ -60,14 +54,7 @@ public final class RagKbChecks {
      * @throws BizException 超长
      */
     public static String optionalText(String raw, int max, String label) {
-        if (raw == null || raw.isBlank()) {
-            return null;
-        }
-        String text = raw.trim();
-        if (text.length() > max) {
-            throw new BizException(ErrorCode.BAD_REQUEST, label + "最长 " + max);
-        }
-        return text;
+        return FieldText.optionalText(raw, max, label);
     }
 
     /**

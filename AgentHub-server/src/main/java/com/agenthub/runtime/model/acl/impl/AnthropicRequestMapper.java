@@ -1,5 +1,6 @@
 package com.agenthub.runtime.model.acl.impl;
 
+import com.agenthub.runtime.model.acl.ToolParameterSchemas;
 import com.agenthub.runtime.model.acl.UnifiedChatRequest;
 import com.agenthub.runtime.model.acl.UnifiedMessage;
 import com.agenthub.runtime.model.acl.UnifiedToolCall;
@@ -111,7 +112,7 @@ final class AnthropicRequestMapper {
                 if (tool.getDescription() != null) {
                     item.put("description", tool.getDescription());
                 }
-                item.set("input_schema", readSchema(tool.getParametersJsonSchema()));
+                item.set("input_schema", ToolParameterSchemas.read(json, tool.getParametersJsonSchema()));
             }
         }
         return root.toString();
@@ -289,24 +290,4 @@ final class AnthropicRequestMapper {
         }
     }
 
-    /**
-     * 解析工具参数 schema。空值给宽松 object schema，避免上游 400。
-     *
-     * @param schema JSON Schema 原文，可空
-     * @return 可内联的 schema 节点
-     * @throws IllegalArgumentException schema 不是合法 JSON
-     */
-    private JsonNode readSchema(String schema) {
-        if (schema == null || schema.isBlank()) {
-            ObjectNode empty = json.createObjectNode();
-            empty.put("type", "object");
-            empty.putObject("properties");
-            return empty;
-        }
-        try {
-            return json.readTree(schema);
-        } catch (Exception ex) {
-            throw new IllegalArgumentException("工具参数 schema 不是合法 JSON");
-        }
-    }
 }

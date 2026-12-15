@@ -3,14 +3,11 @@ package com.agenthub.model.application;
 import com.agenthub.model.domain.model.ModelCredential;
 import com.agenthub.model.domain.repository.ModelCredentialRepository;
 import com.agenthub.spi.crypto.SecretContexts;
+import com.agenthub.spi.crypto.SecretReencryptor;
 import com.agenthub.spi.crypto.SecretStore;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
 import org.springframework.stereotype.Component;
-
-import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * 把模型凭证的旧密文重加密到当前主密钥与 v2 格式。所属域：model 的 application。
@@ -22,11 +19,6 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 @Component
 public class CredentialReencryptRunner implements ApplicationRunner {
-
-    private static final Logger log = LoggerFactory.getLogger(CredentialReencryptRunner.class);
-
-    /** 单次启动最多处理的行数，防止异常数据让启动长时间阻塞。剩余部分下次启动继续。 */
-    private static final int MAX_ROWS_PER_RUN = 500;
 
     private final ModelCredentialRepository credentials;
     private final SecretStore secretStore;
@@ -45,40 +37,21 @@ public class CredentialReencryptRunner implements ApplicationRunner {
      */
     @Override
     public void run(ApplicationArguments args) {
-        try {
-            AtomicInteger rewritten = new AtomicInteger();
-            AtomicInteger failed = new AtomicInteger();
-            int handled = 0;
-            for (ModelCredential credential : credentials.listAll()) {
-                if (handled >= MAX_ROWS_PER_RUN) {
-                    log.warn("凭证密文升级达到单次上限 {}，剩余行下次启动继续", MAX_ROWS_PER_RUN);
-                    break;
-                }
-                String cipher = credential.getApiKeyCipher();
-                if (cipher == null || cipher.isBlank() || !secretStore.needsUpgrade(cipher)) {
-                    continue;
-                }
-                handled++;
-                try {
-                    // AAD 与业务侧保持一致：绑定 providerId
-                    String context = SecretContexts.modelCredential(credential.getProviderId());
-                    String plain = secretStore.decrypt(cipher, context);
-                    credentials.rewriteCipher(credential.getId(),
-                            secretStore.encrypt(plain, context), secretStore.mask(plain));
-                    rewritten.incrementAndGet();
-                } catch (RuntimeException ex) {
-                    // 连历史密钥也解不开：留给人工重置 Key，不阻断其他行
-                    failed.incrementAndGet();
-                    log.warn("凭证密文升级失败 credentialId={} type={}", credential.getId(), ex.getClass().getSimpleName());
-                }
-            }
-            if (rewritten.get() > 0 || failed.get() > 0) {
-                log.info("凭证密文升级完成 keyId={} rewritten={} failed={}",
-                        secretStore.currentKeyId(), rewritten.get(), failed.get());
-            }
-        } catch (RuntimeException ex) {
-            // 例如数据库暂不可用：只记异常类型，避免消息里带出 SQL 片段
-            log.warn("凭证密文升级跳过 type={}", ex.getClass().getSimpleName());
-        }
+        SecretReencryptor.run(secretStore, credentials::listAll, SecretReencryptor.MAX_ROWS,
+                ModelCredential::getId, ModelCredential::getApiKeyCipher, this::upgrade,
+                "凭证", "credentialId");
+    }
+
+    /**
+     * 用供应商 id 作为附加认证数据，解密后再按当前主密钥写回。
+     * 明文只留在这次调用栈上，不进日志。
+     *
+     * @param credential 需要升级的凭证行
+     */
+    private void upgrade(ModelCredential credential) {
+        String context = SecretContexts.modelCredential(credential.getProviderId());
+        String plain = secretStore.decrypt(credential.getApiKeyCipher(), context);
+        credentials.rewriteCipher(credential.getId(),
+                secretStore.encrypt(plain, context), secretStore.mask(plain));
     }
 }

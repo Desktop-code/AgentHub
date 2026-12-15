@@ -6,12 +6,12 @@ import com.agenthub.runtime.domain.service.CauseDigest;
 import com.agenthub.runtime.domain.service.LimitHitReasons;
 import com.agenthub.runtime.domain.service.ToolEnablement;
 import com.agenthub.runtime.domain.service.TrialFailure;
-import com.agenthub.spi.crypto.SecretContexts;
 import com.agenthub.spi.crypto.SecretStore;
 import com.agenthub.tool.domain.model.ToolSource;
 import com.agenthub.tool.domain.model.ToolSourceType;
 import com.agenthub.tool.domain.model.ToolTransport;
 import com.agenthub.tool.domain.repository.ToolSourceRepository;
+import com.agenthub.tool.domain.service.ToolSourceAuthResolver;
 import com.agenthub.tool.infra.mcp.McpClient;
 import com.agenthub.tool.infra.mcp.McpClientFactory;
 import com.fasterxml.jackson.core.type.TypeReference;
@@ -137,18 +137,15 @@ public class McpToolkitAssembler {
             throw new TrialFailure("MCP 源「" + source.getName() + "」传输不可用：" + safe(ex.getMessage()),
                     LimitHitReasons.ERROR, ex);
         }
-        String auth = null;
-        if (source.getAuthHeaderCipher() != null && !source.getAuthHeaderCipher().isBlank()) {
-            try {
-                // AAD 绑源 id，与写入侧一致
-                auth = secretStore.decrypt(source.getAuthHeaderCipher(), SecretContexts.toolSource(source.getId()));
-            } catch (RuntimeException ex) {
-                // 只记类型与脱敏 cause：绝不打印密文或解密后的明文鉴权头
-                log.warn("MCP 鉴权头解密失败 sourceId={} type={} cause={}",
-                        sourceId, ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
-                throw new TrialFailure("MCP 源「" + source.getName() + "」鉴权头解密失败，无法注册可调用句柄",
-                        LimitHitReasons.ERROR, ex);
-            }
+        String auth;
+        try {
+            auth = ToolSourceAuthResolver.decryptHeader(secretStore, source.getAuthHeaderCipher(), source.getId());
+        } catch (RuntimeException ex) {
+            // 只记类型与脱敏 cause：绝不打印密文或解密后的明文鉴权头
+            log.warn("MCP 鉴权头解密失败 sourceId={} type={} cause={}",
+                    sourceId, ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
+            throw new TrialFailure("MCP 源「" + source.getName() + "」鉴权头解密失败，无法注册可调用句柄",
+                    LimitHitReasons.ERROR, ex);
         }
         return Optional.of(new SourceHandle(source.getBaseUrl().trim(), auth, client));
     }

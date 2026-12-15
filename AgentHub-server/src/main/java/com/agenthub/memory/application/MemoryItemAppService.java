@@ -2,6 +2,7 @@ package com.agenthub.memory.application;
 
 import com.agenthub.agent.domain.repository.AgentDefRepository;
 import com.agenthub.audit.domain.OperLogWriter;
+import com.agenthub.common.EnableFlag;
 import com.agenthub.common.api.PageResult;
 import com.agenthub.common.error.BizException;
 import com.agenthub.common.error.ErrorCode;
@@ -152,9 +153,7 @@ public class MemoryItemAppService {
      */
     @Transactional
     public MemoryItem changeStatus(Long id, int status) {
-        if (status != 0 && status != 1) {
-            throw new BizException(ErrorCode.BAD_REQUEST, "状态只能是 0 或 1");
-        }
+        EnableFlag.exact(status, "状态只能是 0 或 1");
         MemoryItem existing = require(id);
         existing.setStatus(status);
         long operatorId = operatorContext.requireUserId();
