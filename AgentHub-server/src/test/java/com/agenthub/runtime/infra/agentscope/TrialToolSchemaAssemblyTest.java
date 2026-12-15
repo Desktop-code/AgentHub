@@ -21,6 +21,7 @@ import com.agenthub.tool.domain.model.ToolSource;
 import com.agenthub.tool.domain.repository.ToolItemRepository;
 import com.agenthub.tool.domain.repository.ToolSourceRepository;
 import com.agenthub.tool.infra.mcp.McpClient;
+import com.agenthub.tool.domain.service.McpSourceOpener;
 import com.agenthub.tool.infra.mcp.McpClientFactory;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.core.model.ToolSchema;
@@ -83,7 +84,7 @@ class TrialToolSchemaAssemblyTest {
                 PromptTestFixtures.prefix());
         factory = new TrialPromptFactory(toolBinds, skillBinds, new DirectAgentDictionary(items, sources, skills),
                 prompts, new PromptBudgetProperties(), builtinSchemas, kbExposure);
-        mcpAssembler = new McpToolkitAssembler(sources, clients, secretStore, new ObjectMapper());
+        mcpAssembler = new McpToolkitAssembler(sources, new McpSourceOpener(clients, secretStore), new ObjectMapper());
         lenient().when(skillBinds.listByAgentId(1L)).thenReturn(List.of());
     }
 

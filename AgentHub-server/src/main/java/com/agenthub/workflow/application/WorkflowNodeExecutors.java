@@ -26,7 +26,7 @@ import java.util.List;
  * 只有一处实现。执行器把结果交回引擎，由引擎统一走 {@code succeed} / {@code handleFailure}，
  * 顺序与搬出前逐字一致。
  *
- * <p>边界：AGENT / TOOL 有外部出站、HUMAN 要写待办并暂停 run，都不进本类。
+ * <p>边界：AGENT / TOOL / HUMAN 在 {@link WorkflowActivityNodes}，不进本类。
  */
 public class WorkflowNodeExecutors {
 
@@ -70,7 +70,7 @@ public class WorkflowNodeExecutors {
             case PARALLEL_FORK -> fork(runtime, node, ctx);
             case PARALLEL_JOIN -> join(runtime, node, ctx);
             /*
-             * AGENT / TOOL 有出站、HUMAN 要写待办，仍由引擎执行。
+             * AGENT / TOOL / HUMAN 由 {@link WorkflowActivityNodes} 计算。
              * 走到这里说明分派写错了，直接抛给引擎的 RuntimeException 分支明确失败，不静默跳过。
              */
             default -> throw new IllegalArgumentException("非控制类节点不应进入控制节点执行器：" + type);

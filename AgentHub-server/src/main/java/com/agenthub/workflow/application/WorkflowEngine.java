@@ -3,13 +3,11 @@ package com.agenthub.workflow.application;
 import com.agenthub.common.error.BizException;
 import com.agenthub.common.error.ErrorCode;
 import com.agenthub.workflow.domain.WorkflowNodeFailure;
-import com.agenthub.workflow.domain.enums.HumanTimeoutPolicy;
 import com.agenthub.workflow.domain.enums.WorkflowNodeRunStatus;
 import com.agenthub.workflow.domain.enums.WorkflowNodeType;
 import com.agenthub.workflow.domain.enums.WorkflowRunStatus;
 import com.agenthub.workflow.domain.model.WorkflowEdge;
 import com.agenthub.workflow.domain.model.WorkflowGraph;
-import com.agenthub.workflow.domain.model.WorkflowHumanTask;
 import com.agenthub.workflow.domain.model.WorkflowNode;
 import com.agenthub.workflow.domain.model.WorkflowNodeRun;
 import com.agenthub.workflow.domain.model.WorkflowRun;
@@ -19,7 +17,6 @@ import com.agenthub.workflow.domain.repository.WorkflowNodeRunRepository;
 import com.agenthub.workflow.domain.repository.WorkflowRunRepository;
 import com.agenthub.workflow.domain.service.JsonLogicEvaluator;
 import com.agenthub.workflow.domain.service.WorkflowAgentInvoker;
-import com.agenthub.workflow.domain.service.WorkflowAssigneeRule;
 import com.agenthub.workflow.domain.service.WorkflowLoopPolicy;
 import com.agenthub.workflow.domain.service.WorkflowNodeConfig;
 import com.agenthub.workflow.domain.service.WorkflowNodeInputs;
@@ -51,8 +48,9 @@ import java.util.Map;
  * <p>边界：只做调度；AGENT / TOOL 的实际出站通过 {@link WorkflowAgentInvoker} /
  * {@link WorkflowToolInvoker} 复用现网入口，引擎内不出现模型 / MCP 细节。
  * 无外部出站的控制类节点（START / END / CONDITION / FORK / JOIN）的「算」在
- * {@link WorkflowNodeExecutors}，循环的计数、回边和超限出路在 {@link WorkflowLoopScheduler}，
- * 本类只负责分派、落库、发布与失败收口。
+ * {@link WorkflowNodeExecutors}，Agent / 工具 / 人工的「算」和停等落库在
+ * {@link WorkflowActivityNodes}，循环的计数、回边和超限出路在 {@link WorkflowLoopScheduler}，
+ * 本类只负责分派、成功 / 失败收口、取消、先落库再发布与 trace。
  * <p>线程模型：一次调用在<b>调用方线程</b>内同步跑完（或停在 HUMAN / 等待回复）。
  * 工作台仍在请求线程调用；控制台试跑由后台池调用，本类不自己开线程。
  * FORK 分支按图顺序**顺序**执行而非真并发，语义上等待 JOIN 等齐。
@@ -85,6 +83,9 @@ public class WorkflowEngine {
     private final WorkflowCardPublisher publisher;
     /** 控制类节点执行器：START / END / CONDITION / FORK / JOIN 只算不写库 */
     private final WorkflowNodeExecutors executors;
+
+    /** Agent / 工具 / 人工：算出入参、产出、停住或失败；停等落库在这一处 */
+    private final WorkflowActivityNodes activities;
 
     /** 循环：计数、打回反馈、超限出路。引擎只在进入节点和成功之后调用 */
     private final WorkflowLoopScheduler loops;
@@ -153,6 +154,8 @@ public class WorkflowEngine {
         this.clockKeeper = new WorkflowRunClockKeeper(runs, properties);
         this.publisher = new WorkflowCardPublisher(clockKeeper);
         this.executors = new WorkflowNodeExecutors(json, context, properties);
+        this.activities = new WorkflowActivityNodes(json, context, agentInvoker, toolInvoker, clockKeeper,
+                nodeRuns, humanTasks, publisher, properties, this::transitionRun);
         this.loops = new WorkflowLoopScheduler(json, context, nodeRuns, properties);
         this.subgraphs = subgraphs;
     }
@@ -902,17 +905,20 @@ public class WorkflowEngine {
                     }
                 }
                 case AGENT -> {
-                    if (!invokeAgent(run, scope, node, row, ctx, outputs, operatorId, rowByNode, limits)) {
+                    if (!finishActivity(activities.agent(run, scope, node, row, ctx, operatorId, nodeLimit(limits)),
+                            run, scope, node, row, ctx, outputs, operatorId, rowByNode, limits)) {
                         return false;
                     }
                 }
                 case TOOL -> {
-                    if (!invokeTool(run, scope, node, row, ctx, outputs, operatorId, rowByNode, limits)) {
+                    if (!finishActivity(activities.tool(scope, node, row, ctx, nodeLimit(limits)),
+                            run, scope, node, row, ctx, outputs, operatorId, rowByNode, limits)) {
                         return false;
                     }
                 }
                 case HUMAN -> {
-                    return enterHuman(run, scope, node, row, ctx, operatorId);
+                    return finishActivity(activities.human(run, scope, node, row, ctx, operatorId),
+                            run, scope, node, row, ctx, outputs, operatorId, rowByNode, limits);
                 }
                 case SUBGRAPH -> {
                     return executeSubgraph(run, scope, node, row, rowByNode, ctx, outputs,
@@ -949,164 +955,43 @@ public class WorkflowEngine {
         }
     }
 
-    private boolean invokeAgent(WorkflowRun run, WorkflowScope scope, WorkflowNode node,
-                                WorkflowNodeRun row, ObjectNode ctx, ObjectNode outputs, long operatorId,
-                                Map<String, WorkflowNodeRun> rowByNode, DriveLimits limits) {
-        WorkflowRuntimeGraph runtime = scope.runtime();
-        Long agentId = WorkflowNodeConfig.longValue(node.getConfig(), "agentId");
-        if (agentId == null) {
-            return handleFailure(run, scope, node, row, "Agent 节点未绑定 Agent", null, operatorId);
-        }
-        JsonNode mapping = WorkflowNodeConfig.objectValue(node.getConfig(), "inputMapping");
-        String message = WorkflowNodeInputs.message(ctx, mapping);
-        ObjectNode mapped = WorkflowNodeInputs.mapped(ctx, mapping);
-        row.setInputJson(mapped.isEmpty()
-                ? json.createObjectNode().put("text", message).toString()
-                : mapped.toString());
-        long userId = run.getTriggeredBy() == null ? operatorId : run.getTriggeredBy();
-        /*
-         * 询问节点（awaitReply）要能带可点选项，因此走带选项的执行口；其它节点保持原调用，
-         * 既不装选项工具，也不多一次出站。
-         */
-        boolean awaitReply = WorkflowNodeConfig.trueValue(node.getConfig(), "awaitReply");
-        /*
-         * 带上节点编码：执行器把子 Agent 的思考 / 工具 / 运行中正文按节点交回卡片投影，
-         * 卡片才能把它们挂到这条时间轴的对应节点里，而不是堆在整张卡下面。
-         */
-        WorkflowAgentInvoker.Reply reply = awaitReply
-                ? agentInvoker.invokeForReply(agentId, message, userId, run.getId(), node.getCode())
-                : new WorkflowAgentInvoker.Reply(
-                        agentInvoker.invoke(agentId, message, userId, run.getId(), node.getCode()), "");
-        String text = reply == null ? null : reply.text();
-        if (text == null || text.isBlank()) {
-            return handleFailure(run, scope, node, row,
-                    "Agent「" + scope.displayName(node) + "」没有返回文本", null, operatorId);
-        }
-        /*
-         * 单节点上限：出站回来后立刻核对这一步耗时。放在产出落库前，
-         * 超时就不再进 succeed / 等待回复，避免「已经超时的节点还挂在等待里」。
-         * 子图内部节点用发布版本里的上限，而不是根图的上限。
-         */
-        if (clockKeeper.nodeTimedOut(row, limits == null ? 0L : limits.nodeLimitMs())) {
-            return failNodeTimeout(run, scope, node, row, operatorId, limits);
-        }
-        ObjectNode raw = json.createObjectNode();
-        raw.put("text", text);
-        ObjectNode shaped = WorkflowNodeInputs.shapeOutput(raw,
-                WorkflowNodeConfig.objectValue(node.getConfig(), "outputMapping"));
-        row.setOutputJson(shaped.toString());
-        /*
-         * 对话停等：节点配了 awaitReply 且本 run 还没有用户回复时，把这一节点刚产出的问句
-         * 作为「已经流出的正文」落进 output，随后把 run 挂到 WAITING_REPLY 并停止调度。
-         * 不把 run 标成成功来假装本轮结束——用户下一句回来要从这里接着往下走。
-         */
-        if (awaitReply && !replyProvided(ctx)) {
-            return enterReplyWait(run, scope, node, row, shaped, reply.choiceJson(), operatorId);
-        }
-        succeed(row, scope, node, outputs, context.defaultEdges(runtime, node), ctx, rowByNode);
-        return true;
-    }
-
     /**
-     * 是否已经从输入里拿到用户回复。
+     * 活动节点算出结果后，成功和失败仍走引擎原有收口。超时不走错误边。
+     * 停住的落库、发布和写待办已在节点能力里做完。
      *
-     * <p>只认 {@code input.reply}：回复由续跑入口写进 run 的输入快照（同一会话的下一句）。
-     * 历史 run 没有这个键，因此老图重跑时行为与原来一致。
-     *
-     * @param ctx 本轮求值上下文
-     * @return true 表示本次调度是在用户回复之后继续
-     */
-    private static boolean replyProvided(ObjectNode ctx) {
-        JsonNode input = ctx == null ? null : ctx.get("input");
-        JsonNode reply = input == null ? null : input.get("reply");
-        return reply != null && reply.isTextual() && !reply.asText().isBlank();
-    }
-
-    /**
-     * 进入「等待用户回复」：节点 WAITING_REPLY、run WAITING_REPLY，然后停止调度。
-     *
-     * <p>问句必须留在节点产出里（{@code text} / {@code question}）：工作流卡的正文按
-     * 节点产出增量拼接，卡片与回放都读这一份；只在内存里留一句会刷新即丢。
-     *
-     * <p>可点选项同理落在 {@code choice}：形状与 CHOICE 事件正文完全一致
-     * （{@code {"question","options":[{"id","label"}]}}），前端一套渲染即可，
-     * 不需要为工作流另做一套芯片。
-     *
-     * @param run        已落库的 run
-     * @param node       当前 AGENT 节点
-     * @param row        运行态行（已是 RUNNING）
-     * @param produced   节点产出（至少含 text）
-     * @param choiceJson 结构化选项 JSON；没有选项时为空
+     * @param signal     节点结果
+     * @param run        当前 run
+     * @param scope      作用域
+     * @param node       节点定义
+     * @param row        运行行
+     * @param ctx        上下文
+     * @param outputs    已完成产出
      * @param operatorId 操作人
-     * @return 恒 false，表示本次调度到此停止
+     * @param rowByNode  节点运行行索引
+     * @param limits     本作用域时限
+     * @return true 表示可以继续调度
      */
-    private boolean enterReplyWait(WorkflowRun run, WorkflowScope scope, WorkflowNode node,
-                                   WorkflowNodeRun row, ObjectNode produced, String choiceJson,
-                                   long operatorId) {
-        WorkflowNodeRunStatus from = WorkflowNodeRunStatus.parse(row.getStatus());
-        row.setStatus(WorkflowStateMachine.requireNode(from, WorkflowNodeRunStatus.WAITING_REPLY).name());
-        String question = WorkflowNodeInputs.text(produced == null ? null : produced.get("text"));
-        ObjectNode kept = produced == null ? json.createObjectNode() : produced.deepCopy();
-        if (!question.isBlank()) {
-            // 单独留一份 question：后续节点 / 卡片想只取问句时不必再拆正文
-            kept.put("question", question.trim());
-        }
-        JsonNode choice = context.parse(choiceJson);
-        if (choice != null && choice.isObject()) {
-            /*
-             * 存成对象而不是字符串：卡片投影与回放都按同一份结构读取，
-             * 前端只需一次 JSON.parse 就能拿到 {question, options}。
-             */
-            kept.set("choice", choice);
-        }
-        row.setOutputJson(kept.toString());
-        // 节点还没结束：结束时间留空，等用户回复后由续跑入口补
-        row.setEndTime(null);
-        nodeRuns.update(row);
-        /*
-         * 先把 run 迁到 WAITING_REPLY，再把带选项的等待卡推给前端。
-         *
-         * <p>顺序不能反：等待卡一出现，用户就可能立刻点选项；若此时库里 run 还是 RUNNING，
-         * 会话入口按「等待中的运行」查不到它，这句回复会被当成新问题重新过一遍入口。
-         * 只有 run 真正挂起后才发布卡片，才能保证「看到选项时一定拦得住下一句」。
-         */
-        transitionRun(run, WorkflowRunStatus.RUNNING, WorkflowRunStatus.WAITING_REPLY,
-                "等待用户回复", null, operatorId);
-        // 并发取消优先：run 已被停止时不再发布一张还在等待的卡片
-        if (!WorkflowRunStatus.WAITING_REPLY.name().equals(run.getStatus())) {
-            return false;
-        }
-        publisher.node(node, row);
-        return false;
+    private boolean finishActivity(WorkflowActivityNodes.ActivitySignal signal, WorkflowRun run,
+                                   WorkflowScope scope, WorkflowNode node, WorkflowNodeRun row,
+                                   ObjectNode ctx, ObjectNode outputs, long operatorId,
+                                   Map<String, WorkflowNodeRun> rowByNode, DriveLimits limits) {
+        return switch (signal.kind()) {
+            case SUCCESS -> {
+                succeed(row, scope, node, outputs, context.defaultEdges(scope.runtime(), node), ctx, rowByNode);
+                yield true;
+            }
+            case FAILURE -> handleFailure(run, scope, node, row, signal.failure(), null, operatorId);
+            case TIMEOUT -> failNodeTimeout(run, scope, node, row, operatorId, limits);
+            case PAUSED -> false;
+        };
     }
 
-    private boolean invokeTool(WorkflowRun run, WorkflowScope scope, WorkflowNode node,
-                               WorkflowNodeRun row, ObjectNode ctx, ObjectNode outputs, long operatorId,
-                               Map<String, WorkflowNodeRun> rowByNode, DriveLimits limits) {
-        WorkflowRuntimeGraph runtime = scope.runtime();
-        Long toolId = WorkflowNodeConfig.longValue(node.getConfig(), "toolId");
-        if (toolId == null) {
-            return handleFailure(run, scope, node, row, "工具节点未绑定工具项", null, operatorId);
-        }
-        ObjectNode args = WorkflowNodeInputs.mapped(ctx,
-                WorkflowNodeConfig.objectValue(node.getConfig(), "inputMapping"));
-        row.setInputJson(args.toString());
-        String text = toolInvoker.invoke(toolId, args);
-        if (text == null || text.isBlank()) {
-            return handleFailure(run, scope, node, row,
-                    "工具「" + scope.displayName(node) + "」没有返回内容", null, operatorId);
-        }
-        // 工具调用同样受单节点上限约束（MCP 可能长时间不回）；子图用子图自己的上限
-        if (clockKeeper.nodeTimedOut(row, limits == null ? 0L : limits.nodeLimitMs())) {
-            return failNodeTimeout(run, scope, node, row, operatorId, limits);
-        }
-        ObjectNode raw = json.createObjectNode();
-        raw.put("text", text);
-        ObjectNode shaped = WorkflowNodeInputs.shapeOutput(raw,
-                WorkflowNodeConfig.objectValue(node.getConfig(), "outputMapping"));
-        row.setOutputJson(shaped.toString());
-        succeed(row, scope, node, outputs, context.defaultEdges(runtime, node), ctx, rowByNode);
-        return true;
+    /**
+     * @param limits 本作用域时限；空时单节点不限
+     * @return 单节点上限毫秒
+     */
+    private static long nodeLimit(DriveLimits limits) {
+        return limits == null ? 0L : limits.nodeLimitMs();
     }
 
     /**
@@ -1148,51 +1033,7 @@ public class WorkflowEngine {
         return true;
     }
 
-    /**
-     * 进入人工卡点：节点 WAITING_HUMAN、run PAUSED_HUMAN、写 OPEN 待办，然后停止调度。
-     */
-    private boolean enterHuman(WorkflowRun run, WorkflowScope scope, WorkflowNode node,
-                               WorkflowNodeRun row, ObjectNode ctx, long operatorId) {
-        WorkflowNodeRunStatus from = WorkflowNodeRunStatus.parse(row.getStatus());
-        row.setStatus(WorkflowStateMachine.requireNode(from, WorkflowNodeRunStatus.WAITING_HUMAN).name());
-        nodeRuns.update(row);
-        // 人工卡点也要点亮：卡片上显示「等待人工处理」，用户才知道卡在哪一步
-        publisher.node(node, row);
-
-        HumanTimeoutPolicy policy = HumanTimeoutPolicy.parse(
-                WorkflowNodeConfig.textValue(node.getConfig(), "timeoutPolicy"));
-        if (policy == null) {
-            // 校验器已拦；手改库绕过时按最安全的自动拒绝兜底
-            policy = HumanTimeoutPolicy.AUTO_REJECT;
-        }
-        long timeoutMs = WorkflowNodeConfig.longValue(node.getConfig(), "timeoutMs") == null
-                ? properties.getHumanDefaultTimeoutMs()
-                : Math.max(WorkflowNodeConfig.longValue(node.getConfig(), "timeoutMs"), 0L);
-        LocalDateTime expire = timeoutMs <= 0 ? null : LocalDateTime.now().plusNanos(timeoutMs * 1_000_000L);
-
-        WorkflowHumanTask task = new WorkflowHumanTask();
-        task.setTenantId(run.getTenantId());
-        task.setRunId(run.getId());
-        task.setNodeRunId(row.getId());
-        // 独立待办页展示原始编码，不暴露子图作用域前缀
-        task.setNodeCode(scope.outputCode(node));
-        task.setStatus("OPEN");
-        task.setAssigneeRule(WorkflowAssigneeRule.normalize(
-                WorkflowNodeConfig.textValue(node.getConfig(), "assigneeRule")));
-        task.setTimeoutPolicy(policy.name());
-        ObjectNode form = json.createObjectNode();
-        form.set("input", ctx.get("input"));
-        task.setFormJson(form.toString());
-        task.setExpireTime(expire);
-        task.setCreatedBy(operatorId);
-        humanTasks.insert(task);
-
-        transitionRun(run, WorkflowRunStatus.RUNNING, WorkflowRunStatus.PAUSED_HUMAN,
-                null, null, operatorId);
-        return false;
-    }
-
-    /**
+        /**
      * 节点失败收口：有 ERROR 出边则选中错误边继续；否则整 run FAILED。
      *
      * @return true 表示错误边已接管，可继续调度
