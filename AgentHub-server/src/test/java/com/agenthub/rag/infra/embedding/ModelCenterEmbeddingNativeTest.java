@@ -1,6 +1,7 @@
 package com.agenthub.rag.infra.embedding;
 
 import com.agenthub.model.application.ModelOutboundFactory;
+import com.agenthub.model.domain.service.NonChatOutboundMaterials;
 import com.agenthub.model.domain.model.ModelCredential;
 import com.agenthub.model.domain.model.ModelInstance;
 import com.agenthub.model.domain.model.ModelProvider;
@@ -111,7 +112,8 @@ class ModelCenterEmbeddingNativeTest {
                 .connectTimeout(java.time.Duration.ofMillis(1000))
                 .followRedirects(HttpClient.Redirect.NEVER)
                 .build();
-        return new ModelCenterEmbeddingClient(instances, providers, credentials, secretStore,
+        return new ModelCenterEmbeddingClient(
+                new NonChatOutboundMaterials(instances, providers, credentials, secretStore),
                 new ModelOutboundFactory(), http, 2000);
     }
 

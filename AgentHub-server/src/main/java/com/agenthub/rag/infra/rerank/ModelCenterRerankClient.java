@@ -5,16 +5,11 @@ import com.agenthub.model.application.ModelOutboundFactory;
 import com.agenthub.model.domain.model.ModelCapability;
 import com.agenthub.model.domain.model.ModelInstance;
 import com.agenthub.model.domain.model.ModelProtocol;
-import com.agenthub.model.domain.service.ModelProtocols;
 import com.agenthub.model.domain.model.ModelProvider;
-import com.agenthub.model.domain.repository.ModelCredentialRepository;
-import com.agenthub.model.domain.repository.ModelInstanceRepository;
-import com.agenthub.model.domain.repository.ModelProviderRepository;
-import com.agenthub.model.domain.service.ModelCredentialResolver;
+import com.agenthub.model.domain.service.NonChatOutboundMaterials;
 import com.agenthub.model.domain.service.PurposeIoKind;
 import com.agenthub.model.domain.service.PurposeRoute;
 import com.agenthub.model.infra.adapter.DashScopeTextRerankSupport;
-import com.agenthub.spi.crypto.SecretStore;
 import com.agenthub.spi.rag.RerankClient;
 import com.agenthub.spi.rag.RerankException;
 import com.agenthub.spi.rag.RerankHit;
@@ -46,10 +41,7 @@ public class ModelCenterRerankClient implements RerankClient {
     private static final Logger log = LoggerFactory.getLogger(ModelCenterRerankClient.class);
     private static final ObjectMapper JSON = new ObjectMapper();
 
-    private final ModelInstanceRepository instances;
-    private final ModelProviderRepository providers;
-    private final ModelCredentialRepository credentials;
-    private final SecretStore secretStore;
+    private final NonChatOutboundMaterials materials;
     private final ModelOutboundFactory outbound;
     private final HttpClient httpClient;
     private final int readTimeoutMs;
@@ -57,19 +49,14 @@ public class ModelCenterRerankClient implements RerankClient {
     /**
      * Spring 入口。
      *
-     * @param instances     实例
-     * @param providers     供应商
-     * @param credentials   凭证
-     * @param secretStore   解密
+     * @param materials     嵌入 / 重排出站材料
      * @param outbound      协议×用途总闸
      * @param readTimeoutMs 读超时
      */
     @Autowired
-    public ModelCenterRerankClient(ModelInstanceRepository instances, ModelProviderRepository providers,
-                                   ModelCredentialRepository credentials, SecretStore secretStore,
-                                   ModelOutboundFactory outbound,
+    public ModelCenterRerankClient(NonChatOutboundMaterials materials, ModelOutboundFactory outbound,
                                    @Value("${agenthub.rag.rerank.read-timeout-ms:30000}") int readTimeoutMs) {
-        this(instances, providers, credentials, secretStore, outbound,
+        this(materials, outbound,
                 HttpClient.newBuilder()
                         .version(HttpClient.Version.HTTP_1_1)
                         .connectTimeout(Duration.ofSeconds(10))
@@ -84,13 +71,9 @@ public class ModelCenterRerankClient implements RerankClient {
      * @param httpClient    出站客户端
      * @param readTimeoutMs 读超时
      */
-    ModelCenterRerankClient(ModelInstanceRepository instances, ModelProviderRepository providers,
-                            ModelCredentialRepository credentials, SecretStore secretStore,
-                            ModelOutboundFactory outbound, HttpClient httpClient, int readTimeoutMs) {
-        this.instances = instances;
-        this.providers = providers;
-        this.credentials = credentials;
-        this.secretStore = secretStore;
+    ModelCenterRerankClient(NonChatOutboundMaterials materials, ModelOutboundFactory outbound,
+                            HttpClient httpClient, int readTimeoutMs) {
+        this.materials = materials;
         this.outbound = outbound;
         this.httpClient = httpClient;
         this.readTimeoutMs = Math.max(readTimeoutMs, 1000);
@@ -104,11 +87,13 @@ public class ModelCenterRerankClient implements RerankClient {
         if (documents == null || documents.isEmpty()) {
             return List.of();
         }
-        ModelInstance instance = requireInstance(modelInstanceId);
+        NonChatOutboundMaterials.Material material = materials.load(modelInstanceId);
+        ModelInstance instance = requireInstance(modelInstanceId, material);
+        // 用途非法要先于供应商缺失：材料已经查过供应商，但句子顺序不能变
         ModelCapability capability = parseCapability(instance);
-        ModelProvider provider = requireProvider(instance);
-        ModelProtocol protocol = parseProtocol(provider);
-        // 总闸：未适配立即失败，且下方不会拼 Chat URL
+        ModelProvider provider = requireProvider(material);
+        ModelProtocol protocol = requireProtocol(material);
+        // 总闸：未适配立即失败，且下方不会拼 Chat URL。Key 放到矩阵通过之后再读
         PurposeRoute route = outbound.resolve(protocol, capability);
         if (!route.adapted() || route.kind() != PurposeIoKind.RERANK) {
             throw new RerankException(route.message());
@@ -116,7 +101,7 @@ public class ModelCenterRerankClient implements RerankClient {
         if (protocol != ModelProtocol.DASHSCOPE) {
             throw new RerankException(route.message());
         }
-        String apiKey = decryptKey(instance);
+        String apiKey = requireKey(material);
         String url = DashScopeTextRerankSupport.url(provider.getBaseUrl());
         Map<String, Object> body = DashScopeTextRerankSupport.requestMap(
                 instance.getModelId(), query, documents, topN);
@@ -153,14 +138,29 @@ public class ModelCenterRerankClient implements RerankClient {
         }
     }
 
-    private ModelInstance requireInstance(Long id) {
+    /**
+     * 把材料上的实例缺失包成重排句子。不查库。
+     *
+     * @param id       调用方传入的实例 id
+     * @param material 已装好的材料
+     * @return 未删除实例
+     */
+    private ModelInstance requireInstance(Long id, NonChatOutboundMaterials.Material material) {
         if (id == null) {
             throw new RerankException("未配置 Rerank 模型");
         }
-        return instances.findById(id)
-                .orElseThrow(() -> new RerankException("Rerank 模型实例不存在或已删除"));
+        if (material.instance() == null) {
+            throw new RerankException("Rerank 模型实例不存在或已删除");
+        }
+        return material.instance();
     }
 
+    /**
+     * 重排要先看实例上的用途，再看供应商。用途解析仍留在本客户端。
+     *
+     * @param instance 未删除实例
+     * @return 用途枚举
+     */
     private ModelCapability parseCapability(ModelInstance instance) {
         try {
             return ModelCapability.parse(instance.getCapability());
@@ -169,36 +169,54 @@ public class ModelCenterRerankClient implements RerankClient {
         }
     }
 
-    private ModelProvider requireProvider(ModelInstance instance) {
-        ModelProvider provider = providers.findById(instance.getProviderId())
-                .orElseThrow(() -> new RerankException("Rerank 模型的供应商不存在"));
-        if (provider.getBaseUrl() == null || provider.getBaseUrl().isBlank()) {
+    /**
+     * 供应商和地址的句子仍留在重排侧。
+     *
+     * @param material 已装好的材料
+     * @return 带 baseUrl 的供应商
+     */
+    private ModelProvider requireProvider(NonChatOutboundMaterials.Material material) {
+        if (material.provider() == null) {
+            throw new RerankException("Rerank 模型的供应商不存在");
+        }
+        if (material.missingBaseUrl()) {
             throw new RerankException("供应商未配置 baseUrl，无法重排");
         }
-        return provider;
+        return material.provider();
     }
 
-    private ModelProtocol parseProtocol(ModelProvider provider) {
-        try {
-            return ModelProtocols.parse(provider.getProtocol());
-        } catch (Exception ex) {
-            throw new RerankException("供应商协议非法：" + provider.getProtocol());
+    /**
+     * 重排不区分空白和非法协议，两种都是同一句。
+     *
+     * @param material 已装好的材料
+     * @return 已解析协议
+     */
+    private ModelProtocol requireProtocol(NonChatOutboundMaterials.Material material) {
+        if (material.protocol() == null) {
+            throw new RerankException("供应商协议非法：" + material.protocolText());
         }
+        return material.protocol();
     }
 
-    private String decryptKey(ModelInstance instance) {
-        var credential = credentials.findById(instance.getCredentialId())
-                .orElseThrow(() -> new RerankException("Rerank 模型的凭证不存在"));
-        String cipher = credential.getApiKeyCipher();
-        if (cipher == null || cipher.isBlank()) {
+    /**
+     * 矩阵放行之后才读明文 Key。
+     *
+     * @param material 已装好的材料
+     * @return 明文 Key
+     */
+    private String requireKey(NonChatOutboundMaterials.Material material) {
+        NonChatOutboundMaterials.KeyFacts key = material.plaintextKey();
+        if (key.credentialMissing()) {
+            throw new RerankException("Rerank 模型的凭证不存在");
+        }
+        if (key.cipherBlank()) {
             throw new RerankException("Rerank 模型的凭证未配置 Key");
         }
-        try {
-            return ModelCredentialResolver.decryptKey(secretStore, cipher, instance.getProviderId());
-        } catch (RuntimeException e) {
-            log.warn("[RAG] 解密 Rerank 凭证失败 instanceId={}", instance.getId());
+        if (key.decryptFailed()) {
+            log.warn("[RAG] 解密 Rerank 凭证失败 instanceId={}", material.instance().getId());
             throw new RerankException("Rerank 凭证解密失败，请到模型管理重置 Key");
         }
+        return key.apiKey();
     }
 
     private static String brief(String body, String apiKey) {

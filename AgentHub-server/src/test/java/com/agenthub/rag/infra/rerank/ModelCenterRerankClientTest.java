@@ -1,6 +1,7 @@
 package com.agenthub.rag.infra.rerank;
 
 import com.agenthub.model.application.ModelOutboundFactory;
+import com.agenthub.model.domain.service.NonChatOutboundMaterials;
 import com.agenthub.model.domain.model.ModelCredential;
 import com.agenthub.model.domain.model.ModelInstance;
 import com.agenthub.model.domain.model.ModelProvider;
@@ -71,7 +72,8 @@ class ModelCenterRerankClientTest {
         });
         server.start();
         HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build();
-        client = new ModelCenterRerankClient(instances, providers, credentials, secretStore,
+        client = new ModelCenterRerankClient(
+                new NonChatOutboundMaterials(instances, providers, credentials, secretStore),
                 new ModelOutboundFactory(), http, 2000);
     }
 

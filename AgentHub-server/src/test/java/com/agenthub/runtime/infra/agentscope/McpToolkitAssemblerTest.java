@@ -5,6 +5,7 @@ import com.agenthub.runtime.domain.service.TrialFailure;
 import com.agenthub.spi.crypto.SecretStore;
 import com.agenthub.tool.domain.model.ToolSource;
 import com.agenthub.tool.domain.repository.ToolSourceRepository;
+import com.agenthub.tool.domain.service.McpSourceOpener;
 import com.agenthub.tool.infra.mcp.McpClient;
 import com.agenthub.tool.infra.mcp.McpClientFactory;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -48,7 +49,7 @@ class McpToolkitAssemblerTest {
     void registersBoundMcpAsCallableAgentTool() {
         when(sources.findById(20L)).thenReturn(Optional.of(mcpSource(20L)));
         when(clients.require("SSE")).thenReturn(mcpClient);
-        McpToolkitAssembler assembler = new McpToolkitAssembler(sources, clients, secretStore, json);
+        McpToolkitAssembler assembler = new McpToolkitAssembler(sources, new McpSourceOpener(clients, secretStore), json);
         Toolkit toolkit = new Toolkit();
         McpToolSpec spec = new McpToolSpec();
         spec.setName("system_user_list");
@@ -70,13 +71,33 @@ class McpToolkitAssemblerTest {
         ToolSource source = mcpSource(20L);
         source.setStatus(0);
         when(sources.findById(20L)).thenReturn(Optional.of(source));
-        McpToolkitAssembler assembler = new McpToolkitAssembler(sources, clients, secretStore, json);
+        McpToolkitAssembler assembler = new McpToolkitAssembler(sources, new McpSourceOpener(clients, secretStore), json);
         Toolkit toolkit = new Toolkit();
         McpToolSpec spec = new McpToolSpec();
         spec.setName("system_user_list");
         spec.setSourceId(20L);
 
         assertDoesNotThrow(() -> assembler.register(toolkit, List.of(spec)));
+        assertNull(toolkit.getTool("system_user_list"));
+    }
+
+    /**
+     * 内置源不能当 MCP 注册。句子与工作流节点那句不同。
+     */
+    @Test
+    void failsWhenSourceIsNotMcp() {
+        ToolSource source = mcpSource(20L);
+        source.setType("BUILTIN");
+        when(sources.findById(20L)).thenReturn(Optional.of(source));
+        McpToolkitAssembler assembler = new McpToolkitAssembler(sources, new McpSourceOpener(clients, secretStore), json);
+        Toolkit toolkit = new Toolkit();
+        McpToolSpec spec = new McpToolSpec();
+        spec.setName("system_user_list");
+        spec.setSourceId(20L);
+
+        TrialFailure failure = assertThrows(TrialFailure.class, () -> assembler.register(toolkit, List.of(spec)));
+
+        assertTrue(failure.getMessage().contains("不是 MCP"));
         assertNull(toolkit.getTool("system_user_list"));
     }
 
@@ -88,7 +109,7 @@ class McpToolkitAssemblerTest {
         ToolSource source = mcpSource(20L);
         source.setBaseUrl(" ");
         when(sources.findById(20L)).thenReturn(Optional.of(source));
-        McpToolkitAssembler assembler = new McpToolkitAssembler(sources, clients, secretStore, json);
+        McpToolkitAssembler assembler = new McpToolkitAssembler(sources, new McpSourceOpener(clients, secretStore), json);
         Toolkit toolkit = new Toolkit();
         McpToolSpec spec = new McpToolSpec();
         spec.setName("system_user_list");

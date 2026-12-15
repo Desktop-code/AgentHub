@@ -1,19 +1,14 @@
 package com.agenthub.runtime.infra.agentscope;
 
-import com.agenthub.admin.domain.enums.RecordStatus;
 import com.agenthub.runtime.domain.model.McpToolSpec;
 import com.agenthub.runtime.domain.service.CauseDigest;
 import com.agenthub.runtime.domain.service.LimitHitReasons;
 import com.agenthub.runtime.domain.service.ToolEnablement;
 import com.agenthub.runtime.domain.service.TrialFailure;
-import com.agenthub.spi.crypto.SecretStore;
 import com.agenthub.tool.domain.model.ToolSource;
-import com.agenthub.tool.domain.model.ToolSourceType;
-import com.agenthub.tool.domain.model.ToolTransport;
 import com.agenthub.tool.domain.repository.ToolSourceRepository;
-import com.agenthub.tool.domain.service.ToolSourceAuthResolver;
+import com.agenthub.tool.domain.service.McpSourceOpener;
 import com.agenthub.tool.infra.mcp.McpClient;
-import com.agenthub.tool.infra.mcp.McpClientFactory;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.core.tool.Toolkit;
@@ -39,21 +34,17 @@ public class McpToolkitAssembler {
     };
 
     private final ToolSourceRepository sources;
-    private final McpClientFactory clients;
-    private final SecretStore secretStore;
+    private final McpSourceOpener sourcesOpen;
     private final ObjectMapper json;
 
     /**
-     * @param sources     取 base_url / 传输 / 鉴权密文
-     * @param clients     按传输选 SSE / Streamable HTTP 客户端
-     * @param secretStore 解密鉴权头
+     * @param sources     取工具源；停用与缺失仍由本类决定跳过
+     * @param sourcesOpen 打开 MCP 源（类型、地址、传输、鉴权头、客户端）
      * @param json        解析 input_schema_json
      */
-    public McpToolkitAssembler(ToolSourceRepository sources, McpClientFactory clients,
-                               SecretStore secretStore, ObjectMapper json) {
+    public McpToolkitAssembler(ToolSourceRepository sources, McpSourceOpener sourcesOpen, ObjectMapper json) {
         this.sources = sources;
-        this.clients = clients;
-        this.secretStore = secretStore;
+        this.sourcesOpen = sourcesOpen;
         this.json = json;
     }
 
@@ -118,36 +109,41 @@ public class McpToolkitAssembler {
         if (!ToolEnablement.sourceOn(source.getStatus())) {
             return Optional.empty();
         }
-        if (!ToolSourceType.MCP.name().equalsIgnoreCase(source.getType())) {
-            throw new TrialFailure("工具源「" + source.getName() + "」不是 MCP，无法注册");
-        }
-        if (source.getBaseUrl() == null || source.getBaseUrl().isBlank()) {
-            throw new TrialFailure("MCP 源「" + source.getName() + "」未配置地址，无法注册可调用句柄");
-        }
-        String transport = source.getTransport() == null || source.getTransport().isBlank()
-                ? ToolTransport.SSE.name()
-                : source.getTransport();
-        McpClient client;
         try {
-            client = clients.require(transport);
+            McpSourceOpener.Handle opened = sourcesOpen.open(source);
+            return Optional.of(new SourceHandle(opened.baseUrl(), opened.authHeader(), opened.client()));
+        } catch (McpSourceOpener.OpenException ex) {
+            throw openFailure(source, ex);
         } catch (RuntimeException ex) {
-            // MCP 传输不可用：带栈打，才能看出是协议未注册还是客户端构造失败
+            // 工厂对非法传输仍抛 BizException；这里包成装配失败，不改成跳过
             log.warn("MCP 传输不可用 sourceId={} transport={} type={} cause={}",
-                    sourceId, transport, ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
+                    sourceId, source.getTransport(), ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
             throw new TrialFailure("MCP 源「" + source.getName() + "」传输不可用：" + safe(ex.getMessage()),
                     LimitHitReasons.ERROR, ex);
         }
-        String auth;
-        try {
-            auth = ToolSourceAuthResolver.decryptHeader(secretStore, source.getAuthHeaderCipher(), source.getId());
-        } catch (RuntimeException ex) {
-            // 只记类型与脱敏 cause：绝不打印密文或解密后的明文鉴权头
-            log.warn("MCP 鉴权头解密失败 sourceId={} type={} cause={}",
-                    sourceId, ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
-            throw new TrialFailure("MCP 源「" + source.getName() + "」鉴权头解密失败，无法注册可调用句柄",
-                    LimitHitReasons.ERROR, ex);
-        }
-        return Optional.of(new SourceHandle(source.getBaseUrl().trim(), auth, client));
+    }
+
+    /**
+     * 打开失败仍用运行时原来的句子。停用源在调用前已经跳过，不会进到这里。
+     *
+     * @param source 工具源
+     * @param ex     打开失败
+     * @return 装配失败
+     */
+    private TrialFailure openFailure(ToolSource source, McpSourceOpener.OpenException ex) {
+        return switch (ex.problem()) {
+            case NOT_MCP -> new TrialFailure("工具源「" + source.getName() + "」不是 MCP，无法注册");
+            case MISSING_ADDRESS -> new TrialFailure(
+                    "MCP 源「" + source.getName() + "」未配置地址，无法注册可调用句柄");
+            case DECRYPT_FAILED -> {
+                RuntimeException cause = ex.getCause() instanceof RuntimeException runtime ? runtime : ex;
+                // 只记类型与脱敏 cause：绝不打印密文或解密后的明文鉴权头
+                log.warn("MCP 鉴权头解密失败 sourceId={} type={} cause={}",
+                        source.getId(), cause.getClass().getSimpleName(), CauseDigest.of(cause), cause);
+                yield new TrialFailure("MCP 源「" + source.getName() + "」鉴权头解密失败，无法注册可调用句柄",
+                        LimitHitReasons.ERROR, cause);
+            }
+        };
     }
 
     /**

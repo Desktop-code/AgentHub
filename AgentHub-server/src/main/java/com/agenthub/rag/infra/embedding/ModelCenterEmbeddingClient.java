@@ -5,18 +5,13 @@ import com.agenthub.model.application.ModelOutboundFactory;
 import com.agenthub.model.domain.model.ModelCapability;
 import com.agenthub.model.domain.model.ModelInstance;
 import com.agenthub.model.domain.model.ModelProtocol;
-import com.agenthub.model.domain.service.ModelProtocols;
 import com.agenthub.model.domain.model.ModelProvider;
-import com.agenthub.model.domain.repository.ModelInstanceRepository;
-import com.agenthub.model.domain.repository.ModelProviderRepository;
-import com.agenthub.model.domain.repository.ModelCredentialRepository;
 import com.agenthub.model.domain.service.DashScopeBases;
-import com.agenthub.model.domain.service.ModelCredentialResolver;
+import com.agenthub.model.domain.service.NonChatOutboundMaterials;
 import com.agenthub.model.domain.service.PurposeIoKind;
 import com.agenthub.model.domain.service.PurposeRoute;
 import com.agenthub.model.infra.adapter.DashScopeNativePaths;
 import com.agenthub.model.infra.adapter.ModelHttpSupport;
-import com.agenthub.spi.crypto.SecretStore;
 import com.agenthub.spi.rag.EmbeddingClient;
 import com.agenthub.spi.rag.EmbeddingException;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -41,8 +36,8 @@ import java.util.Map;
 /**
  * 模型中心驱动的向量化客户端。所属域：rag 的 infra。
  * <p>
- * 调用链：KB.embedding_model_id → model_instance → model_provider（base_url）+ model_credential（密文）→
- * 经 {@link ModelOutboundFactory}（同连通测矩阵）选路：
+ * 调用链：实例、供应商、协议和明文 Key 由 {@link NonChatOutboundMaterials} 准备，
+ * 再经 {@link ModelOutboundFactory}（同连通测矩阵）选路：
  * <ul>
  *   <li>OPENAI_COMPAT：{@code POST {baseUrl}/embeddings}；</li>
  *   <li>DASHSCOPE 兼容模式：同上；</li>
@@ -79,10 +74,7 @@ public class ModelCenterEmbeddingClient implements EmbeddingClient {
     /** 必须带 charset：部分本地网关对缺省 charset 的 JSON 按非 UTF-8 解析会 400 */
     private static final String JSON_UTF8 = "application/json; charset=UTF-8";
 
-    private final ModelInstanceRepository instances;
-    private final ModelProviderRepository providers;
-    private final ModelCredentialRepository credentials;
-    private final SecretStore secretStore;
+    private final NonChatOutboundMaterials materials;
     private final ModelOutboundFactory outbound;
     private final HttpClient httpClient;
     private final int readTimeoutMs;
@@ -90,19 +82,14 @@ public class ModelCenterEmbeddingClient implements EmbeddingClient {
     /**
      * Spring 注入入口。必须标 {@link Autowired}：另有包内测试构造器时，否则容器会报无默认构造。
      *
-     * @param instances     模型实例
-     * @param providers     供应商（取 baseUrl / 协议）
-     * @param credentials   凭证（取密文）
-     * @param secretStore   解密
+     * @param materials     嵌入 / 重排出站材料（实例、供应商、协议、明文 Key）
      * @param outbound      协议×用途总闸
      * @param readTimeoutMs 单次出站上限；向量化比 chat 慢，默认放宽
      */
     @Autowired
-    public ModelCenterEmbeddingClient(ModelInstanceRepository instances, ModelProviderRepository providers,
-                                      ModelCredentialRepository credentials, SecretStore secretStore,
-                                      ModelOutboundFactory outbound,
+    public ModelCenterEmbeddingClient(NonChatOutboundMaterials materials, ModelOutboundFactory outbound,
                                       @Value("${agenthub.rag.embedding.read-timeout-ms:30000}") int readTimeoutMs) {
-        this(instances, providers, credentials, secretStore, outbound,
+        this(materials, outbound,
                 // 本地 Embedding（Uvicorn/vLLM 等）只认 HTTP/1.1；默认 HTTP/2 h2c 会丢 body → 条数 1 与 N 不一致 / 400
                 HttpClient.newBuilder()
                         .version(HttpClient.Version.HTTP_1_1)
@@ -120,13 +107,9 @@ public class ModelCenterEmbeddingClient implements EmbeddingClient {
      * @param httpClient    出站客户端
      * @param readTimeoutMs 读超时
      */
-    ModelCenterEmbeddingClient(ModelInstanceRepository instances, ModelProviderRepository providers,
-                               ModelCredentialRepository credentials, SecretStore secretStore,
-                               ModelOutboundFactory outbound, HttpClient httpClient, int readTimeoutMs) {
-        this.instances = instances;
-        this.providers = providers;
-        this.credentials = credentials;
-        this.secretStore = secretStore;
+    ModelCenterEmbeddingClient(NonChatOutboundMaterials materials, ModelOutboundFactory outbound,
+                               HttpClient httpClient, int readTimeoutMs) {
+        this.materials = materials;
         this.outbound = outbound;
         this.httpClient = httpClient;
         this.readTimeoutMs = Math.max(readTimeoutMs, 1000);
@@ -148,15 +131,16 @@ public class ModelCenterEmbeddingClient implements EmbeddingClient {
         }
         // 拷成独立 ArrayList：避免 subList 视图在部分序列化器上表现异常，并保证 JSON 一定是 string[]
         List<String> batch = new ArrayList<>(texts);
-        ModelInstance instance = requireInstance(modelInstanceId);
-        ModelProvider provider = requireProvider(instance);
-        ModelProtocol protocol = parseProtocol(provider);
-        // 总闸：未适配立即失败，且下方不会拼 Chat URL
+        NonChatOutboundMaterials.Material material = materials.load(modelInstanceId);
+        ModelInstance instance = requireInstance(modelInstanceId, material);
+        ModelProvider provider = requireProvider(material);
+        ModelProtocol protocol = requireProtocol(material);
+        // 总闸：未适配立即失败，且下方不会拼 Chat URL。Key 放到矩阵通过之后再读
         PurposeRoute route = outbound.resolve(protocol, ModelCapability.EMBEDDING);
         if (!route.adapted() || route.kind() != PurposeIoKind.EMBEDDING) {
             throw new EmbeddingException(route.message());
         }
-        String apiKey = decryptKey(instance);
+        String apiKey = requireKey(material);
         // DashScope 原生基址没有 /embeddings，必须打 text-embedding 原生口
         if (protocol == ModelProtocol.DASHSCOPE && !DashScopeBases.compatibleMode(provider.getBaseUrl())) {
             return nativeDashScopeEmbed(provider.getBaseUrl(), apiKey, instance.getModelId(),
@@ -226,24 +210,6 @@ public class ModelCenterEmbeddingClient implements EmbeddingClient {
             throw new EmbeddingException("向量化失败：HTTP " + status + " " + brief(response.body(), apiKey));
         }
         return parseVectors(response.body(), texts.size(), expectedDimension);
-    }
-
-    /**
-     * 解析协议文本；未知值明确报错，不静默当成 OpenAI 兼容。
-     *
-     * @param provider 供应商
-     * @return 协议枚举
-     * @throws EmbeddingException 协议为空或未知
-     */
-    private ModelProtocol parseProtocol(ModelProvider provider) {
-        if (provider.getProtocol() == null || provider.getProtocol().isBlank()) {
-            throw new EmbeddingException("Embedding 供应商未配置协议");
-        }
-        try {
-            return ModelProtocols.parse(provider.getProtocol());
-        } catch (IllegalArgumentException ex) {
-            throw new EmbeddingException("Embedding 供应商协议非法：" + provider.getProtocol());
-        }
     }
 
     /**
@@ -479,41 +445,75 @@ public class ModelCenterEmbeddingClient implements EmbeddingClient {
         return msg != null && msg.contains("条数") && msg.contains("不一致");
     }
 
-    private ModelInstance requireInstance(Long id) {
+    /**
+     * 把材料上的实例缺失包成嵌入句子。不查库。
+     *
+     * @param id       调用方传入的实例 id
+     * @param material 已装好的材料
+     * @return 未删除实例
+     */
+    private ModelInstance requireInstance(Long id, NonChatOutboundMaterials.Material material) {
         if (id == null) {
             throw new EmbeddingException("知识库未配置 Embedding 模型");
         }
-        return instances.findById(id)
-                .orElseThrow(() -> new EmbeddingException("Embedding 模型实例不存在或已删除"));
-    }
-
-    private ModelProvider requireProvider(ModelInstance instance) {
-        ModelProvider provider = providers.findById(instance.getProviderId())
-                .orElseThrow(() -> new EmbeddingException("Embedding 模型的供应商不存在"));
-        String baseUrl = provider.getBaseUrl();
-        if (baseUrl == null || baseUrl.isBlank()) {
-            throw new EmbeddingException("供应商未配置 baseUrl，无法向量化");
+        if (material.instance() == null) {
+            throw new EmbeddingException("Embedding 模型实例不存在或已删除");
         }
-        return provider;
+        return material.instance();
     }
 
     /**
-     * 解密凭证。密文缺失或解密失败都收敛成不含密文的业务异常。
+     * 供应商和地址的句子仍留在嵌入侧。材料只说明有没有。
+     *
+     * @param material 已装好的材料
+     * @return 带 baseUrl 的供应商
      */
-    private String decryptKey(ModelInstance instance) {
-        var credential = credentials.findById(instance.getCredentialId())
-                .orElseThrow(() -> new EmbeddingException("Embedding 模型的凭证不存在"));
-        String cipher = credential.getApiKeyCipher();
-        if (cipher == null || cipher.isBlank()) {
+    private ModelProvider requireProvider(NonChatOutboundMaterials.Material material) {
+        if (material.provider() == null) {
+            throw new EmbeddingException("Embedding 模型的供应商不存在");
+        }
+        if (material.missingBaseUrl()) {
+            throw new EmbeddingException("供应商未配置 baseUrl，无法向量化");
+        }
+        return material.provider();
+    }
+
+    /**
+     * 空白协议和非法协议的句子不同，按材料上的两个标记分别包装。
+     *
+     * @param material 已装好的材料
+     * @return 已解析协议
+     */
+    private ModelProtocol requireProtocol(NonChatOutboundMaterials.Material material) {
+        if (material.protocolBlank()) {
+            throw new EmbeddingException("Embedding 供应商未配置协议");
+        }
+        if (material.protocolIllegal() || material.protocol() == null) {
+            throw new EmbeddingException("Embedding 供应商协议非法：" + material.protocolText());
+        }
+        return material.protocol();
+    }
+
+    /**
+     * 矩阵放行之后才读明文 Key，失败句子与原先解密入口一致。
+     *
+     * @param material 已装好的材料
+     * @return 明文 Key
+     */
+    private String requireKey(NonChatOutboundMaterials.Material material) {
+        NonChatOutboundMaterials.KeyFacts key = material.plaintextKey();
+        if (key.credentialMissing()) {
+            throw new EmbeddingException("Embedding 模型的凭证不存在");
+        }
+        if (key.cipherBlank()) {
             throw new EmbeddingException("Embedding 模型的凭证未配置 Key");
         }
-        try {
-            return ModelCredentialResolver.decryptKey(secretStore, cipher, instance.getProviderId());
-        } catch (RuntimeException e) {
-            // 不把 e.getMessage() 直接抛给前端：里面可能含密文片段
-            log.warn("[RAG] 解密 Embedding 凭证失败 instanceId={}", instance.getId());
+        if (key.decryptFailed()) {
+            // 不把解密异常原文抛给前端：里面可能含密文片段
+            log.warn("[RAG] 解密 Embedding 凭证失败 instanceId={}", material.instance().getId());
             throw new EmbeddingException("Embedding 凭证解密失败，请到模型管理重置 Key");
         }
+        return key.apiKey();
     }
 
     /**
