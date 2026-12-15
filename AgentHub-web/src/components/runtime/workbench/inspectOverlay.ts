@@ -383,7 +383,6 @@ export interface InspectSpanLike {
 export const INSPECT_STATE_RETRIEVING = '检索中…'
 export const INSPECT_STATE_GENERATING = '生成中…'
 export const INSPECT_STATE_FLOWING = '流转中…'
-export const INSPECT_STATE_THINKING = '思考中…'
 export const INSPECT_STATE_DONE = '已完成'
 export const INSPECT_STATE_FAILED = '失败'
 
@@ -485,40 +484,6 @@ function parseSpanTime(raw: string | null | undefined): number | null {
 const MA_ROOT_KEY = 'ma.root'
 /** {@link MA_ROOT_KEY} 的值：这一位是方案自己的编排根（容器步，不是参与者） */
 const MA_ROOT_SCHEME = 'SCHEME'
-
-/**
- * 判断一个 AGENT 是否是「编排容器」：它自己还装着别的 AGENT。
- *
- * <p>为什么不能只看 attrs：`ma.root=SCHEME`、`obs.role` 都是**收口时**才写的，
- * 运行中的 span 这几列为空。因此运行期只能靠结构判定——装着别的 AGENT 的那一位
- * 是容器（入口网关 / 方案外壳 / 方案编排根 / 工作流外壳），真正干活的是里层。
- *
- * @param span  待判定 AGENT
- * @param spans 整条 trace 的步骤（用于找后代）
- * @return true 表示这是容器，不是真正在执行的参与者
- */
-export function isOrchestrationContainer(
-  span: InspectSpanLike,
-  spans: readonly InspectSpanLike[]
-): boolean {
-  if (span.spanType !== 'AGENT') {
-    return false
-  }
-  // 收口后 attrs 齐了就直接认：方案编排根一定不是参与者
-  const raw = span.attrsJson
-  if (raw && raw.trim()) {
-    try {
-      const attrs = JSON.parse(raw) as Record<string, unknown>
-      if (attrs[MA_ROOT_KEY] === MA_ROOT_SCHEME) {
-        return true
-      }
-    } catch {
-      // attrs 解析失败按「没有标记」处理：旁路信息不该让整张卡片报错
-    }
-  }
-  // 运行期兜底：子树里还有 AGENT 的，就是容器
-  return descendantAgentsOf(span, spans).length > 0
-}
 
 /**
  * 某个 span 子树里的全部 AGENT（不含自身）。

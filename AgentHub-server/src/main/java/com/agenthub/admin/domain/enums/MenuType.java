@@ -44,14 +44,4 @@ public enum MenuType {
         }
         return false;
     }
-
-    /**
-     * 是否为侧栏分组（可折叠目录或无折叠标题），本身不绑定页面。
-     *
-     * @param code sys_menu.type
-     * @return true 表示目录类节点
-     */
-    public static boolean isDirectoryKind(Integer code) {
-        return code != null && (code == DIRECTORY.code || code == DIRECTORY_FLAT.code);
-    }
 }

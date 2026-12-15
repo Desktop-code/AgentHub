@@ -77,14 +77,6 @@ public final class TocNoiseFilter {
     }
 
     /**
-     * @deprecated 使用 {@link #isDomainNoise}；保留别名避免旧单测/调用方编译失败
-     */
-    @Deprecated
-    public static boolean isTeaBaseNoise(String sectionTitle, String content) {
-        return isDomainNoise(sectionTitle, content);
-    }
-
-    /**
      * 切分前清洗：去掉目录章节/目录页、电子书导航行、重复短标题。
      *
      * @param text 已规范化换行的正文

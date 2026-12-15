@@ -387,14 +387,6 @@ public class DocumentChunker {
     }
     */
 
-    /**
-     * @deprecated 禁止把标题拼进 content；仅保留兼容入口，等价于返回 body。
-     */
-    @Deprecated
-    public static String prependTitle(String title, String body) {
-        return body == null ? "" : body.trim();
-    }
-
     /** 叙述型纯文本：递归字符切分。供 IR Narrative 策略复用。 */
     public List<DocumentChunk> wrapRecursive(String text, int chunkSize, int overlap) {
         return wrap(splitter.split(text, chunkSize, overlap, TXT_SEPS), 0, "");

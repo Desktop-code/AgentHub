@@ -328,16 +328,6 @@ public final class EvalSpecs {
     }
 
     /**
-     * 语言标签归一：空则 zh-CN。
-     *
-     * @param locale 原文
-     * @return 归一后的 locale
-     */
-    public static String localeOrDefault(String locale) {
-        return locale == null || locale.isBlank() ? DEFAULT_LOCALE : locale.trim();
-    }
-
-    /**
      * expect / scoring 若给出必须是对象。
      */
     private static void requireObjectOrNull(JsonNode node, String caseKey, String field) {

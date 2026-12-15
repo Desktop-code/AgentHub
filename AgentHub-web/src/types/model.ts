@@ -151,10 +151,6 @@ export const MEMORY_SLOT_HINT: Record<string, string> = {
 /** 每槽绑定上限 */
 export const PURPOSE_SLOT_MAX = 3
 
-
-/** 扁平全码，便于校验与默认值 */
-export const CAPABILITIES = CAPABILITY_GROUPS.flatMap((g) => g.codes)
-
 /** 协议在卡片上的展示名；库内仍存枚举码。含已下线协议（CUSTOM），保证历史数据仍可读。 */
 export const PROTOCOL_LABEL: Record<string, string> = {
   OPENAI_COMPAT: 'OpenAI 兼容',

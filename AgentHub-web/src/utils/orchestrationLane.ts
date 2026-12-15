@@ -41,8 +41,6 @@ export const LANE_AGGREGATE_NONE = 'NONE'
 export const LANE_AGGREGATE_PICK = 'PICK'
 /** 汇总：投票选优（评选模型在成功子终答里选 1 路原文；失败降级 CONCAT） */
 export const LANE_AGGREGATE_VOTE = 'VOTE'
-/** 上下文策略：本轮子 Agent 共享键控草稿区（由 ROUTE attrs ma.context 识别） */
-export const LANE_CONTEXT_SHARED_SCRATCH = 'SHARED_SCRATCH'
 
 /**
  * 外壳种类键，与后端 {@code RouterObs.OBS_ROLE} 同一个键。

@@ -32,18 +32,3 @@ export function purposeSupportsPromptEntry(purpose: string, promptSupported?: bo
   }
   return PURPOSES_WITH_PROMPT_ENTRY.includes(purpose)
 }
-
-/**
- * 槽内哪一行承载 L3 四列。
- * <p>
- * 约定只有主模型（降级链第一条，slotRank/priority 最小的那行）承载提示词，
- * 降级行只做流量兜底、沿用自身配置，因此入口只出现在第 0 行。
- *
- * @param index      槽内排序后的下标（0 = 主模型）
- * @param purpose    用途码
- * @param supported  父级开关
- * @return true 表示该行展示入口
- */
-export function shouldShowPromptEntry(index: number, purpose: string, supported?: boolean): boolean {
-  return index === 0 && purposeSupportsPromptEntry(purpose, supported)
-}

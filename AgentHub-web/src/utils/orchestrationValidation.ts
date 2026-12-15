@@ -86,8 +86,6 @@ export const MA_AGGREGATE_CONCAT = 'CONCAT'
 export const MA_AGGREGATE_SUMMARIZE = 'SUMMARIZE'
 /** 汇总策略：评选模型在多份子终答里投票选一路原文；失败降级 CONCAT */
 export const MA_AGGREGATE_VOTE = 'VOTE'
-/** 汇总策略白名单；服务端同口径，未知值回落 CONCAT */
-export const MA_AGGREGATES = [MA_AGGREGATE_CONCAT, MA_AGGREGATE_SUMMARIZE, MA_AGGREGATE_VOTE] as const
 
 /**
  * 该模板是否支持「投票选优」汇总。
@@ -108,8 +106,6 @@ export function supportsVoteTemplate(template: string): boolean {
 export const MA_CHILD_MODE_REACT = 'REACT'
 /** 子运行模式：计划执行（P&E），需编排根显式允许 */
 export const MA_CHILD_MODE_PLAN = 'PLAN_AND_EXECUTE'
-/** 子运行模式白名单；ROUTER 永远不在其中 */
-export const MA_CHILD_RUN_MODES = [MA_CHILD_MODE_REACT, MA_CHILD_MODE_PLAN] as const
 
 /**
  * 子运行模式归一：白名单过滤、去重、恒补 REACT、固定顺序。

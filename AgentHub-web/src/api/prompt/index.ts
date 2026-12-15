@@ -23,11 +23,6 @@ export function listConstraints(params?: { locale?: string }) {
   return request.get<Result<PromptConstraint[]>>('/api/prompt/constraints', { params })
 }
 
-/** L1 详情。 */
-export function getConstraint(id: number) {
-  return request.get<Result<PromptConstraint>>(`/api/prompt/constraints/${id}`)
-}
-
 /** L1 保存草稿（新建或更新草稿正文）。 */
 export function saveConstraintDraft(data: PromptConstraintDraft) {
   return request.post<Result<PromptConstraint>>('/api/prompt/constraints/draft', data)

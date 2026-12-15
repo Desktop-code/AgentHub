@@ -185,12 +185,6 @@ export interface MaDetailLine {
 
 /** Router 固定紫色，与右栏 Legend / 时间线保持同一语义 */
 export const MA_ROUTER_COLOR = '#635BFF'
-/** 预处理步骤色：与路由紫区分，避免被认成业务专家 */
-export const MA_PREPROCESS_COLOR = '#8B7CFF'
-/** LLM 节点固定橙色（右栏 Legend） */
-export const MA_LLM_COLOR = '#F79009'
-/** Tool 节点固定绿色（右栏 Legend） */
-export const MA_TOOL_COLOR = '#12B76A'
 
 /**
  * 业务 Agent 基础调色板。

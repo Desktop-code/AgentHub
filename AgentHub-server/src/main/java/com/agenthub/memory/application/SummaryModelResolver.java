@@ -65,34 +65,6 @@ public class SummaryModelResolver {
     }
 
     /**
-     * 带观测字段的摘要解析（试跑 / 调试用）。
-     *
-     * @param policy  策略
-     * @param agentId Agent
-     * @return 解析结果
-     */
-    public PurposeResolveResult resolveSummaryDetail(MemoryPolicy policy, Long agentId) {
-        Long preferred = policy == null ? null : policy.getSummaryModelInstanceId();
-        return purposes.resolve(agentId, ModelCapability.SUMMARY, preferred,
-                        properties.fallbackInstanceId(), true)
-                .orElseThrow(() -> new BizException(ErrorCode.BAD_REQUEST, "没有可用的摘要模型"));
-    }
-
-    /**
-     * 带观测字段的抽取解析。
-     *
-     * @param policy  策略
-     * @param agentId Agent
-     * @return 解析结果
-     */
-    public PurposeResolveResult resolveExtractDetail(MemoryPolicy policy, Long agentId) {
-        Long preferred = policy == null ? null : policy.getLongExtractModelInstanceId();
-        return purposes.resolve(agentId, ModelCapability.MEMORY, preferred,
-                        properties.memoryFallbackInstanceId(), true)
-                .orElseThrow(() -> new BizException(ErrorCode.BAD_REQUEST, "没有可用的记忆抽取模型"));
-    }
-
-    /**
      * 取 MEMORY 用途槽绑定的 L3 追加区（场景说明）。
      * <p>
      * 只取 {@code prompt_extra}，不读模板版本 / 段覆盖：抽取契约与输出格式由平台

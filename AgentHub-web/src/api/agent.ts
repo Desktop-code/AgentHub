@@ -9,7 +9,6 @@ import type {
   AgentDetail,
   AgentSave,
   ModelBind,
-  PlatformPrefix,
   RuntimeLimitsView,
   SkillBind,
   ToolBind
@@ -30,11 +29,6 @@ export function pageAgents(params: {
 /** 详情，含绑定计数和只读平台前缀，不含绑定明细。systemPrompt 只是用户段。 */
 export function getAgent(id: number) {
   return request.get<Result<AgentDetail>>(`/api/agent/agents/${id}`)
-}
-
-/** 新建页和编辑页切换运行模式时用。不落库。 */
-export function getPlatformPrefixes() {
-  return request.get<Result<PlatformPrefix>>('/api/agent/agents/platform-prefix')
 }
 
 /** 运行限制平台默认与硬顶。配置页占位；保存超顶后端再拦。 */

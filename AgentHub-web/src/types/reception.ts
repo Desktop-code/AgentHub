@@ -6,21 +6,6 @@
  * 编辑入口只有多智能体方案详情一处。
  */
 
-/** 候选目标类型：子 Agent / 另一套编排方案 / 已发布工作流 */
-export type ReceptionTargetType = 'AGENT' | 'MA' | 'WORKFLOW'
-
-/** 「添加专家」下拉项：已排除被任一方案占用的 Agent */
-export interface ReceptionAgentOption {
-  id: number
-  name: string
-  code: string
-  runMode: string
-  /** Agent 简介：加进池子后就是这条线路的意图说明 */
-  description?: string
-  /** true 表示还没填简介，添加会被后端拒绝 */
-  descriptionMissing?: boolean
-}
-
 /** 「添加方案」下拉项：已剔除自己 / 入口 / 停用 / 非叶子 / 不判路由的方案 */
 export interface ReceptionSchemeOption {
   id: number

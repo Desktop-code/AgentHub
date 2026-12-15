@@ -23,18 +23,4 @@ public class PurposeResolveResult {
     Integer failoverPriority;
     /** 跨槽降级时为 CHAT；否则 null */
     String degradedPurpose;
-
-    /**
-     * @return 是否槽内 failover
-     */
-    public boolean slotFailover() {
-        return "SLOT".equals(source) && failoverPriority != null && failoverPriority > 1;
-    }
-
-    /**
-     * @return 是否降级自 CHAT
-     */
-    public boolean degradedFromChat() {
-        return "DEGRADED_CHAT".equals(source) || "CHAT".equals(degradedPurpose);
-    }
 }

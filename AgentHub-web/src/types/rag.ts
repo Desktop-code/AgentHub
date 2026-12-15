@@ -53,13 +53,6 @@ export const KB_VISIBILITY_LABEL: Record<string, string> = {
   RESTRICTED: '指定授权'
 }
 
-/** 隔离模式中文 */
-export const KB_ISOLATION_LABEL: Record<string, string> = {
-  PHYSICAL: '物理隔离（一库一集合）',
-  LOGICAL: '逻辑隔离（共集合，二期）',
-  PUBLIC: '公开池'
-}
-
 /** 文档状态中文 */
 export const DOC_STATUS_LABEL: Record<string, string> = {
   PENDING: '待入库',

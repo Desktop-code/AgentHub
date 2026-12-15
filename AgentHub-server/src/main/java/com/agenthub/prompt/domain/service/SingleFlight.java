@@ -64,23 +64,6 @@ public final class SingleFlight {
     }
 
     /**
-     * 仅供测试与排障：当前在飞的 key 数。
-     *
-     * @return 在飞数量
-     */
-    public int inFlightCount() {
-        return inFlight.size();
-    }
-
-    /**
-     * @param key 缓存键
-     * @return true 表示已有线程在加载
-     */
-    public boolean isLoading(String key) {
-        return inFlight.containsKey(key);
-    }
-
-    /**
      * 记录一次降级（缓存层失败但 DB 成功），供观测。
      *
      * @param key  缓存键

@@ -66,18 +66,6 @@ export function importEvalSuite(id: number, data: unknown) {
   return request.post<Result<EvalImportResult>>(`/api/eval/suites/${id}/import`, data)
 }
 
-/** 列出版本用例 */
-export function listEvalCases(id: number, suiteVersion?: number) {
-  return request.get<Result<EvalCaseRow[]>>(`/api/eval/suites/${id}/cases`, {
-    params: suiteVersion == null ? undefined : { suiteVersion }
-  })
-}
-
-/** 升版写单条 case */
-export function upsertEvalCase(id: number, data: EvalCaseRow) {
-  return request.post<Result<EvalImportResult>>(`/api/eval/suites/${id}/cases`, data)
-}
-
 /** 导入平台样例 */
 export function importEvalSample() {
   return request.post<Result<EvalImportResult>>('/api/eval/suites/import-sample')
