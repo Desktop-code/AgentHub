@@ -9,10 +9,12 @@ import com.agenthub.model.domain.model.ModelProvider;
 import com.agenthub.model.domain.repository.ModelInstanceRepository;
 import com.agenthub.model.domain.repository.ModelProviderRepository;
 import com.agenthub.model.domain.repository.ModelCredentialRepository;
+import com.agenthub.model.domain.service.DashScopeBases;
 import com.agenthub.model.domain.service.ModelCredentialResolver;
 import com.agenthub.model.domain.service.PurposeIoKind;
 import com.agenthub.model.domain.service.PurposeRoute;
 import com.agenthub.model.infra.adapter.DashScopeNativePaths;
+import com.agenthub.model.infra.adapter.ModelHttpSupport;
 import com.agenthub.spi.crypto.SecretStore;
 import com.agenthub.spi.rag.EmbeddingClient;
 import com.agenthub.spi.rag.EmbeddingException;
@@ -156,11 +158,11 @@ public class ModelCenterEmbeddingClient implements EmbeddingClient {
         }
         String apiKey = decryptKey(instance);
         // DashScope 原生基址没有 /embeddings，必须打 text-embedding 原生口
-        if (protocol == ModelProtocol.DASHSCOPE && !isCompatibleMode(provider.getBaseUrl())) {
+        if (protocol == ModelProtocol.DASHSCOPE && !DashScopeBases.compatibleMode(provider.getBaseUrl())) {
             return nativeDashScopeEmbed(provider.getBaseUrl(), apiKey, instance.getModelId(),
                     batch, expectedDimension);
         }
-        String url = join(provider.getBaseUrl(), EMBEDDINGS_PATH);
+        String url = ModelHttpSupport.join(provider.getBaseUrl(), EMBEDDINGS_PATH);
 
         try {
             return requestEmbeddings(url, apiKey, instance.getModelId(), batch, expectedDimension);
@@ -242,14 +244,6 @@ public class ModelCenterEmbeddingClient implements EmbeddingClient {
         } catch (IllegalArgumentException ex) {
             throw new EmbeddingException("Embedding 供应商协议非法：" + provider.getProtocol());
         }
-    }
-
-    /**
-     * @param baseUrl 供应商地址
-     * @return 是否 DashScope compatible-mode 基址
-     */
-    private boolean isCompatibleMode(String baseUrl) {
-        return baseUrl != null && baseUrl.contains("compatible-mode");
     }
 
     /**
@@ -520,11 +514,6 @@ public class ModelCenterEmbeddingClient implements EmbeddingClient {
             log.warn("[RAG] 解密 Embedding 凭证失败 instanceId={}", instance.getId());
             throw new EmbeddingException("Embedding 凭证解密失败，请到模型管理重置 Key");
         }
-    }
-
-    private static String join(String baseUrl, String path) {
-        String base = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
-        return base + (path.startsWith("/") ? path : "/" + path);
     }
 
     /**

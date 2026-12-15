@@ -1,7 +1,6 @@
 package com.agenthub.workflow.infra;
 
 import com.agenthub.admin.domain.enums.RecordStatus;
-import com.agenthub.spi.crypto.SecretContexts;
 import com.agenthub.spi.crypto.SecretStore;
 import com.agenthub.tool.domain.model.ToolItem;
 import com.agenthub.tool.domain.model.ToolSource;
@@ -9,6 +8,7 @@ import com.agenthub.tool.domain.model.ToolSourceType;
 import com.agenthub.tool.domain.model.ToolTransport;
 import com.agenthub.tool.domain.repository.ToolItemRepository;
 import com.agenthub.tool.domain.repository.ToolSourceRepository;
+import com.agenthub.tool.domain.service.ToolSourceAuthResolver;
 import com.agenthub.tool.infra.mcp.McpClient;
 import com.agenthub.tool.infra.mcp.McpClientFactory;
 import com.agenthub.workflow.domain.WorkflowNodeFailure;
@@ -71,17 +71,14 @@ public class McpWorkflowToolInvoker implements WorkflowToolInvoker {
         String transport = source.getTransport() == null || source.getTransport().isBlank()
                 ? ToolTransport.SSE.name() : source.getTransport();
         McpClient client = clients.require(transport);
-        String auth = null;
-        if (source.getAuthHeaderCipher() != null && !source.getAuthHeaderCipher().isBlank()) {
-            try {
-                auth = secretStore.decrypt(source.getAuthHeaderCipher(),
-                        SecretContexts.toolSource(source.getId()));
-            } catch (RuntimeException ex) {
-                // 只记录类型，不打印密文 / 明文
-                log.warn("工作流 TOOL 节点鉴权头解密失败 sourceId={} type={}",
-                        source.getId(), ex.getClass().getSimpleName());
-                throw new WorkflowNodeFailure("MCP 源「" + source.getName() + "」鉴权头解密失败");
-            }
+        String auth;
+        try {
+            auth = ToolSourceAuthResolver.decryptHeader(secretStore, source.getAuthHeaderCipher(), source.getId());
+        } catch (RuntimeException ex) {
+            // 只记录类型，不打印密文 / 明文
+            log.warn("工作流 TOOL 节点鉴权头解密失败 sourceId={} type={}",
+                    source.getId(), ex.getClass().getSimpleName());
+            throw new WorkflowNodeFailure("MCP 源「" + source.getName() + "」鉴权头解密失败");
         }
         String arguments = args == null || args.isNull() || args.isEmpty() ? "{}" : args.toString();
         try {

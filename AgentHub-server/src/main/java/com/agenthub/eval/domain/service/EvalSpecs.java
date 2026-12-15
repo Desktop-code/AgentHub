@@ -1,7 +1,9 @@
 package com.agenthub.eval.domain.service;
 
+import com.agenthub.common.EnableFlag;
 import com.agenthub.common.error.BizException;
 import com.agenthub.common.error.ErrorCode;
+import com.agenthub.common.text.FieldText;
 import com.agenthub.eval.domain.model.EvalCase;
 import com.agenthub.eval.domain.model.EvalCaseSpec;
 import com.agenthub.eval.domain.model.EvalSuite;
@@ -134,11 +136,8 @@ public final class EvalSpecs {
         } else {
             one.setTags(new ArrayList<>());
         }
-        if (one.getEnabled() == null) {
-            one.setEnabled(EvalSuite.ENABLED);
-        } else if (one.getEnabled() != EvalSuite.ENABLED && one.getEnabled() != EvalSuite.DISABLED) {
-            throw new BizException(ErrorCode.BAD_REQUEST, "用例启用状态只能是 1 或 0");
-        }
+        // 未传按启用；非法值仍拒绝，文案保持原句
+        one.setEnabled(EnableFlag.initial(one.getEnabled(), "用例启用状态只能是 1 或 0"));
         if (one.getSortOrder() == null) {
             one.setSortOrder(0);
         }
@@ -284,14 +283,7 @@ public final class EvalSpecs {
      * @throws BizException 空白或超长
      */
     public static String requiredText(String raw, int max, String label) {
-        if (raw == null || raw.isBlank()) {
-            throw new BizException(ErrorCode.BAD_REQUEST, label + "不能为空");
-        }
-        String text = raw.trim();
-        if (text.length() > max) {
-            throw new BizException(ErrorCode.BAD_REQUEST, label + "最长 " + max);
-        }
-        return text;
+        return FieldText.requiredText(raw, max, label);
     }
 
     /**
@@ -302,14 +294,7 @@ public final class EvalSpecs {
      * @throws BizException 超长
      */
     public static String optionalText(String raw, int max, String label) {
-        if (raw == null || raw.isBlank()) {
-            return null;
-        }
-        String text = raw.trim();
-        if (text.length() > max) {
-            throw new BizException(ErrorCode.BAD_REQUEST, label + "最长 " + max);
-        }
-        return text;
+        return FieldText.optionalText(raw, max, label);
     }
 
     /**

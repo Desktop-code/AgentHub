@@ -1,7 +1,9 @@
 package com.agenthub.prompt.application;
 
+import com.agenthub.common.EnableFlag;
 import com.agenthub.common.error.BizException;
 import com.agenthub.common.error.ErrorCode;
+import com.agenthub.common.text.FieldText;
 import com.agenthub.prompt.domain.enums.PromptPublishStatus;
 import com.agenthub.prompt.domain.enums.PromptPurpose;
 
@@ -47,14 +49,7 @@ public final class PromptChecks {
      * @return trim 后文本
      */
     public static String requiredText(String raw, int max, String label) {
-        if (raw == null || raw.isBlank()) {
-            throw new BizException(ErrorCode.BAD_REQUEST, label + "不能为空");
-        }
-        String text = raw.trim();
-        if (text.length() > max) {
-            throw new BizException(ErrorCode.BAD_REQUEST, label + "最长 " + max);
-        }
-        return text;
+        return FieldText.requiredText(raw, max, label);
     }
 
     /**
@@ -64,14 +59,7 @@ public final class PromptChecks {
      * @return 空白变 null
      */
     public static String optionalText(String raw, int max, String label) {
-        if (raw == null || raw.isBlank()) {
-            return null;
-        }
-        String text = raw.trim();
-        if (text.length() > max) {
-            throw new BizException(ErrorCode.BAD_REQUEST, label + "最长 " + max);
-        }
-        return text;
+        return FieldText.optionalText(raw, max, label);
     }
 
     /**
@@ -125,13 +113,11 @@ public final class PromptChecks {
      * @return 0 或 1
      */
     public static int flag01(Integer flag, int def, String label) {
+        // 缺省由调用方决定，不必是启用；只有显式传入的值必须是 0 或 1
         if (flag == null) {
             return def;
         }
-        if (flag != 0 && flag != 1) {
-            throw new BizException(ErrorCode.BAD_REQUEST, label + "只能是 0 或 1");
-        }
-        return flag;
+        return EnableFlag.exact(flag, label + "只能是 0 或 1");
     }
 
     /**

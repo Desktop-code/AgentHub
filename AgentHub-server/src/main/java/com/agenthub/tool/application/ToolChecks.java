@@ -1,13 +1,13 @@
 package com.agenthub.tool.application;
 
-import com.agenthub.admin.domain.enums.RecordStatus;
+import com.agenthub.common.EnableFlag;
+import com.agenthub.common.HttpUrls;
 import com.agenthub.common.error.BizException;
 import com.agenthub.common.error.ErrorCode;
+import com.agenthub.common.text.FieldText;
 import com.agenthub.tool.domain.model.ToolSourceType;
 import com.agenthub.tool.domain.model.ToolTransport;
 import com.fasterxml.jackson.databind.ObjectMapper;
-
-import java.net.URI;
 
 /**
  * 工具入参的业务校验。所属域：tool。注解只挡住空值，地址、枚举和 JSON 在这里收口。
@@ -76,24 +76,7 @@ public final class ToolChecks {
      * @return 去掉首尾空白后的地址
      */
     public static String baseUrl(String raw) {
-        if (raw == null || raw.isBlank()) {
-            throw new BizException(ErrorCode.BAD_REQUEST, "baseUrl 不能为空");
-        }
-        String url = raw.trim();
-        if (url.length() > 512) {
-            throw new BizException(ErrorCode.BAD_REQUEST, "baseUrl 最长 512");
-        }
-        URI uri;
-        try {
-            uri = URI.create(url);
-        } catch (IllegalArgumentException ex) {
-            throw new BizException(ErrorCode.BAD_REQUEST, "baseUrl 不合法");
-        }
-        String scheme = uri.getScheme();
-        if (scheme == null || !(scheme.equalsIgnoreCase("http") || scheme.equalsIgnoreCase("https")) || uri.getHost() == null) {
-            throw new BizException(ErrorCode.BAD_REQUEST, "baseUrl 必须以 http 或 https 开头");
-        }
-        return url;
+        return HttpUrls.httpUrl(raw, 512, "baseUrl");
     }
 
     /**
@@ -103,10 +86,7 @@ public final class ToolChecks {
      * @return 入库值
      */
     public static int sourceStatus(Integer raw) {
-        if (raw == null) {
-            return RecordStatus.ENABLED.getCode();
-        }
-        return exactStatus(raw);
+        return EnableFlag.initial(raw, "状态只能是 1 正常或 0 停用");
     }
 
     /**
@@ -116,10 +96,7 @@ public final class ToolChecks {
      * @return 入库值
      */
     public static int exactStatus(Integer raw) {
-        if (raw == null || (raw != RecordStatus.ENABLED.getCode() && raw != RecordStatus.DISABLED.getCode())) {
-            throw new BizException(ErrorCode.BAD_REQUEST, "状态只能是 1 正常或 0 停用");
-        }
-        return raw;
+        return EnableFlag.exact(raw, "状态只能是 1 正常或 0 停用");
     }
 
     /**
@@ -156,14 +133,7 @@ public final class ToolChecks {
      * @return 去掉首尾空白的文本
      */
     public static String requiredText(String raw, int max, String label) {
-        if (raw == null || raw.isBlank()) {
-            throw new BizException(ErrorCode.BAD_REQUEST, label + "不能为空");
-        }
-        String text = raw.trim();
-        if (text.length() > max) {
-            throw new BizException(ErrorCode.BAD_REQUEST, label + "最长 " + max);
-        }
-        return text;
+        return FieldText.requiredText(raw, max, label);
     }
 
     /**
@@ -173,14 +143,7 @@ public final class ToolChecks {
      * @return 空白变成 null
      */
     public static String optionalText(String raw, int max, String label) {
-        if (raw == null || raw.isBlank()) {
-            return null;
-        }
-        String text = raw.trim();
-        if (text.length() > max) {
-            throw new BizException(ErrorCode.BAD_REQUEST, label + "最长 " + max);
-        }
-        return text;
+        return FieldText.optionalText(raw, max, label);
     }
 
     /**

@@ -37,13 +37,13 @@ public class ModelHttpSupport {
     }
 
     /**
-     * 拼接 baseUrl 和相对路径，去掉重复斜杠。
+     * 拼接基址和相对路径：只去掉基址末尾一个 {@code /}，相对路径没有前导 {@code /} 时补上，然后直接相接。
      *
-     * @param baseUrl 供应商地址
-     * @param path    以 / 开头的路径
+     * @param baseUrl 供应商地址，调用方保证非空
+     * @param path    相对路径
      * @return 完整 URL
      */
-    public String join(String baseUrl, String path) {
+    public static String join(String baseUrl, String path) {
         String base = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
         String suffix = path.startsWith("/") ? path : "/" + path;
         return base + suffix;

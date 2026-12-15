@@ -1,6 +1,7 @@
 package com.agenthub.model.infra.adapter;
 
 import com.agenthub.model.domain.model.ModelProtocol;
+import com.agenthub.model.domain.service.DashScopeBases;
 import com.agenthub.model.domain.service.ModelPurposeMatrix;
 import com.agenthub.model.domain.service.ProbePrompts;
 import com.agenthub.model.domain.service.PurposeIoKind;
@@ -40,7 +41,7 @@ public class DashScopeClient implements ModelClient {
         if (!route.adapted()) {
             return ProbeResult.unsupported(route.message());
         }
-        boolean compatible = command.baseUrl() != null && command.baseUrl().contains("compatible-mode");
+        boolean compatible = DashScopeBases.compatibleMode(command.baseUrl());
         return switch (route.kind()) {
             case CHAT -> compatible ? compatibleChat(command) : nativeChat(command);
             case EMBEDDING -> compatible ? compatibleEmbed(command) : nativeEmbed(command);

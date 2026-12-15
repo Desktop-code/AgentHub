@@ -9,6 +9,7 @@ import com.agenthub.model.domain.model.ModelProvider;
 import com.agenthub.model.domain.repository.ModelCredentialRepository;
 import com.agenthub.model.domain.repository.ModelInstanceRepository;
 import com.agenthub.model.domain.repository.ModelProviderRepository;
+import com.agenthub.model.domain.service.DashScopeBases;
 import com.agenthub.model.domain.service.ModelCredentialResolver;
 import com.agenthub.spi.crypto.SecretStore;
 import lombok.extern.slf4j.Slf4j;
@@ -24,9 +25,6 @@ import org.springframework.stereotype.Component;
 @Slf4j
 @Component
 public class ModelCenterJudgeResolver implements JudgeModelResolver {
-
-    /** DashScope 的 OpenAI 兼容前缀；py-openjudge 只认 OpenAI 兼容协议 */
-    private static final String COMPATIBLE_MODE = "compatible-mode";
 
     private final ModelInstanceRepository instances;
     private final ModelProviderRepository providers;
@@ -139,7 +137,7 @@ public class ModelCenterJudgeResolver implements JudgeModelResolver {
         while (raw.endsWith("/")) {
             raw = raw.substring(0, raw.length() - 1);
         }
-        if (raw.contains(COMPATIBLE_MODE)) {
+        if (DashScopeBases.compatibleMode(raw)) {
             return raw;
         }
         if ("DASHSCOPE".equals(protocol)) {

@@ -1,14 +1,14 @@
 package com.agenthub.model.application;
 
-import com.agenthub.admin.domain.enums.RecordStatus;
+import com.agenthub.common.EnableFlag;
+import com.agenthub.common.HttpUrls;
 import com.agenthub.common.error.BizException;
 import com.agenthub.common.error.ErrorCode;
+import com.agenthub.common.text.FieldText;
 import com.agenthub.model.domain.model.ModelCapability;
 import com.agenthub.model.domain.model.ModelProtocol;
 import com.agenthub.model.domain.service.SpeechParams;
 import com.fasterxml.jackson.databind.ObjectMapper;
-
-import java.net.URI;
 
 /**
  * 模型入参的业务校验。所属域：model。注解只挡住空值，协议、地址和 JSON 在这里收口。
@@ -33,13 +33,7 @@ public final class ModelChecks {
      * @return 入库值
      */
     public static int status(Integer raw) {
-        if (raw == null) {
-            return RecordStatus.ENABLED.getCode();
-        }
-        if (raw != RecordStatus.ENABLED.getCode() && raw != RecordStatus.DISABLED.getCode()) {
-            throw new BizException(ErrorCode.BAD_REQUEST, "状态只能是 1 正常或 0 停用");
-        }
-        return raw;
+        return EnableFlag.initial(raw, "状态只能是 1 正常或 0 停用");
     }
 
     /**
@@ -83,24 +77,7 @@ public final class ModelChecks {
      * @return 去掉首尾空白后的地址
      */
     public static String baseUrl(String raw) {
-        if (raw == null || raw.isBlank()) {
-            throw new BizException(ErrorCode.BAD_REQUEST, "baseUrl 不能为空");
-        }
-        String url = raw.trim();
-        if (url.length() > 512) {
-            throw new BizException(ErrorCode.BAD_REQUEST, "baseUrl 最长 512");
-        }
-        URI uri;
-        try {
-            uri = URI.create(url);
-        } catch (IllegalArgumentException ex) {
-            throw new BizException(ErrorCode.BAD_REQUEST, "baseUrl 不合法");
-        }
-        String scheme = uri.getScheme();
-        if (scheme == null || !(scheme.equalsIgnoreCase("http") || scheme.equalsIgnoreCase("https")) || uri.getHost() == null) {
-            throw new BizException(ErrorCode.BAD_REQUEST, "baseUrl 必须以 http 或 https 开头");
-        }
-        return url;
+        return HttpUrls.httpUrl(raw, 512, "baseUrl");
     }
 
     /**
@@ -125,14 +102,7 @@ public final class ModelChecks {
      * @return 去掉首尾空白的文本
      */
     public static String requiredText(String raw, int max, String label) {
-        if (raw == null || raw.isBlank()) {
-            throw new BizException(ErrorCode.BAD_REQUEST, label + "不能为空");
-        }
-        String text = raw.trim();
-        if (text.length() > max) {
-            throw new BizException(ErrorCode.BAD_REQUEST, label + "最长 " + max);
-        }
-        return text;
+        return FieldText.requiredText(raw, max, label);
     }
 
     /**

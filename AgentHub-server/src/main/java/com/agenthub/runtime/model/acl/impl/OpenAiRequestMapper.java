@@ -1,10 +1,10 @@
 package com.agenthub.runtime.model.acl.impl;
 
+import com.agenthub.runtime.model.acl.ToolParameterSchemas;
 import com.agenthub.runtime.model.acl.UnifiedChatRequest;
 import com.agenthub.runtime.model.acl.UnifiedMessage;
 import com.agenthub.runtime.model.acl.UnifiedToolCall;
 import com.agenthub.runtime.model.acl.UnifiedToolDef;
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -66,7 +66,7 @@ final class OpenAiRequestMapper {
                     function.put("description", tool.getDescription());
                 }
                 // schema 存的是字符串，需解析成对象再内联；非法 JSON 属于装配错误，直接暴露
-                function.set("parameters", readSchema(tool.getParametersJsonSchema()));
+                function.set("parameters", ToolParameterSchemas.read(json, tool.getParametersJsonSchema()));
             }
         }
         return root.toString();
@@ -143,24 +143,4 @@ final class OpenAiRequestMapper {
         return parts;
     }
 
-    /**
-     * 解析工具参数 schema 字符串。空值给一个宽松的 object schema，避免上游 400。
-     *
-     * @param schema JSON Schema 原文，可空
-     * @return 可内联的 schema 节点
-     * @throws IllegalArgumentException schema 不是合法 JSON
-     */
-    private JsonNode readSchema(String schema) {
-        if (schema == null || schema.isBlank()) {
-            ObjectNode empty = json.createObjectNode();
-            empty.put("type", "object");
-            empty.putObject("properties");
-            return empty;
-        }
-        try {
-            return json.readTree(schema);
-        } catch (Exception ex) {
-            throw new IllegalArgumentException("工具参数 schema 不是合法 JSON");
-        }
-    }
 }

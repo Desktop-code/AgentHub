@@ -2,13 +2,13 @@ package com.agenthub.tool.application;
 
 import com.agenthub.common.error.BizException;
 import com.agenthub.common.error.ErrorCode;
-import com.agenthub.spi.crypto.SecretContexts;
 import com.agenthub.spi.crypto.SecretStore;
 import com.agenthub.tool.api.dto.SourceProbeReq;
 import com.agenthub.tool.api.dto.SourceProbeResp;
 import com.agenthub.tool.api.dto.SyncResp;
 import com.agenthub.tool.domain.model.ToolSource;
 import com.agenthub.tool.domain.service.ToolReferencePolicy;
+import com.agenthub.tool.domain.service.ToolSourceAuthResolver;
 import com.agenthub.tool.infra.mcp.McpClient;
 import com.agenthub.tool.infra.mcp.McpClientFactory;
 import com.agenthub.tool.infra.mcp.McpToolView;
@@ -119,11 +119,8 @@ public class ToolSyncAppService {
             return null;
         }
         ToolSource source = lookup.requireSource(req.getSourceId());
-        if (source.getAuthHeaderCipher() == null || source.getAuthHeaderCipher().isBlank()) {
-            return null;
-        }
-        // AAD 绑源 id，与其他源互换密文会解不开
-        return secretStore.decrypt(source.getAuthHeaderCipher(), SecretContexts.toolSource(source.getId()));
+        // 空白密文表示没有鉴权头；解密失败仍由外层探测捕获，不在这里改文案
+        return ToolSourceAuthResolver.decryptHeader(secretStore, source.getAuthHeaderCipher(), source.getId());
     }
 
     /**
@@ -133,9 +130,7 @@ public class ToolSyncAppService {
     private List<McpToolView> pull(ToolSource source) {
         String plain = null;
         try {
-            if (source.getAuthHeaderCipher() != null && !source.getAuthHeaderCipher().isBlank()) {
-                plain = secretStore.decrypt(source.getAuthHeaderCipher(), SecretContexts.toolSource(source.getId()));
-            }
+            plain = ToolSourceAuthResolver.decryptHeader(secretStore, source.getAuthHeaderCipher(), source.getId());
             McpClient client = clients.require(source.getTransport());
             return client.listTools(source.getBaseUrl(), plain);
         } catch (RuntimeException ex) {

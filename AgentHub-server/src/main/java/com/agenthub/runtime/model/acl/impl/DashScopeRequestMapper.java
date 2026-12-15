@@ -1,10 +1,10 @@
 package com.agenthub.runtime.model.acl.impl;
 
+import com.agenthub.runtime.model.acl.ToolParameterSchemas;
 import com.agenthub.runtime.model.acl.UnifiedChatRequest;
 import com.agenthub.runtime.model.acl.UnifiedMessage;
 import com.agenthub.runtime.model.acl.UnifiedToolCall;
 import com.agenthub.runtime.model.acl.UnifiedToolDef;
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -79,7 +79,7 @@ final class DashScopeRequestMapper {
                 if (tool.getDescription() != null) {
                     function.put("description", tool.getDescription());
                 }
-                function.set("parameters", readSchema(tool.getParametersJsonSchema()));
+                function.set("parameters", ToolParameterSchemas.read(json, tool.getParametersJsonSchema()));
             }
         }
         return root.toString();
@@ -152,24 +152,4 @@ final class DashScopeRequestMapper {
         return parts;
     }
 
-    /**
-     * 解析工具参数 schema。空值给宽松 object schema，避免上游 400。
-     *
-     * @param schema JSON Schema 原文，可空
-     * @return 可内联的 schema 节点
-     * @throws IllegalArgumentException schema 不是合法 JSON
-     */
-    private JsonNode readSchema(String schema) {
-        if (schema == null || schema.isBlank()) {
-            ObjectNode empty = json.createObjectNode();
-            empty.put("type", "object");
-            empty.putObject("properties");
-            return empty;
-        }
-        try {
-            return json.readTree(schema);
-        } catch (Exception ex) {
-            throw new IllegalArgumentException("工具参数 schema 不是合法 JSON");
-        }
-    }
 }
