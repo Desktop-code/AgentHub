@@ -1,5 +1,7 @@
 package com.agenthub.runtime.application;
 
+import com.agenthub.runtime.application.workflowaccess.WorkflowDebugCardQuery;
+import com.agenthub.runtime.application.workflowaccess.WorkflowDebugLiveCards;
 import com.agenthub.runtime.domain.model.WorkflowRunView;
 import com.agenthub.runtime.domain.service.WorkflowRunJson;
 import com.fasterxml.jackson.databind.ObjectMapper;

@@ -1,6 +1,6 @@
 package com.agenthub.runtime.infra.agentscope;
 
-import com.agenthub.runtime.domain.service.RunBudget;
+import com.agenthub.runtime.domain.service.limit.RunBudget;
 import io.agentscope.core.tool.AgentTool;
 import io.agentscope.core.tool.Toolkit;
 

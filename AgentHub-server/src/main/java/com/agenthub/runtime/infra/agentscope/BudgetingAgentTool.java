@@ -1,8 +1,8 @@
 package com.agenthub.runtime.infra.agentscope;
 
 import com.agenthub.runtime.domain.service.CauseDigest;
-import com.agenthub.runtime.domain.service.LimitHitReasons;
-import com.agenthub.runtime.domain.service.RunBudget;
+import com.agenthub.runtime.domain.service.limit.LimitHitReasons;
+import com.agenthub.runtime.domain.service.limit.RunBudget;
 import com.agenthub.runtime.domain.service.ToolFailureKind;
 import com.agenthub.runtime.domain.service.TrialFailure;
 import io.agentscope.core.message.ContentBlock;

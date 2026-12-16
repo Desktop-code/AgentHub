@@ -9,7 +9,7 @@ import com.agenthub.obs.domain.model.SpanType;
 import com.agenthub.obs.domain.service.ObsAttrs;
 import com.agenthub.runtime.domain.model.MeterScope;
 import com.agenthub.runtime.domain.service.CauseDigest;
-import com.agenthub.runtime.domain.service.LimitHitReasons;
+import com.agenthub.runtime.domain.service.limit.LimitHitReasons;
 import com.agenthub.runtime.domain.service.TrialFailure;
 import com.agenthub.runtime.domain.service.VisionImageData;
 import com.agenthub.runtime.domain.service.VisionMaxTokens;

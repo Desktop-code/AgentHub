@@ -2,6 +2,7 @@ package com.agenthub.memory.application;
 
 import com.agenthub.common.error.BizException;
 import com.agenthub.common.error.ErrorCode;
+import com.agenthub.memory.application.vector.MemoryVectorHook;
 import com.agenthub.memory.domain.model.MemoryItem;
 import com.agenthub.memory.domain.model.MemoryScope;
 import com.agenthub.memory.domain.repository.MemoryItemRepository;

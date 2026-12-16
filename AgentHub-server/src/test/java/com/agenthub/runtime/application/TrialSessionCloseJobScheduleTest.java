@@ -1,6 +1,7 @@
 package com.agenthub.runtime.application;
 
 import com.agenthub.memory.application.MemoryScheduleConfig;
+import com.agenthub.runtime.application.session.TrialSessionCloseJob;
 import org.junit.jupiter.api.Test;
 import org.springframework.scheduling.annotation.EnableScheduling;
 import org.springframework.scheduling.annotation.Scheduled;

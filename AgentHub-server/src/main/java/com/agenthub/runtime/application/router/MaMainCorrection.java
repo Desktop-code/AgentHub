@@ -7,7 +7,7 @@ import com.agenthub.runtime.domain.model.MaMainVerdict;
 import com.agenthub.runtime.domain.model.MaRunSpec;
 import com.agenthub.runtime.domain.model.MeterScope;
 import com.agenthub.runtime.domain.model.ParticipantView;
-import com.agenthub.runtime.domain.service.MaMainCorrectionParser;
+import com.agenthub.runtime.domain.service.modelreply.MaMainCorrectionParser;
 import com.agenthub.runtime.domain.service.TrialFailure;
 import com.agenthub.runtime.domain.service.TrialProgress;
 import com.agenthub.runtime.infra.agentscope.ReActTrialExecutor;

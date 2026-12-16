@@ -1,7 +1,7 @@
 package com.agenthub.runtime.infra.agentscope;
 
 import com.agenthub.runtime.domain.model.PromptInjectionStats;
-import com.agenthub.runtime.domain.service.ToolResultOffloadPolicy;
+import com.agenthub.runtime.domain.service.limit.ToolResultOffloadPolicy;
 import com.agenthub.runtime.infra.agentscope.builtin.WorkspaceSandbox;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.message.TextBlock;

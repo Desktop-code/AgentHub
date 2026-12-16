@@ -2,7 +2,7 @@ package com.agenthub.runtime.application.router;
 
 import com.agenthub.agent.domain.model.AgentDef;
 import com.agenthub.agent.domain.model.AgentRuntimeConfig;
-import com.agenthub.runtime.application.SystemPromptAssembler;
+import com.agenthub.runtime.application.prompt.SystemPromptAssembler;
 import com.agenthub.runtime.domain.model.MaRunSpec;
 import com.agenthub.runtime.domain.model.RouteHint;
 import java.util.List;

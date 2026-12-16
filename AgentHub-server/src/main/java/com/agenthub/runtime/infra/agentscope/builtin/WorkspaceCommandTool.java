@@ -1,6 +1,6 @@
 package com.agenthub.runtime.infra.agentscope.builtin;
 
-import com.agenthub.runtime.domain.service.WorkspaceAccessException;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceAccessException;
 import com.agenthub.runtime.domain.service.sandbox.SandboxCallMarker;
 import com.agenthub.runtime.domain.service.sandbox.SandboxCallProbe;
 import com.agenthub.runtime.domain.service.sandbox.SandboxMode;

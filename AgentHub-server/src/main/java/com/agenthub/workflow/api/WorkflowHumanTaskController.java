@@ -5,7 +5,7 @@ import com.agenthub.common.api.Result;
 import com.agenthub.workflow.api.dto.WorkflowHumanActReq;
 import com.agenthub.workflow.api.dto.WorkflowHumanTaskItemResp;
 import com.agenthub.workflow.api.dto.WorkflowRunDetailResp;
-import com.agenthub.workflow.application.WorkflowHumanTaskAppService;
+import com.agenthub.workflow.application.schedule.WorkflowHumanTaskAppService;
 import jakarta.validation.Valid;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;

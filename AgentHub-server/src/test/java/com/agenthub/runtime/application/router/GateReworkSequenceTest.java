@@ -26,7 +26,7 @@ import com.agenthub.runtime.domain.model.TrialPlan;
 import com.agenthub.runtime.domain.model.TrialTurn;
 import com.agenthub.runtime.domain.service.ChoiceCaptureHolder;
 import com.agenthub.runtime.domain.service.GateResultCaptureHolder;
-import com.agenthub.runtime.domain.service.LimitHitReasons;
+import com.agenthub.runtime.domain.service.limit.LimitHitReasons;
 import com.agenthub.runtime.domain.service.MemberConclusionCaptureHolder;
 import com.agenthub.runtime.domain.service.TrialFailure;
 import com.agenthub.runtime.domain.service.TrialProgress;

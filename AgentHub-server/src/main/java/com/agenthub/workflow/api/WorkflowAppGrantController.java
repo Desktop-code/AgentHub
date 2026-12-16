@@ -5,7 +5,7 @@ import com.agenthub.admin.domain.enums.PermissionCodes;
 import com.agenthub.common.api.Result;
 import com.agenthub.workflow.api.dto.WorkflowAppGrantItemResp;
 import com.agenthub.workflow.api.dto.WorkflowAppGrantSaveReq;
-import com.agenthub.workflow.application.WorkflowAppGrantAppService;
+import com.agenthub.workflow.application.config.WorkflowAppGrantAppService;
 import jakarta.validation.Valid;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;

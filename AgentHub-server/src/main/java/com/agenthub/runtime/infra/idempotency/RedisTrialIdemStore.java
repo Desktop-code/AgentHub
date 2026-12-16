@@ -1,8 +1,8 @@
 package com.agenthub.runtime.infra.idempotency;
 
 import com.agenthub.runtime.domain.model.TrialIdempotencyRecord;
-import com.agenthub.runtime.domain.service.TrialIdemCacheKeys;
-import com.agenthub.runtime.domain.service.TrialIdemStore;
+import com.agenthub.runtime.domain.service.limit.TrialIdemCacheKeys;
+import com.agenthub.runtime.domain.service.limit.TrialIdemStore;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;

@@ -1,6 +1,6 @@
 package com.agenthub.workflow.domain.service;
 
-import com.agenthub.workflow.application.WorkflowGraphCodec;
+import com.agenthub.workflow.application.config.WorkflowGraphCodec;
 import com.agenthub.workflow.domain.model.WorkflowGraph;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.DisplayName;

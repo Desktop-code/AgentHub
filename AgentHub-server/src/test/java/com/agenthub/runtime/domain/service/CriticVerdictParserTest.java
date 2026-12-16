@@ -1,5 +1,6 @@
 package com.agenthub.runtime.domain.service;
 
+import com.agenthub.runtime.domain.service.modelreply.CriticVerdictParser;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;

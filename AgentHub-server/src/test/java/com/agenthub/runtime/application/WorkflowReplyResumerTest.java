@@ -1,10 +1,11 @@
 package com.agenthub.runtime.application;
 
+import com.agenthub.runtime.application.workflowaccess.WorkflowReplyResumer;
 import com.agenthub.runtime.domain.model.EventType;
 import com.agenthub.runtime.domain.model.RunEvent;
 import com.agenthub.runtime.domain.model.WorkflowRunView;
 import com.agenthub.runtime.domain.service.TrialProgress;
-import com.agenthub.workflow.application.WorkflowRunAppService;
+import com.agenthub.workflow.application.schedule.WorkflowRunAppService;
 import com.agenthub.workflow.domain.model.WorkflowDef;
 import com.agenthub.workflow.domain.model.WorkflowNode;
 import com.agenthub.workflow.domain.model.WorkflowRun;

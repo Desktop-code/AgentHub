@@ -1,5 +1,8 @@
 package com.agenthub.memory.application;
 
+import com.agenthub.memory.application.vector.MemoryVectorRebuildState;
+import com.agenthub.memory.application.vector.MemoryVectorReconcileJob;
+import com.agenthub.memory.application.vector.MemoryVectorReconciler;
 import com.agenthub.memory.infra.MemoryProperties;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;

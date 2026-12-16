@@ -1,7 +1,7 @@
 package com.agenthub.runtime.domain.service.sandbox;
 
 import com.agenthub.runtime.domain.model.WorkspaceRunKind;
-import com.agenthub.runtime.domain.service.WorkspaceAccessException;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceAccessException;
 
 import java.util.ArrayList;
 import java.util.List;

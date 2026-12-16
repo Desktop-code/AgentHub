@@ -1,5 +1,6 @@
 package com.agenthub.workflow.application;
 
+import com.agenthub.workflow.application.schedule.WorkflowScopeGraphs;
 import com.agenthub.workflow.domain.model.WorkflowGraph;
 import com.agenthub.workflow.domain.model.WorkflowNode;
 import org.junit.jupiter.api.DisplayName;

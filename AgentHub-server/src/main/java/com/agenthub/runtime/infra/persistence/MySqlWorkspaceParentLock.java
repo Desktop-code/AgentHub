@@ -1,7 +1,7 @@
 package com.agenthub.runtime.infra.persistence;
 
-import com.agenthub.runtime.domain.service.WorkspaceAccessException;
-import com.agenthub.runtime.domain.service.WorkspaceParentLock;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceAccessException;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceParentLock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.JdbcTemplate;

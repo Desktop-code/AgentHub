@@ -14,7 +14,7 @@ import com.agenthub.runtime.api.dto.EventResp;
 import com.agenthub.runtime.api.dto.MessageResp;
 import com.agenthub.runtime.api.dto.SessionResp;
 import com.agenthub.runtime.application.TrialRunAppService;
-import com.agenthub.runtime.application.TrialSessionAppService;
+import com.agenthub.runtime.application.session.TrialSessionAppService;
 import com.agenthub.runtime.domain.model.EventType;
 import com.agenthub.runtime.domain.model.RunStatus;
 import lombok.extern.slf4j.Slf4j;

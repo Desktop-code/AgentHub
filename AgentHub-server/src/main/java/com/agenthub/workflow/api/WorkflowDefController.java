@@ -14,7 +14,7 @@ import com.agenthub.workflow.api.dto.WorkflowReleaseActivateResp;
 import com.agenthub.workflow.api.dto.WorkflowReleaseInputSchemaResp;
 import com.agenthub.workflow.api.dto.WorkflowReleaseResp;
 import com.agenthub.workflow.api.dto.WorkflowValidateResp;
-import com.agenthub.workflow.application.WorkflowDefAppService;
+import com.agenthub.workflow.application.config.WorkflowDefAppService;
 import com.fasterxml.jackson.databind.JsonNode;
 import jakarta.validation.Valid;
 import org.springframework.web.bind.annotation.GetMapping;

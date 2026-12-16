@@ -1,5 +1,7 @@
 package com.agenthub.runtime.domain.service;
 
+import com.agenthub.runtime.domain.service.modelreply.CriticVerdictParser;
+
 /**
  * 评审环（CRITIC_LOOP）的两段中文提示拼装。所属域：runtime。
  *

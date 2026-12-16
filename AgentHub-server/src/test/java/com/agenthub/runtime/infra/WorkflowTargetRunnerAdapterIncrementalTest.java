@@ -5,7 +5,7 @@ import com.agenthub.runtime.application.router.WorkflowTargetRunner;
 import com.agenthub.runtime.domain.model.WorkflowRunSpec;
 import com.agenthub.runtime.domain.model.WorkflowRunView;
 import com.agenthub.runtime.domain.service.TrialProgress;
-import com.agenthub.workflow.application.WorkflowRunAppService;
+import com.agenthub.workflow.application.schedule.WorkflowRunAppService;
 import com.agenthub.workflow.domain.model.WorkflowNode;
 import com.agenthub.workflow.domain.model.WorkflowNodeRun;
 import com.agenthub.workflow.domain.model.WorkflowRun;

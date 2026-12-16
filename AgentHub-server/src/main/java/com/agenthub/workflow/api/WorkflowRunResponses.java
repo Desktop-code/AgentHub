@@ -1,12 +1,12 @@
 package com.agenthub.workflow.api;
 
 import com.agenthub.common.api.Result;
-import com.agenthub.runtime.application.WorkflowDebugCardQuery;
-import com.agenthub.runtime.application.WorkflowDebugLiveCards;
+import com.agenthub.runtime.application.workflowaccess.WorkflowDebugCardQuery;
+import com.agenthub.runtime.application.workflowaccess.WorkflowDebugLiveCards;
 import com.agenthub.workflow.api.dto.WorkflowNodeRunResp;
 import com.agenthub.workflow.api.dto.WorkflowRunDetailResp;
 import com.agenthub.workflow.api.dto.WorkflowRunLiveCardResp;
-import com.agenthub.workflow.application.WorkflowRunAppService;
+import com.agenthub.workflow.application.schedule.WorkflowRunAppService;
 import com.agenthub.workflow.domain.model.WorkflowNodeRun;
 import com.agenthub.workflow.domain.model.WorkflowRunDetail;
 import com.agenthub.workflow.domain.service.WorkflowTenantProvider;

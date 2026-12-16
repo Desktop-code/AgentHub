@@ -1,6 +1,6 @@
 package com.agenthub.runtime.infra.agentscope.builtin;
 
-import com.agenthub.runtime.domain.service.WorkspaceAccessException;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceAccessException;
 import io.agentscope.core.agent.RuntimeContext;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;

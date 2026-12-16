@@ -6,7 +6,7 @@ import com.agenthub.runtime.api.dto.WorkspaceConflictReceiptResp;
 import com.agenthub.runtime.api.dto.WorkspaceConflictRenameResp;
 import com.agenthub.runtime.api.dto.WorkspaceConflictResolveReq;
 import com.agenthub.runtime.api.dto.WorkspaceConflictResp;
-import com.agenthub.runtime.application.WorkspaceConflictAppService;
+import com.agenthub.runtime.application.workspace.WorkspaceConflictAppService;
 import jakarta.validation.Valid;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;

@@ -1,6 +1,6 @@
 package com.agenthub.runtime.application.router;
 
-import com.agenthub.runtime.domain.service.LimitHitReasons;
+import com.agenthub.runtime.domain.service.limit.LimitHitReasons;
 import com.agenthub.runtime.domain.service.TrialFailure;
 
 /**

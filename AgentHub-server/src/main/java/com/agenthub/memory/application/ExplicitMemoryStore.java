@@ -1,5 +1,6 @@
 package com.agenthub.memory.application;
 
+import com.agenthub.memory.application.vector.MemoryVectorHook;
 import com.agenthub.memory.domain.model.MemoryScope;
 import com.agenthub.memory.domain.repository.MemoryItemRepository;
 import com.agenthub.memory.domain.service.MemoryTexts;

@@ -1,5 +1,7 @@
 package com.agenthub.runtime.domain.service;
 
+import com.agenthub.runtime.domain.service.limit.LimitHitReasons;
+
 /**
  * 运行执行失败。所属域：runtime。文案会进 error_summary，禁止携带密钥和堆栈。
  * finishReason 供 obs 写入，撞限时用 timeout / max_rounds 等明确值。

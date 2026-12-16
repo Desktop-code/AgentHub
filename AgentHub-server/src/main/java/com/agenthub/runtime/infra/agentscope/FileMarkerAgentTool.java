@@ -3,7 +3,7 @@ package com.agenthub.runtime.infra.agentscope;
 import com.agenthub.runtime.domain.model.GeneratedFile;
 import com.agenthub.runtime.domain.model.PromptInjectionStats;
 import com.agenthub.runtime.domain.service.GeneratedFileMarker;
-import com.agenthub.runtime.domain.service.ToolResultHandle;
+import com.agenthub.runtime.domain.service.limit.ToolResultHandle;
 import com.agenthub.runtime.domain.service.TrialProgress;
 import com.agenthub.runtime.domain.service.sandbox.SandboxCallMarker;
 import com.agenthub.runtime.domain.service.sandbox.SandboxCallSignals;

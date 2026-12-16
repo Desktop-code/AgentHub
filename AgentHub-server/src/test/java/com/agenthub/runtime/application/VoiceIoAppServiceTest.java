@@ -9,6 +9,7 @@ import com.agenthub.model.domain.repository.ModelCredentialRepository;
 import com.agenthub.model.domain.repository.ModelInstanceRepository;
 import com.agenthub.model.domain.repository.ModelProviderRepository;
 import com.agenthub.model.domain.service.SpeechGateway;
+import com.agenthub.runtime.application.voice.VoiceIoAppService;
 import com.agenthub.runtime.domain.model.SpeechAudio;
 import com.agenthub.runtime.infra.VoiceProperties;
 import com.agenthub.spi.crypto.SecretStore;

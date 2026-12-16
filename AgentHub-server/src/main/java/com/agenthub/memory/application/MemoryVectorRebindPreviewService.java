@@ -2,6 +2,8 @@ package com.agenthub.memory.application;
 
 import com.agenthub.common.error.BizException;
 import com.agenthub.common.error.ErrorCode;
+import com.agenthub.memory.application.vector.MemoryVectorRebuildState;
+import com.agenthub.memory.application.vector.MemoryVectorReconciler;
 import com.agenthub.model.domain.model.ModelCapability;
 import com.agenthub.model.domain.model.ModelInstance;
 import com.agenthub.model.domain.repository.ModelInstanceRepository;

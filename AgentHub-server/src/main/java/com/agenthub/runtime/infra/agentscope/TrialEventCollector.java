@@ -5,7 +5,7 @@ import com.agenthub.runtime.domain.model.TrialTrace;
 import com.agenthub.runtime.domain.model.TrialTurn;
 import com.agenthub.runtime.domain.service.FinalAnswerSourceGuard;
 import com.agenthub.runtime.domain.service.InternalToolNames;
-import com.agenthub.runtime.domain.service.RunBudget;
+import com.agenthub.runtime.domain.service.limit.RunBudget;
 import com.agenthub.runtime.domain.service.TrialProgress;
 import com.agenthub.runtime.domain.service.TrialTraceAccumulator;
 import com.agenthub.runtime.domain.service.sandbox.SandboxCallMarker;

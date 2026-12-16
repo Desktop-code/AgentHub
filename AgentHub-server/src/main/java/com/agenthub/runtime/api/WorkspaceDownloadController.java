@@ -1,7 +1,7 @@
 package com.agenthub.runtime.api;
 
 import cn.dev33.satoken.annotation.SaCheckPermission;
-import com.agenthub.runtime.application.WorkspaceDownloadAppService;
+import com.agenthub.runtime.application.workspace.WorkspaceDownloadAppService;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.GetMapping;

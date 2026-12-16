@@ -1,5 +1,6 @@
 package com.agenthub.runtime.application;
 
+import com.agenthub.runtime.application.session.StaleRunCloser;
 import com.agenthub.runtime.domain.model.EventType;
 import com.agenthub.runtime.domain.model.RunEvent;
 import com.agenthub.runtime.domain.model.RunSession;

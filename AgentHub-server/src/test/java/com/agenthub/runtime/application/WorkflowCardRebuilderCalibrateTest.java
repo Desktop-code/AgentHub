@@ -1,8 +1,9 @@
 package com.agenthub.runtime.application;
 
 import com.agenthub.runtime.api.dto.EventResp;
+import com.agenthub.runtime.application.workflowaccess.WorkflowCardRebuilder;
 import com.agenthub.runtime.domain.model.EventType;
-import com.agenthub.workflow.application.WorkflowRunAppService;
+import com.agenthub.workflow.application.schedule.WorkflowRunAppService;
 import com.agenthub.workflow.domain.model.WorkflowNodeRun;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;

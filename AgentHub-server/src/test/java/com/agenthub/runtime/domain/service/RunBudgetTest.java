@@ -1,6 +1,8 @@
 package com.agenthub.runtime.domain.service;
 
 import com.agenthub.runtime.domain.model.EffectiveLimits;
+import com.agenthub.runtime.domain.service.limit.LimitHitReasons;
+import com.agenthub.runtime.domain.service.limit.RunBudget;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;

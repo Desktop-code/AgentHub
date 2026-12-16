@@ -7,6 +7,7 @@ import com.agenthub.common.web.OperatorContext;
 import com.agenthub.model.domain.model.ModelCapability;
 import com.agenthub.model.domain.model.ModelInstance;
 import com.agenthub.model.domain.repository.ModelInstanceRepository;
+import com.agenthub.runtime.application.voice.VoiceIoAppService;
 import com.agenthub.runtime.domain.model.MaRunSpec;
 import com.agenthub.runtime.domain.model.MeterScope;
 import com.agenthub.runtime.domain.model.PreprocessView;

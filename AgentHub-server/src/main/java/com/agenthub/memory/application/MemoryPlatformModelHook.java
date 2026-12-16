@@ -1,5 +1,7 @@
 package com.agenthub.memory.application;
 
+import com.agenthub.memory.application.vector.MemoryVectorRebuildState;
+import com.agenthub.memory.application.vector.MemoryVectorReconciler;
 import com.agenthub.memory.domain.model.MemoryVectorReadiness;
 import com.agenthub.model.domain.model.ModelCapability;
 import org.slf4j.Logger;

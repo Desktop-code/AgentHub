@@ -3,6 +3,7 @@ package com.agenthub.runtime.domain.service;
 import com.agenthub.agent.domain.model.AgentDef;
 import com.agenthub.runtime.domain.model.EffectiveLimits;
 import com.agenthub.common.config.RuntimeLimitsProperties;
+import com.agenthub.runtime.domain.service.limit.RuntimeLimitResolver;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 

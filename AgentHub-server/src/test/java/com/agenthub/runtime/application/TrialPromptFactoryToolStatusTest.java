@@ -9,6 +9,8 @@ import com.agenthub.agent.domain.repository.AgentSkillBindRepository;
 import com.agenthub.agent.domain.repository.AgentToolBindRepository;
 import com.agenthub.agent.infra.PromptBudgetProperties;
 import com.agenthub.prompt.PromptTestFixtures;
+import com.agenthub.runtime.application.prompt.SystemPromptAssembler;
+import com.agenthub.runtime.application.prompt.TrialPromptFactory;
 import com.agenthub.runtime.domain.service.AnswerChannelNote;
 import com.agenthub.rag.application.KbSearchToolExposure;
 import com.agenthub.runtime.domain.service.BuiltinSchemaSource;

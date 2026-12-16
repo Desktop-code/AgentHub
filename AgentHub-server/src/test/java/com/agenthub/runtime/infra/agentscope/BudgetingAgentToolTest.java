@@ -1,7 +1,7 @@
 package com.agenthub.runtime.infra.agentscope;
 
 import com.agenthub.runtime.domain.model.EffectiveLimits;
-import com.agenthub.runtime.domain.service.RunBudget;
+import com.agenthub.runtime.domain.service.limit.RunBudget;
 import com.agenthub.runtime.domain.service.TrialFailure;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.TextBlock;

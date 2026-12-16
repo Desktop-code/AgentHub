@@ -1,6 +1,6 @@
 package com.agenthub.runtime.infra.sandbox;
 
-import com.agenthub.runtime.domain.service.WorkspaceAccessException;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceAccessException;
 import com.agenthub.runtime.domain.service.sandbox.SandboxMode;
 import com.agenthub.runtime.domain.service.sandbox.SandboxRuntime;
 import com.agenthub.runtime.domain.service.sandbox.WorkspaceErrorTexts;

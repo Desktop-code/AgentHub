@@ -16,7 +16,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * <p>钉住本刀的前提：「哪个节点写出了哪个文件」只存在落库骨架里
  * （{@code workflow_node_run} 没有这份字段，文件本身在 run 的工作区目录）。
  * 压缩骨架会剥节点产出、压正文、必要时丢过程步，但文件行必须留下，
- * 否则刷新回放无从恢复（{@link com.agenthub.runtime.application.WorkflowCardRebuilder}
+ * 否则刷新回放无从恢复（{@link com.agenthub.runtime.application.workflowaccess.WorkflowCardRebuilder}
  * 正是从这份骨架把文件搬回重建后的卡）。
  *
  * <p>边界：纯序列化，不连库、不写事件。
