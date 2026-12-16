@@ -161,46 +161,75 @@ function isTableDelimiterLine(line: string): boolean {
 }
 
 /**
- * 思考区是否应该默认展开（＝这一块是否仍处在「三拍」的第一拍）。
+ * 记住这张卡第一次被看到时，工具是不是已经在上面。所属域：runtime（前端展示）。
  *
- * <p>口径：只要**这一块还在工作中**（本轮流式中且这一位还没交出结果），就展开思考区，
- * 让用户看着它一行行长并在框内跟滚；一旦产生了真实结果，立刻收回折叠
- * （文案仍是「查看思考过程与工具调用」）。
+ * <p>直播先上场、工具后到：第一次没有工具，之后即使出现「正在调用」或工具结果，
+ * 也仍然记成「当时没有」。刷新把已落库的工具结果和卡片一起投影上来，第一次就算有工具。
+ * 同一个键只记一次，后面的增量不能把「当时没有」改成「当时就有」。
  *
- * <p>为什么不能只看 `answer` 是否为空：没有成文正文时，投影会用「最后一条工具返回」
- * 之类的真实事件补一句最短结论（那是结果位该显示的东西）。这类补位句会让 `answer` 非空，
- * 但这一位其实还在跑——所以判定必须用 `pending`（仍在生成）这个更直接的事实。
+ * @param memory    本页各卡的第一次记录（键＝轮 + 卡）
+ * @param key       这一张卡的稳定键
+ * @param hasToolNow 此刻这张卡上是否已经有工具调用或工具结果
+ * @return true 表示打开这张卡时工具就已经在
+ */
+export function toolsAlreadyThereOnFirstSight(
+  memory: Map<string, boolean>,
+  key: string,
+  hasToolNow: boolean
+): boolean {
+  const known = memory.get(key)
+  if (known !== undefined) {
+    return known
+  }
+  memory.set(key, hasToolNow)
+  return hasToolNow
+}
+
+/**
+ * 思考区是否应该默认展开。所属域：runtime（前端展示）。
  *
- * <p><b>三拍不得并行提前</b>：这一步一旦出现工具调用或真实结果，第一拍（思考）就结束了，
- * 整框立刻收起——之后即便还有零散推理增量，也只进折叠区，不会和工具胶囊 / 结果框同屏抢注意力。
- * 因此「思考框是否还在流式」与「该不该出工具胶囊 / 结果框」共用这一个判定，不会各判各的。
+ * <p>直播：这一位还在写思考时保持展开。工具开始（「正在调用」）和工具返回之后继续写的思考
+ * 都在同一张卡的同一个框里，不因为出现了工具就收起。正文、报错或产物出现后，再按原来的方式收起。
+ * 本轮不再是流式（结束后的回放）时，无论有没有工具都收起。
  *
- * @param card        内容框所属的参与者
- * @param streaming   本轮是否仍在流式输出
- * @param pending     这位参与者是否仍未交出结果
- * @param hasTool     这一块是否已经出现工具调用 / 工具结果
- * @param resultShown 这一块的真实结果是否已经出现（网关/方案的判定句、专家的正文/报错/产物）
- * @return true 表示默认展开思考区（仍在第一拍）
+ * <p>刷新：打开页面时工具结果已经在这张卡上（{@code toolsAlreadyThere}），
+ * 即使这一轮仍被标成流式，也保持现在的收起。工具是看着它后出现的，不走这一支。
+ *
+ * <p>为什么不能只看 `answer` 是否为空：没有成文正文时，投影可能用补位句填进 `answer`，
+ * 但这一位其实还在跑。调用方用 `pending` 和 `resultShown` 分开「还在生成」与「真实结果已出现」。
+ * 工具胶囊是否出现不读这个返回值：直播里思考展开的同时，胶囊仍要显示。
+ *
+ * @param card               内容框所属的参与者
+ * @param streaming          本轮是否仍在流式输出
+ * @param pending            这位参与者是否仍未交出结果
+ * @param hasTool            这一块是否已经出现工具调用 / 工具结果
+ * @param resultShown        这一块的真实结果是否已经出现（网关/方案的判定句、专家的正文/报错/产物）
+ * @param toolsAlreadyThere  打开这张卡时工具是否已经在上面（刷新为 true，直播后到的工具为 false）
+ * @return true 表示默认展开思考区
  */
 export function isThinkOpenByDefault(
   card: ContentBoxShape,
   streaming: boolean,
   pending: boolean,
   hasTool = false,
-  resultShown = false
+  resultShown = false,
+  toolsAlreadyThere = false
 ): boolean {
   if (!streaming) {
     return false
   }
-  // 工具或结果一到，思考这一拍结束：收起，让位给胶囊与结果框
-  if (hasTool || resultShown) {
+  // 正文 / 报错 / 产物出现：思考这一段结束，按原口径收起
+  if (resultShown) {
     return false
   }
-  // 仍在跑：展开思考，让过程可见
+  // 刷新时工具结果已经在卡上：不因为本轮仍在流式就把已经落下的思考再展开
+  if (toolsAlreadyThere && hasTool) {
+    return false
+  }
+  // 仍在跑，或还没有正文：展开。直播里已有工具也走这里，字继续写在展开的框里
   if (pending) {
     return true
   }
-  // 没有结果句也没有正文：同样展开（还什么都没出来）
   return !(card.answer || '').trim()
 }
 

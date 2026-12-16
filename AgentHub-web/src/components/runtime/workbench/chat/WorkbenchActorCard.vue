@@ -4,8 +4,8 @@
     工作流卡 / 终态说明 / 结果气泡 / 引用 / 文件行）。所属域：runtime（前端展示）。
 
     只画投影好的 {@link ParticipantCard}，不请求接口、不重算投影、不决定「是不是最后一条」；
-    hold / choiceEnabled / beforeAttachments 都由壳层算好传下来。三拍时序与四行限高
-    仍读同一套纯函数，直播、收尾、回放共用同一条路径。
+    hold / choiceEnabled / beforeAttachments 都由壳层算好传下来。思考默认展开与四行限高
+    仍读同一套纯函数：直播里工具后到不收起思考，刷新时工具已经在则收起，结束后的回放一律收起。
   -->
   <section class="wb-actor" :class="'is-' + card.kind">
     <!--
@@ -56,7 +56,7 @@
         方案框与子卡顺序由 SchemeCard 负责，这里只传投影好的成员。
       -->
       <SchemeCard :members="schemeMembers(card)">
-        <!-- 思考区：进行中先出这一行并保持可看；结束后默认收起，点左侧箭头再展开 -->
+        <!-- 思考区：直播里思考还在写时保持展开，工具开始或返回都不收；正文出现或本轮结束后默认收起，点左侧箭头再展开 -->
         <FoldSection
           v-if="showThoughtToggle()"
           :open="actorThinkOpen()"
@@ -69,10 +69,11 @@
         </FoldSection>
         <!--
           工具调用胶囊：同名调用聚合成一条；调用中蓝、有失败红、全成功绿，点开看逐次入参出参。
-          三拍时序：只有思考这一拍结束（工具或结果已出现）后才允许出胶囊，失败也一样。
+          直播里胶囊和还在写的思考同时可见：不因为思考区仍展开就把「正在调用」藏起来。
+          文案与颜色仍由胶囊自己决定。
         -->
         <ToolPillList
-          v-if="!actorThinkingBeat() && actorToolPills(card).length"
+          v-if="actorToolPills(card).length"
           :items="actorToolItems(card)"
           :open="toolDetailOpen"
           @toggle="toggleToolDetail"
@@ -259,7 +260,8 @@ import {
   isUnlimitedAnswerBox,
   nextFoldValue,
   showsThoughtToggle,
-  tableFoldedByDefault
+  tableFoldedByDefault,
+  toolsAlreadyThereOnFirstSight
 } from '@/components/runtime/workbench/workbenchContentBox'
 import { displayAnswerText, markdownText } from '@/components/runtime/workbench/chat/chatText'
 import {
@@ -336,6 +338,13 @@ const WORKFLOW_GEAR_COLOR = WORKFLOW_AVATAR_COLOR
 
 /** 用户点过的折叠覆盖（键 = 轮 key + 区段后缀）；未写入时用默认态 */
 const foldOverride = reactive<Record<string, boolean>>({})
+/**
+ * 这张卡第一次参与折叠判定时，工具是否已经在上面。
+ * 直播先上场再出工具：第一次没有工具，之后「正在调用」和工具返回都不改这条记录。
+ * 刷新会带着已落库的工具结果创建这张卡，第一次就算有工具，思考保持收起。
+ * 卡的 key 稳定，本实例不会因为工具增量被拆掉重建。
+ */
+const toolFirstSight = new Map<string, boolean>()
 /** 工具详情是否展开（键 = 胶囊 key） */
 const toolDetailOpen = reactive<Record<string, boolean>>({})
 /** 正文是否被用户展开：中间过程正文默认四行，点「展开全文」去掉限高 */
@@ -730,12 +739,30 @@ function thoughtToggleLabel(): string {
 }
 
 /**
- * 思考区是否还在流式（＝这一步仍处在「三拍」的第一拍）。
+ * 打开这张卡的那一刻，工具结果是不是已经在上面。
  *
- * <p>三拍时序的唯一判定入口：思考框展开跟滚、工具胶囊是否出现、结果框是否出现，
- * 全部读这一个函数，避免三处各判各的、出现「思考还在滚，胶囊先冒出来」。
+ * <p>只记第一次。直播里工具是后出现的，这里保持 false，思考不因此收起。
+ * 刷新第一次投影就已经有工具，这里为 true。
  *
- * @return true 表示仍在第一拍
+ * @return true 表示应按刷新口径，有工具就收起思考
+ */
+function toolsAlreadyThere(): boolean {
+  return toolsAlreadyThereOnFirstSight(
+    toolFirstSight,
+    `${props.turn.key}:${props.card.key}`,
+    actorHasTool(props.card)
+  )
+}
+
+/**
+ * 思考区是否还应该默认展开。
+ *
+ * <p>直播：思考还在写时展开，工具开始或返回都不收，正文出现后再收。
+ * 刷新：打开时工具已经在，保持收起。本轮结束后一律收起。
+ * 工具胶囊不读这个结果，避免思考展开时把「正在调用」藏掉。
+ * 结果框仍等这里变为收起后再出现，避免正文提前占住思考。
+ *
+ * @return true 表示默认展开思考区
  */
 function actorThinkOpenByDefault(): boolean {
   return isThinkOpenByDefault(
@@ -743,7 +770,8 @@ function actorThinkOpenByDefault(): boolean {
     props.turn.status === 'streaming',
     props.card.pending,
     actorHasTool(props.card),
-    actorHasResult(props.card)
+    actorHasResult(props.card),
+    toolsAlreadyThere()
   )
 }
 
@@ -810,9 +838,12 @@ function actorHasResult(card: ParticipantCard): boolean {
 }
 
 /**
- * 这一步是否仍在思考（且真有可见推理）：只有此时才禁止出工具胶囊与结果框。
+ * 思考是否仍占着默认展开的那一段。
  *
- * @return true 表示思考框正在流式输出
+ * <p>为真时先不画结果框，等正文出现、思考按默认态收起后再让出位置。
+ * 工具胶囊不看这里：直播里「正在调用」要和还在写的思考同时可见。
+ *
+ * @return true 表示思考区仍按默认展开，结果框先不出现
  */
 function actorThinkingBeat(): boolean {
   return actorHasThink(props.card) && actorThinkOpenByDefault()
