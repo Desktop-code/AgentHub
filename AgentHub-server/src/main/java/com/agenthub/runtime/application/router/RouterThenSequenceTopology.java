@@ -258,7 +258,8 @@ public final class RouterThenSequenceTopology {
                     RoutedIntent base = picked.get(i);
                     // 标题在派发前定稿：串行时时间线顺序＝执行顺序（按本轮计划最终人数重新编号）
                     withLines.add(new RoutedIntent(base.candidate(), base.subQuery(), base.reason(),
-                            RouterTexts.serialRouteLine("路由后串行 ", base.candidate(), i + 1, picked.size())));
+                            RouterTexts.serialRouteLine("路由后串行 ", base.candidate(), i + 1, picked.size()),
+                            base.continuesPrevious()));
                 }
                 intents = withLines;
             }
@@ -269,7 +270,7 @@ public final class RouterThenSequenceTopology {
                     RoutedIntent leftover = judged.get(i);
                     skipped.add(new RoutedIntent(leftover.candidate(), leftover.subQuery(), "超出串行上限",
                             "已跳过「" + RouterTexts.childLabel(leftover.candidate().agent()) + "」：超出串行上限 "
-                                    + cap));
+                                    + cap, leftover.continuesPrevious()));
                 }
             }
             /*

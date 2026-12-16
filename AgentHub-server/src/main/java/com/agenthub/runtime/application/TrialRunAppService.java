@@ -1601,24 +1601,57 @@ public class TrialRunAppService {
         // 只发图时左栏预览用短标签；失败收口也要看得见，不能写成空预览
         String titleSeed = content == null ? "" : content;
         try {
-            // 新提问即放弃上一条待批准的计划：旧计划基于旧上下文，继续执行会张冠李戴
-            pendingPlans.drop(sessionId);
-            // 同理清掉上一轮遗留的子计划待批与批准槽：否则排队中的 P&E 子会被旧槽挡住
-            childApprovals.rejectAll(sessionId);
+            /*
+             * 人工审批等待期间发来的普通问题：不是审批结果，也不该被当成新一轮问题执行。
+             * 先只读判断一次（不做任何审批或超时结算），命中就只回一句「这句还没有处理」，
+             * 不判路由、不跑任何节点，因此不会出现「旧运行显示完成、这句话其实没做」。
+             * 这句话也不会被记住待补跑：审批结束后用户要接着做，再发一次即可。
+             *
+             * <p>同会话里若另有停在「等待用户回复」的运行，这句仍是对那条询问的答复，
+             * 让给续跑路径处理，不在这里拦。
+             */
+            String spoken = content == null ? "" : content;
+            boolean plainTextTurn = !spoken.isBlank() && accepted.isEmpty()
+                    && (files == null || files.isEmpty());
             /*
              * 停等续跑探测：纯文字回答询问（输入框提交；点选项卡走另一条入口）仍是同一轮的继续，
              * 这一句不落 USER 事件，调用追踪也不该为它多开一条链路。
              * 带附件一律按新问题处理：续跑只接受纯文字，附件不能静默丢掉。
              *
-             * <p>为什么在读方案之前先探一次：trace 要在前置校验失败时也能留下这一轮，
-             * 不能为了续跑把它往后挪。等待行是否真的按续跑处理，等下面确认开关后再决定。
+             * <p>为什么在读方案之前先探一次：人工审批的闸门要能分辨「这句是别人家询问的答复」，
+             * 不能把正在等待用户回答的那一类停等一起挡掉。
              */
-            String spoken = content == null ? "" : content;
-            boolean plainTextTurn = !spoken.isBlank() && accepted.isEmpty()
-                    && (files == null || files.isEmpty());
             Optional<MaPauseSnapshot> waitRow = plainTextTurn
                     ? maReplies.waitingRun(sessionId)
                     : Optional.empty();
+            /*
+             * 新提问即放弃上一条待批准的计划：旧计划基于旧上下文，继续执行会张冠李戴。
+             * 同理清掉上一轮遗留的子计划待批与批准槽：否则排队中的 P&E 子会被旧槽挡住。
+             * 这一步放在人工审批闸门之前，保持「用户只要发了新话，旧待批计划就作废」的原有语义。
+             */
+            pendingPlans.drop(sessionId);
+            childApprovals.rejectAll(sessionId);
+            /*
+             * 人工审批等待期间的闸门只在工作台会话生效（与「等待用户回复」的续跑同一适用范围）：
+             * 调试 / 试跑会话没有这条对话语义，行为与改动前一致。
+             */
+            if (plainTextTurn && waitRow.isEmpty()
+                    && EntryChannel.isWorkbench(session.getEntryChannel())
+                    && !workflowReplies.hasWaitingReply(sessionId)) {
+                Optional<String> humanPending = workflowReplies.humanPendingNotice(sessionId);
+                if (humanPending.isPresent()) {
+                    int seq = events.nextSeq(sessionId);
+                    // 先落用户这句，再落平台说明：对话里有痕迹，用户看得出「发了但还没处理」
+                    written.add(writer.append(sessionId, seq, EventType.USER, spoken, null, null));
+                    written.add(writer.append(sessionId, seq + 1, EventType.ASSISTANT, humanPending.get(),
+                            null, null));
+                    TrialTurn pendingTurn = new TrialTurn();
+                    pendingTurn.setAssistantText(humanPending.get());
+                    MessageResp pending = succeed(session, pendingTurn, written, titleSeed);
+                    settled = true;
+                    return pending;
+                }
+            }
             /*
              * 定 trace：能续跑就接回停等那条链路（同一轮继续，调用追踪里仍是一条），
              * 否则按新问题开一条。放在附件 / 视觉校验之前，校验失败也能在追踪里看见这一轮。

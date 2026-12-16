@@ -236,7 +236,9 @@ public class RouterJudge {
                     Candidate hit = byKey.get(item.routeKey().toLowerCase());
                     if (hit != null) {
                         // 理由随本次判定产出；为空就留空，由前端降级为中性句，不再补系统标签
-                        intents.add(new RoutedIntent(hit, item.subQuery(), item.reason()));
+                        // 网关的结构化沿用结论随意图一起下传，工作流只认这个布尔值，不再读理由文字猜
+                        intents.add(new RoutedIntent(hit, item.subQuery(), item.reason(), null,
+                                item.continuesPrevious()));
                     }
                 }
                 if (!intents.isEmpty()) {
@@ -311,9 +313,11 @@ public class RouterJudge {
             if (existing == null) {
                 byKey.put(normalized, one);
             } else {
-                // 两问命中同一条线路：一次执行带两个子问题，后一问不能被同名去重吃掉
+                // 两问命中同一条线路：一次执行带两个子问题，后一问不能被同名去重吃掉；
+                // 只要其中一问被网关判为接着上一轮做，这条合并后的意图就保留可沿用结论
                 byKey.put(normalized, new RoutedIntent(existing.candidate(),
-                        existing.subQuery() + "\n" + one.subQuery(), existing.reason()));
+                        existing.subQuery() + "\n" + one.subQuery(), existing.reason(), null,
+                        existing.continuesPrevious() || one.continuesPrevious()));
             }
         }
         List<RoutedIntent> intents = new ArrayList<>(byKey.values());
@@ -321,7 +325,7 @@ public class RouterJudge {
             int last = intents.size() - 1;
             RoutedIntent tail = intents.get(last);
             intents.set(last, new RoutedIntent(tail.candidate(),
-                    tail.subQuery() + overflow, tail.reason()));
+                    tail.subQuery() + overflow, tail.reason(), tail.routeLine(), tail.continuesPrevious()));
         }
         return new RoutedChoice(intents, false, forceMissed, true);
     }
@@ -395,7 +399,8 @@ public class RouterJudge {
                     Candidate hit = RouterCandidateLoader.byRouteKey(candidates, item.routeKey());
                     if (hit != null) {
                         // 理由随判定一次产出；为空就留空，由前端降级成中性句，不在这里补系统标签
-                        return new RoutedIntent(hit, query, item.reason());
+                        // 这一问的网关沿用结论同样结构化下传，工作流不再根据判定文字做词语匹配
+                        return new RoutedIntent(hit, query, item.reason(), null, item.continuesPrevious());
                     }
                 }
             } catch (TrialFailure ex) {
@@ -786,8 +791,9 @@ public class RouterJudge {
         for (RouteDecisionParser.Item item : parsed) {
             Candidate hit = byKey.get(item.routeKey().toLowerCase());
             if (hit != null) {
-                // 与并行模板同口径：理由随本次判定产出，不在这里补系统标签
-                intents.add(new RoutedIntent(hit, item.subQuery(), item.reason()));
+                // 与并行模板同口径：理由随本次判定产出，不在这里补系统标签；沿用结论结构化下传
+                intents.add(new RoutedIntent(hit, item.subQuery(), item.reason(), null,
+                        item.continuesPrevious()));
             }
         }
         if (intents.isEmpty()) {

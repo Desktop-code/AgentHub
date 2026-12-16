@@ -315,6 +315,7 @@ class WorkflowCardProjectorTest {
         WorkflowNodeRun implRow = row("n2", "RUNNING", null);
         implRow.setNodeCode("impl");
         implRow.setAttempt(2);
+        implRow.setStartTime(LocalDateTime.of(2026, 11, 25, 10, 0, 0));
         projector.nodeChanged(impl, implRow);
 
         WorkflowRunView view = progress.last();
@@ -447,6 +448,78 @@ class WorkflowCardProjectorTest {
         assertEquals(1, innerView.files().size(), "子图内部节点的文件行应挂在它自己身上");
         assertEquals("guess-number.html", innerView.files().get(0).fileName());
         assertEquals(1234, innerView.files().get(0).size());
+    }
+
+    /** 被分支跳过的节点按跳过时刻留在原位，不因为没有开始时间被排到等待节点/未开始节点后面。 */
+    @Test
+    void skippedNodeStaysAtSkipPositionBeforeWaitingAndUnstartedNodes() {
+        RecordingProgress progress = new RecordingProgress();
+        WorkflowCardProjector projector = new WorkflowCardProjector("小游戏研发", "mini_game_dev",
+                progress, JSON);
+        WorkflowNode check = node("n1", "check", "检查是否有问题", "CONDITION");
+        WorkflowNode ask = node("n2", "ask", "询问实现语言", "AGENT");
+        WorkflowNode human = node("n3", "human", "人工确认", "HUMAN");
+        WorkflowNode later = node("n4", "later", "后续步骤", "AGENT");
+        List<WorkflowNode> graph = List.of(node("n0", "start", "开始", "START"), check, ask, human,
+                later, node("n5", "end", "结束", "END"));
+        projector.runStarted(graph, List.of(pending("n0"), pending("n1"), pending("n2"),
+                pending("n3"), pending("n4"), pending("n5")));
+
+        WorkflowNodeRun checkRow = row("n1", "SUCCESS", null);
+        checkRow.setStartTime(LocalDateTime.of(2026, 12, 16, 10, 0, 0));
+        checkRow.setEndTime(LocalDateTime.of(2026, 12, 16, 10, 0, 1));
+        projector.nodeChanged(check, checkRow);
+        WorkflowNodeRun skipped = row("n2", "SKIPPED", null);
+        skipped.setEndTime(LocalDateTime.of(2026, 12, 16, 10, 1, 0));
+        projector.nodeChanged(ask, skipped);
+        WorkflowNodeRun waiting = row("n3", "WAITING_HUMAN", "{\"taskId\":1}");
+        waiting.setStartTime(LocalDateTime.of(2026, 12, 16, 10, 2, 0));
+        projector.nodeChanged(human, waiting);
+
+        List<String> codes = progress.last().nodes().stream().map(WorkflowRunView.Node::code).toList();
+        assertEquals(List.of("check", "ask", "human", "later"), codes);
+    }
+
+    /**
+     * 同一轮循环里子图内部还有等待节点时：已开始的内部节点先出现，
+     * 等待的内部节点留在子图内部位置，排在子图之后的外层等待条件节点前面，不被外层节点夹断。
+     */
+    @Test
+    void waitingSubgraphNodesStayBeforeLaterOuterNodes() {
+        RecordingProgress progress = new RecordingProgress();
+        WorkflowCardProjector projector = new WorkflowCardProjector("小游戏研发", "mini_game_dev",
+                progress, JSON);
+        WorkflowNode loop = node("n1", "loop", "循环", "LOOP");
+        WorkflowNode call = node("n2", "call", "实现和检查 · v2", "SUBGRAPH");
+        WorkflowNode outerCheck = node("n3", "check", "检查是否有问题", "CONDITION");
+        WorkflowNode later = node("n4", "later", "收尾", "AGENT");
+        Map<String, List<WorkflowEdge>> outgoing = Map.of(
+                "n1", List.of(edge("e1", "n1", "n2", "LOOP_BODY"),
+                        edge("e4", "n1", "n4", "LOOP_EXIT")),
+                "n2", List.of(edge("e2", "n2", "n3", "NORMAL")),
+                "n3", List.of(edge("e3", "n3", "n1", "LOOP_BACK")));
+        projector.runStarted(List.of(loop, call, outerCheck, later),
+                List.of(pending("n1"), pending("n2"), pending("n3"), pending("n4")), outgoing);
+
+        WorkflowNodeRun loopRow = row("n1", "RUNNING", "{\"iteration\":1,\"maxIterations\":3,\"decision\":\"BODY\"}");
+        loopRow.setStartTime(LocalDateTime.of(2026, 12, 16, 9, 59, 0));
+        projector.nodeChanged(loop, loopRow);
+        WorkflowNodeRun callRow = row("n2", "RUNNING", null);
+        callRow.setStartTime(LocalDateTime.of(2026, 12, 16, 10, 0, 0));
+        projector.nodeChanged(call, callRow);
+
+        WorkflowNode innerImpl = node("x1_impl", "x1_impl", "游戏实现", "AGENT");
+        WorkflowNode innerExp = node("x1_exp", "x1_exp", "体验检查", "AGENT");
+        WorkflowNodeRun implRow = row("x1_impl", "RUNNING", null);
+        implRow.setStartTime(LocalDateTime.of(2026, 12, 16, 10, 0, 1));
+        WorkflowNodeRun expRow = row("x1_exp", "PENDING", null);
+        projector.scopeStarted(new com.agenthub.workflow.domain.model.WorkflowScopeView(
+                "root/n2#1", "实现和检查 · v2", "call", 1,
+                List.of(innerImpl, innerExp), Map.of(), List.of(implRow, expRow),
+                Map.of("x1_impl", "impl", "x1_exp", "exp")));
+
+        List<String> codes = progress.last().nodes().stream().map(WorkflowRunView.Node::code).toList();
+        assertEquals(List.of("loop", "call", "x1_impl", "x1_exp", "check", "later"), codes);
     }
 
     private static WorkflowEdge edge(String id, String source, String target, String type) {

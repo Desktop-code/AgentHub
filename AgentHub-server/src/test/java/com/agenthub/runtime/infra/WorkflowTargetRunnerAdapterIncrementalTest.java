@@ -23,9 +23,12 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
@@ -68,7 +71,7 @@ class WorkflowTargetRunnerAdapterIncrementalTest {
 
         // 收尾文本故意与已流出片段不同：证明终态不会拿它整段替换
         WorkflowRun run = run("SUCCESS", "{\"end\":{\"answer\":\"END 汇总文本\"}}", null);
-        when(runs.runFromWorkbench(any(), anyString(), anyLong(), anyLong(), any()))
+        when(runs.runFromWorkbench(any(), anyString(), anyLong(), anyLong(), anyBoolean(), any()))
                 .thenAnswer(streams(graph, rows, run,
                         step(first, "SUCCESS", "{\"policy_points\":{\"answer\":\"第一段要点\"}}"),
                         step(second, "SUCCESS", "{\"minutes_guide\":{\"answer\":\"第二段写法\"}}")));
@@ -113,7 +116,7 @@ class WorkflowTargetRunnerAdapterIncrementalTest {
         List<WorkflowNodeRun> rows = List.of(pending(start), pending(first), pending(end));
         WorkflowRun run = run("SUCCESS", "{\"end\":{\"answer\":\"END 汇总文本\"}}", null);
         // 同一节点连续两次 SUCCESS：先空输出，再补上正文；第三拍重复同一份，不得重复追加
-        when(runs.runFromWorkbench(any(), anyString(), anyLong(), anyLong(), any()))
+        when(runs.runFromWorkbench(any(), anyString(), anyLong(), anyLong(), anyBoolean(), any()))
                 .thenAnswer(streams(graph, rows, run,
                         step(first, "SUCCESS", "{}"),
                         step(first, "SUCCESS", "{\"policy_points\":{\"answer\":\"第一段要点\"}}"),
@@ -142,7 +145,7 @@ class WorkflowTargetRunnerAdapterIncrementalTest {
         List<WorkflowNodeRun> rows = List.of(pending(start), pending(first), pending(end));
         WorkflowRun run = run("FAILED", "{\"policy_points\":{\"answer\":\"第一段要点\"}}",
                 "节点 policy_points 执行失败");
-        when(runs.runFromWorkbench(any(), anyString(), anyLong(), anyLong(), any()))
+        when(runs.runFromWorkbench(any(), anyString(), anyLong(), anyLong(), anyBoolean(), any()))
                 .thenAnswer(streams(graph, rows, run,
                         step(first, "SUCCESS", "{\"policy_points\":{\"answer\":\"第一段要点\"}}")));
 
@@ -165,7 +168,7 @@ class WorkflowTargetRunnerAdapterIncrementalTest {
         List<WorkflowNode> graph = List.of(start, tool, end);
         List<WorkflowNodeRun> rows = List.of(pending(start), pending(tool), pending(end));
         WorkflowRun run = run("SUCCESS", "{\"end\":{\"answer\":\"END 汇总文本\"}}", null);
-        when(runs.runFromWorkbench(any(), anyString(), anyLong(), anyLong(), any()))
+        when(runs.runFromWorkbench(any(), anyString(), anyLong(), anyLong(), anyBoolean(), any()))
                 .thenAnswer(streams(graph, rows, run,
                         step(tool, "SUCCESS", "{\"rows\":[1,2,3]}")));
 
@@ -180,6 +183,21 @@ class WorkflowTargetRunnerAdapterIncrementalTest {
     }
 
     /**
+     * 网关的结构化沿用结论必须原样交给工作流运行入口：只有 true 才允许沿用上一轮结果。
+     */
+    @Test
+    void forwardsGatewayContinuationConclusionToWorkflowRun() {
+        WorkflowRun run = run("SUCCESS", "{\"end\":{\"answer\":\"已沿用上一轮结果\"}}", null);
+        when(runs.runFromWorkbench(any(), anyString(), anyLong(), anyLong(), anyBoolean(), any()))
+                .thenReturn(new WorkflowWorkbenchOutcome(run, false));
+
+        RoutedIntent intent = new RoutedIntent(null, "让声音再丰富一些", "接着上一轮继续做", null, true);
+        adapter.run(intent, spec(), "让声音再丰富一些", 7L, 51L, DEADLINE, progress);
+
+        verify(runs).runFromWorkbench(eq(88L), eq("让声音再丰富一些"), eq(51L), eq(7L), eq(true), any());
+    }
+
+    /**
      * 用「按真实顺序回调观察者」的方式模拟一次同步执行：开局铺图 → 逐个节点完成 → 返回 run。
      *
      * @param graph 图节点（含 START / END）
@@ -191,7 +209,7 @@ class WorkflowTargetRunnerAdapterIncrementalTest {
     private static Answer<WorkflowWorkbenchOutcome> streams(List<WorkflowNode> graph, List<WorkflowNodeRun> rows,
                                                             WorkflowRun run, Step... steps) {
         return invocation -> {
-            WorkflowRunListener listener = invocation.getArgument(4);
+            WorkflowRunListener listener = invocation.getArgument(5);
             listener.runStarted(graph, rows);
             for (Step step : steps) {
                 listener.nodeChanged(step.node(), step.row());

@@ -20,10 +20,12 @@ import java.nio.charset.StandardCharsets;
  * 再叠加 {@code runtime:trial:list} 权限码，与会话查询/事件回放同级别——
  * 能看到会话（或自己那条调试运行）的人才能下载它的产物，权限口径不另起一套。
  *
- * <p>安全边界（硬性）：路径解析<b>必须</b>走
+ * <p>安全边界（硬性）：前端传来的文件名<b>必须</b>先走
  * {@link com.agenthub.runtime.infra.agentscope.builtin.WorkspaceFileTool#resolveForDownload}，
  * 与写文件共用同一份 canonicalPath 前缀校验。禁止在本类里自己拼目录或做 startsWith 判断，
  * 否则符号链接、Windows 8.3 短名、盘符等绕过路径会重新出现。
+ * 名字合法之后，文件若还在本次运行的临时目录里，由服务端按当前所在位置取字节；
+ * 不接受调用方传入 {@code .run} 或绝对路径。
  */
 @RestController
 @RequestMapping("/api/runtime/workspace")

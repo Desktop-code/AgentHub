@@ -2,7 +2,7 @@
   <div class="page">
     <PageHeader
       title="人工待办"
-      description="工作流停在人工节点时产生的待办。默认只显示待我处理的 OPEN 记录；处理后会同步续跑或失败对应运行。"
+      description="工作流停在人工节点时产生的待办。默认只显示待我处理的 OPEN 记录；处理后会继续续跑或失败对应运行。"
     >
       <template #extra>
         <el-button :loading="loading" @click="loadRows">
@@ -151,7 +151,7 @@
           <el-button :disabled="acting" @click="drawerOpen = false">关闭</el-button>
         </div>
         <div class="task-tip">
-          先按 Ctrl/⌘ 刷新页面再处理可拿到最新状态；通过后运行会同步续跑到下一个卡点或终态。
+          先按 Ctrl/⌘ 刷新页面再处理可拿到最新状态；通过后运行会在后台继续到下一个卡点或终态，本页可稍后刷新查看。
         </div>
       </div>
     </el-drawer>
@@ -235,7 +235,34 @@ function openDrawer(row: WorkflowHumanTaskItem) {
 }
 
 /**
+ * 从服务端重新读取指定待办的最新状态。
+ *
+ * <p>处理请求失败或超时后不能停在点击前的「待处理」：按全部状态再查一次列表，
+ * 用同 id 的最新行刷新抽屉与当前列表行；查不到时返回 null，由调用方保留页面并允许重试。
+ *
+ * @param taskId 待办主键
+ * @returns 服务端最新待办行；读取失败或找不到时为空
+ */
+async function refreshCurrentTask(taskId: number): Promise<WorkflowHumanTaskItem | null> {
+  try {
+    const { data } = await listHumanTasks({ mine: 0 })
+    const items = data.data || []
+    const latest = items.find((item) => item.id === taskId) || null
+    if (latest) {
+      current.value = latest
+      rows.value = rows.value.map((row) => (row.id === latest.id ? latest : row))
+    }
+    return latest
+  } catch {
+    return null
+  }
+}
+
+/**
  * 通过 / 驳回；成功后关闭抽屉并刷新列表（处理完的 OPEN 会消失）。
+ *
+ * <p>请求失败或超时（例如旧接口等待后续节点跑完导致连接断开）后，重新读取待办与运行的
+ * 真实状态：后台已记下处理则按处理成功收口，不再一直转圈并停在旧的「待处理」。
  *
  * @param approved true=通过
  */
@@ -258,7 +285,19 @@ async function decide(approved: boolean) {
     )
     await loadRows()
   } catch {
-    // 拦截器已弹出后端中文原因（含「你不是该节点处理人」）
+    // 拦截器已弹出网络异常 / 后端中文原因；这里重新读真实状态，不能停在点击前
+    await loadRows()
+    const latest = await refreshCurrentTask(task.id)
+    if (latest && latest.status !== 'OPEN') {
+      drawerOpen.value = false
+      ElMessage.success(
+        approved
+          ? `已通过，运行状态：${runStatusLabel(latest.runStatus)}`
+          : `已驳回，运行状态：${runStatusLabel(latest.runStatus)}`
+      )
+    } else if (latest) {
+      ElMessage.warning(`处理结果未确认，待办当前仍为${statusLabel(latest.status)}，请稍后重试`)
+    }
   } finally {
     acting.value = false
   }

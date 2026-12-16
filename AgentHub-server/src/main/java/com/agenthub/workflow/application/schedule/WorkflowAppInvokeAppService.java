@@ -26,6 +26,7 @@ import com.agenthub.workflow.infra.WorkflowProperties;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
@@ -67,6 +68,11 @@ public class WorkflowAppInvokeAppService {
     private final OperLogWriter operLogWriter;
     private final ObjectMapper json;
     private final Executor executor;
+    /**
+     * 共享运行目录。应用触发也在调度线程里跑节点，目录与后台调度相同。
+     * 单测不注入时仍直接跑引擎。
+     */
+    private WorkflowRunWorkspace runWorkspace;
 
     /**
      * @param grantService    授权校验
@@ -106,6 +112,19 @@ public class WorkflowAppInvokeAppService {
         this.operLogWriter = operLogWriter;
         this.json = json;
         this.executor = executor;
+    }
+
+    /**
+     * 注入共享运行目录（可选）。
+     *
+     * <p>用 setter 而不是构造参数：已有单测直接 new 本类。
+     * 应用触发的节点与后台调度共用 {@code .run/workflow-{工作流主键}-{运行编号}}。
+     *
+     * @param runWorkspace 共享运行目录；可空
+     */
+    @Autowired(required = false)
+    public void setRunWorkspace(WorkflowRunWorkspace runWorkspace) {
+        this.runWorkspace = runWorkspace;
     }
 
     /**
@@ -195,7 +214,12 @@ public class WorkflowAppInvokeAppService {
     private void dispatch(WorkflowRun run) {
         executor.execute(() -> {
             try {
-                engine.execute(run, SYSTEM_OPERATOR_ID);
+                // 应用触发没有外层作用域，不在这里绑的话节点会按 Agent 主键各写各的目录
+                if (runWorkspace != null) {
+                    runWorkspace.around(run, () -> engine.execute(run, SYSTEM_OPERATOR_ID));
+                } else {
+                    engine.execute(run, SYSTEM_OPERATOR_ID);
+                }
             } catch (RuntimeException ex) {
                 log.warn("应用触发调度异常 runId={} appId={} root={}",
                         run.getId(), run.getAppId(), ex.getClass().getSimpleName(), ex);

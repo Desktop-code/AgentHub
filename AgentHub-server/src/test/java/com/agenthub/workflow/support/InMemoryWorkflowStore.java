@@ -198,6 +198,41 @@ public class InMemoryWorkflowStore {
     }
 
     /**
+     * 同一会话里停在人工审批的 run；多条取 id 最大的一条。
+     *
+     * @param workbenchSessionId 工作台会话 id
+     * @return 停在人工审批的 run；没有为空
+     */
+    public Optional<WorkflowRun> findPausedHumanRun(Long workbenchSessionId) {
+        if (workbenchSessionId == null) {
+            return Optional.empty();
+        }
+        return runs.values().stream()
+                .filter(run -> workbenchSessionId.equals(run.getWorkbenchSessionId()))
+                .filter(run -> "PAUSED_HUMAN".equals(run.getStatus()))
+                .max(Comparator.comparing(WorkflowRun::getId));
+    }
+
+    /**
+     * 同一工作流 + 同一会话里最近一条已收口（SUCCESS / FAILED / CANCELLED）的 run。
+     *
+     * @param workflowId         工作流定义 id
+     * @param workbenchSessionId 工作台会话 id
+     * @return 最近一条终态 run；没有为空
+     */
+    public Optional<WorkflowRun> findLatestFinishedRun(Long workflowId, Long workbenchSessionId) {
+        if (workflowId == null || workbenchSessionId == null) {
+            return Optional.empty();
+        }
+        return runs.values().stream()
+                .filter(run -> workflowId.equals(run.getWorkflowId()))
+                .filter(run -> workbenchSessionId.equals(run.getWorkbenchSessionId()))
+                .filter(run -> "SUCCESS".equals(run.getStatus()) || "FAILED".equals(run.getStatus())
+                        || "CANCELLED".equals(run.getStatus()))
+                .max(Comparator.comparing(WorkflowRun::getId));
+    }
+
+    /**
      * 直接写 input_json（对齐 MySQL 的单列更新）。
      *
      * @param id        主键

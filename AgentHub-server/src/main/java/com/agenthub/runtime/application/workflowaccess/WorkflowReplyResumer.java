@@ -103,6 +103,27 @@ public class WorkflowReplyResumer {
     }
 
     /**
+     * 本会话是否有停在人工审批的工作流运行；有就给一句「这句还没处理」的说明。
+     *
+     * <p>为什么在对话入口先挡一下：人工审批等待期间发来的普通问题既不是审批结果，
+     * 也不该被当成新一轮问题执行——一旦放过去，入口判路由会把它交给同一条工作流，
+     * 命中防重后只把旧卡片再投影一次，用户看到「已完成」而这句话一步都没跑。
+     * 这里只做只读判断 + 现成文案，<b>不</b>触发任何审批或超时结算。
+     *
+     * @param sessionId 工作台会话 id
+     * @return 给用户的说明；没有停在人工审批的运行时空
+     */
+    public Optional<String> humanPendingNotice(long sessionId) {
+        Optional<WorkflowRun> waiting = workflowRuns.findPausedHumanRun(sessionId);
+        if (waiting.isEmpty()) {
+            return Optional.empty();
+        }
+        WorkflowDef def = workflowRuns.definitionOf(waiting.get()).orElse(null);
+        return Optional.of(WorkflowOutcomeTexts.humanPendingText(
+                WorkflowOutcomeTexts.label(def, waiting.get())));
+    }
+
+    /**
      * 停止「等待用户回复」中的运行：按现网中断口径收口，会话本身仍可继续。
      *
      * <p>为什么不能走会话取消的普通分支：那一支会把整条会话写成 CANCELLED 并拒绝再发，

@@ -32,6 +32,7 @@ import com.agenthub.workflow.domain.repository.WorkflowHumanTaskRepository;
 import com.agenthub.workflow.domain.repository.WorkflowNodeRunRepository;
 import com.agenthub.workflow.domain.repository.WorkflowReleaseRepository;
 import com.agenthub.workflow.domain.repository.WorkflowRunRepository;
+import com.agenthub.workflow.domain.service.WorkflowContinuation;
 import com.agenthub.workflow.domain.service.WorkflowFingerprint;
 import com.agenthub.workflow.domain.service.WorkflowRunListener;
 import com.agenthub.workflow.domain.service.WorkflowStateMachine;
@@ -101,6 +102,16 @@ public class WorkflowRunAppService {
      * 这是展示旁路，单测可不起 Spring 容器；缺失时退化为只报父图节点。
      */
     private WorkflowScopeTreeBuilder scopeTreeBuilder;
+    /**
+     * 共享运行目录。工作台首轮和输入框续跑都从这里绑定，不另写目录规则。
+     * 单测不注入时仍直接跑引擎，行为与未接目录前一致。
+     */
+    private WorkflowRunWorkspace runWorkspace;
+    /**
+     * 再次进入同一工作流时，判断这次请求要不要沿用上一轮结果（已确认选择 / 相关文件）。
+     * 单测不注入时按全新运行处理，行为与未接入前一致。
+     */
+    private WorkflowContinuationPlanner continuationPlanner;
 
     /**
      * @param runs             run 仓储
@@ -171,6 +182,32 @@ public class WorkflowRunAppService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     public void setScopeTreeBuilder(WorkflowScopeTreeBuilder scopeTreeBuilder) {
         this.scopeTreeBuilder = scopeTreeBuilder;
+    }
+
+    /**
+     * 注入共享运行目录（可选）。
+     *
+     * <p>用 setter 而不是构造参数：已有单测直接 new 本类，不关心沙箱目录。
+     * 容器里有这个组件时，工作台首轮和输入框续跑会绑上同一次运行的目录。
+     *
+     * @param runWorkspace 共享运行目录；可空
+     */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setRunWorkspace(WorkflowRunWorkspace runWorkspace) {
+        this.runWorkspace = runWorkspace;
+    }
+
+    /**
+     * 注入沿用上一轮结果的判定（可选）。
+     *
+     * <p>用 setter 而不是构造参数：已有单测直接 new 本类，不关心会话里有没有上一轮。
+     * 缺失时每次都按全新运行建输入，行为与接入前一致。
+     *
+     * @param continuationPlanner 沿用判定；可空
+     */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setContinuationPlanner(WorkflowContinuationPlanner continuationPlanner) {
+        this.continuationPlanner = continuationPlanner;
     }
 
     /**
@@ -324,14 +361,14 @@ public class WorkflowRunAppService {
      * @throws BizException 定义不存在 / 未发布 / 无默认发布 / 图不可执行 / 入参非法
      */
     public WorkflowWorkbenchOutcome runFromWorkbench(Long workflowId, String query, long sessionId, long userId) {
-        return runFromWorkbench(workflowId, query, sessionId, userId, null);
+        return runFromWorkbench(workflowId, query, sessionId, userId, false, null);
     }
 
     /**
-     * 工作台触发工作流（带节点观察者）。
+     * 工作台触发工作流（带节点观察者），不携带网关沿用结论。
      *
-     * <p>观察者只用于「工作台消息流里的执行卡片」：复用未结束 run 时也要先把已有节点状态
-     * 报一次，否则卡片会是一张没有步骤的空壳；新建 run 时交给引擎在调度开始后回调。
+     * <p>直接调用该入口时视为「没有经过网关意图识别」：不沿用上一轮已确认选择与文件，走全新运行。
+     * 只有经过智能网关路由并拿到结构化沿用结论的调用方才使用带 {@code continuesPrevious} 的重载。
      *
      * @param workflowId 工作流定义 id
      * @param query      本轮用户消息；会作为 {@code input.query}
@@ -343,6 +380,27 @@ public class WorkflowRunAppService {
      */
     public WorkflowWorkbenchOutcome runFromWorkbench(Long workflowId, String query, long sessionId, long userId,
                                                      WorkflowRunListener listener) {
+        return runFromWorkbench(workflowId, query, sessionId, userId, false, listener);
+    }
+
+    /**
+     * 工作台触发工作流（带节点观察者与智能网关沿用结论）。
+     *
+     * <p>观察者只用于「工作台消息流里的执行卡片」：复用未结束 run 时也要先把已有节点状态
+     * 报一次，否则卡片会是一张没有步骤的空壳；新建 run 时交给引擎在调度开始后回调。
+     *
+     * @param workflowId         工作流定义 id
+     * @param query              本轮用户消息；会作为 {@code input.query}
+     * @param sessionId          工作台会话 id
+     * @param userId             平台用户（工作台会话归属人）
+     * @param continuesPrevious  智能网关意图结论：只有明确判定接着上一轮已有结果继续做才为 true；
+     *                           不相干或拿不到结论时为 false，按全新运行处理
+     * @param listener           节点状态观察者；可空
+     * @return 新 run 或复用的未结束 run
+     * @throws BizException 定义不存在 / 未发布 / 无默认发布 / 图不可执行 / 入参非法
+     */
+    public WorkflowWorkbenchOutcome runFromWorkbench(Long workflowId, String query, long sessionId, long userId,
+                                                     boolean continuesPrevious, WorkflowRunListener listener) {
         if (query == null || query.isBlank()) {
             throw new BizException(ErrorCode.BAD_REQUEST, "工作流入参不能为空");
         }
@@ -354,11 +412,18 @@ public class WorkflowRunAppService {
         Optional<WorkflowRun> active = runs.findActiveByWorkbenchSession(workflowId, sessionId);
         if (active.isPresent()) {
             WorkflowRun existing = active.get();
-            if (WorkflowRunStatus.parse(existing.getStatus()) == WorkflowRunStatus.PAUSED_HUMAN) {
-                // 顺带做一次懒超时结算：到期策略可能已经把它推到终态，用户这轮就能看到结果
-                humanTaskService.resolveExpired(existing);
-                existing = runs.findById(existing.getId()).orElse(existing);
-            }            // 复用没有经过引擎：把库里已有的节点状态先报一次，卡片才不会是一张没有步骤的空壳
+            WorkflowRunStatus existingStatus = WorkflowRunStatus.parse(existing.getStatus());
+            /*
+             * 停在人工审批时，这句话不是审批结果：既不新建 run，也不送进这条运行。
+             * 这里<b>不</b>顺带做超时结算——否则到期策略会把旧运行推成终态，
+             * 页面显示「已完成」，而用户这句话其实一步都没跑，正是要修的现象。
+             * 审批的通过 / 驳回 / 超时仍由人工待办自己的入口与读路径处理。
+             */
+            if (existingStatus == WorkflowRunStatus.PAUSED_HUMAN) {
+                publishExisting(existing, listener);
+                return new WorkflowWorkbenchOutcome(existing, true, true);
+            }
+            // 复用没有经过引擎：把库里已有的节点状态先报一次，卡片才不会是一张没有步骤的空壳
             publishExisting(existing, listener);
             return new WorkflowWorkbenchOutcome(existing, true);
         }
@@ -375,6 +440,17 @@ public class WorkflowRunAppService {
 
         ObjectNode input = json.createObjectNode();
         input.put("query", query.trim());
+        /*
+         * 是否沿用只认智能网关的结构化意图结论；网关判定继续做时，才把上一轮已确认的选择
+         * 与上一轮交出的文件带进本次运行。取值与组装在 {@link WorkflowContinuationPlanner}，
+         * 这里只负责把结果写进运行输入；条件边、询问节点与播种读的都是同一份 input。
+         */
+        WorkflowContinuationPlanner.Carried carried = continuationPlanner == null
+                ? null : continuationPlanner.plan(def.getId(), sessionId, continuesPrevious).orElse(null);
+        String inputJson = carried == null
+                ? input.toString()
+                : WorkflowContinuation.compose(json, query, carried.reply(), carried.replyNodes(),
+                        carried.files(), carried.previousRunId());
         WorkflowRun run = new WorkflowRun();
         run.setTenantId(tenantId);
         run.setWorkflowId(def.getId());
@@ -385,7 +461,7 @@ public class WorkflowRunAppService {
         run.setTriggerType(WorkflowTriggerType.WORKBENCH.name());
         run.setTriggeredBy(userId);
         run.setWorkbenchSessionId(sessionId);
-        run.setInputJson(input.toString());
+        run.setInputJson(inputJson);
         // 发布快照原文拷贝进 run：之后再发布不影响本实例
         run.setGraphJson(release.getGraphJson());
         run.setStartTime(LocalDateTime.now());
@@ -460,7 +536,12 @@ public class WorkflowRunAppService {
      */
     private void executeSafely(WorkflowRun run, long userId, WorkflowRunListener listener) {
         try {
-            engine.execute(run, userId, listener);
+            // 首轮和输入框续跑都在请求线程里跑引擎，必须绑上与后台调度相同的共享目录
+            if (runWorkspace != null) {
+                runWorkspace.around(run, () -> engine.execute(run, userId, listener));
+            } else {
+                engine.execute(run, userId, listener);
+            }
         } catch (RuntimeException ex) {
             log.warn("工作台工作流执行异常 runId={} type={}", run.getId(), ex.getClass().getSimpleName(), ex);
             WorkflowRunStatus current = WorkflowRunStatus.parse(run.getStatus());
@@ -589,6 +670,10 @@ public class WorkflowRunAppService {
         if (trialDispatcher != null) {
             trialDispatcher.settle(id);
         }
+        // 取消不经过引擎收口：停等时留下的目录记录在这里释放，文件留在 .run，不上交
+        if (runWorkspace != null) {
+            runWorkspace.discard(run);
+        }
         return detail(id, tenantId);
     }
 
@@ -715,6 +800,28 @@ public class WorkflowRunAppService {
         }
         WorkflowRun run = found.get();
         // 跨租户的脏数据不参与续跑：按「没有等待中的运行」处理，不泄露别人的 run
+        if (run.getTenantId() == null || run.getTenantId() != tenantId) {
+            return Optional.empty();
+        }
+        return found;
+    }
+
+    /**
+     * 同一工作台会话里停在人工审批的运行（只读，不触发任何结算）。
+     *
+     * <p>用途：人工审批等待期间发来的普通问题不是审批结果，对话入口据此先给一句说明。
+     *
+     * @param workbenchSessionId 工作台会话 id
+     * @return 停在人工审批的运行；没有为空
+     */
+    public Optional<WorkflowRun> findPausedHumanRun(long workbenchSessionId) {
+        long tenantId = tenantProvider.currentTenantId();
+        Optional<WorkflowRun> found = runs.findPausedHumanByWorkbenchSession(workbenchSessionId);
+        if (found.isEmpty()) {
+            return Optional.empty();
+        }
+        WorkflowRun run = found.get();
+        // 跨租户的脏数据不参与判定：按「没有正在等待人工的运行」处理，不泄露别人的 run
         if (run.getTenantId() == null || run.getTenantId() != tenantId) {
             return Optional.empty();
         }
@@ -1118,10 +1225,13 @@ public class WorkflowRunAppService {
     }
 
     /**
-     * 从 run 的输入快照里取 {@code query}。
+     * 从 run 的输入快照里取用户问题。
+     *
+     * <p>优先读平台单独记下的原话字段，回落到 {@code query}：接着上一轮继续做时，
+     * {@code query} 会被补上一段平台说明（已确认的选择、已有文件），历史列表只显示用户自己说的那句。
      *
      * @param inputJson 落库的输入 JSON；可空
-     * @return 用户问题；解析失败或没有 query 时为空串
+     * @return 用户问题；解析失败或没有时为空串
      */
     private String queryOf(String inputJson) {
         if (inputJson == null || inputJson.isBlank()) {
@@ -1129,7 +1239,14 @@ public class WorkflowRunAppService {
         }
         try {
             JsonNode root = json.readTree(inputJson);
-            JsonNode query = root == null ? null : root.get("query");
+            if (root == null) {
+                return "";
+            }
+            JsonNode spoken = root.get(WorkflowContinuation.REQUEST_KEY);
+            if (spoken != null && spoken.isTextual() && !spoken.asText().isBlank()) {
+                return spoken.asText();
+            }
+            JsonNode query = root.get("query");
             return query != null && query.isTextual() ? query.asText() : "";
         } catch (Exception ex) {
             // 脏输入按「没有记下问题」处理：列表留空，不影响其它列

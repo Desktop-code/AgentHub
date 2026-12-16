@@ -119,6 +119,29 @@ public interface WorkflowRunRepository {
     Optional<WorkflowRun> findActiveByWorkbenchSession(Long workflowId, Long workbenchSessionId);
 
     /**
+     * 工作台同一会话 + 同一工作流里最近一条已收口的 run（SUCCESS / FAILED / CANCELLED）。
+     *
+     * <p>用途：用户上一轮跑完之后再提一次「接着已有结果继续做」的请求时，
+     * 需要按这一条判断这次请求和上一轮的产物是否相关，而不是把会话里所有旧结果都带上。
+     *
+     * @param workflowId         工作流定义 id
+     * @param workbenchSessionId 工作台会话 id
+     * @return 最近一条终态 run；没有为空
+     */
+    Optional<WorkflowRun> findLatestFinishedByWorkbenchSession(Long workflowId, Long workbenchSessionId);
+
+    /**
+     * 同一工作台会话里是否有停在人工审批的运行（不分工作流）。
+     *
+     * <p>用途：人工审批等待期间发来的普通问题不是审批结果，也不该被当成新一轮问题执行；
+     * 对话入口据此先给一句「这句还没有处理」的说明。只看库里的状态，不做任何结算。
+     *
+     * @param workbenchSessionId 工作台会话 id
+     * @return 停在人工审批的运行；没有为空
+     */
+    Optional<WorkflowRun> findPausedHumanByWorkbenchSession(Long workbenchSessionId);
+
+    /**
      * 工作台续跑查询：同一会话里是否有停在「等待用户回复」的 run。
      *
      * <p>用户下一句送回本 run 时按它定位；一个会话同时只会有一条等待中的运行

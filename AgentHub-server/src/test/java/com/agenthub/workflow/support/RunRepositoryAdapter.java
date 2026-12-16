@@ -92,6 +92,22 @@ class RunRepositoryAdapter implements WorkflowRunRepository {
         return store.findWaitingReplyRun(workbenchSessionId);
     }
 
+    /**
+     * {@inheritDoc}：内存实现只认终态，按 id 取最新一条。
+     */
+    @Override
+    public Optional<WorkflowRun> findLatestFinishedByWorkbenchSession(Long workflowId, Long workbenchSessionId) {
+        return store.findLatestFinishedRun(workflowId, workbenchSessionId);
+    }
+
+    /**
+     * {@inheritDoc}：内存实现只认 PAUSED_HUMAN，按 id 取最新一条。
+     */
+    @Override
+    public Optional<WorkflowRun> findPausedHumanByWorkbenchSession(Long workbenchSessionId) {
+        return store.findPausedHumanRun(workbenchSessionId);
+    }
+
     /** {@inheritDoc}：只改 input_json 一列。 */
     @Override
     public void updateInput(Long id, String inputJson, Long operatorId) {

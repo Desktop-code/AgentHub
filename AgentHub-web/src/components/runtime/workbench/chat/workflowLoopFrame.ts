@@ -8,7 +8,9 @@
  *   <li>框的范围来自节点上的 {@code group}（后端按图上循环边算好的所属循环编码）；</li>
  *   <li>轮次来自节点自己的 {@code attempt}，循环框的「第 N/M 轮」来自循环节点的
  *       {@code loopRound} / {@code loopTotal}；</li>
- *   <li>同一循环的多轮追加在同一个框里，不重复套框；</li>
+ *   <li>同一循环的多轮追加在同一个循环框里，不重复套框；</li>
+ *   <li>子图在循环里跑了多轮时，每一轮各占自己位置的一只子图框，不把后一轮的内部节点
+ *       追加进前一轮的框；</li>
  *   <li>嵌套循环时取最内层归属，内层框画在外层框里面，不拍平。</li>
  * </ul>
  *
@@ -487,7 +489,10 @@ function frameEntriesOf(entry: WfTimelineEntry): WfTimelineEntry[] {
   return entry.kind === 'step' ? [] : entry.entries
 }
 
-/** 造一个空框条目：按编码的类型选循环框或子图框 */
+/** 造一个空框条目：按编码的类型选循环框或子图框
+ *
+ * @param occurrence 同一子图编码的第几次出现（从 0 开始）；循环框按编码复用，忽略该参数
+ */
 function newFrameEntry(
   code: string,
   kind: 'loop' | 'subgraph',
@@ -495,12 +500,15 @@ function newFrameEntry(
   nodes: readonly TrialWorkflowNodeView[],
   outerOf: Map<string, string>,
   closed?: string,
-  finished = false
+  finished = false,
+  occurrence = 0
 ): WfTimelineEntry {
   if (kind === 'subgraph') {
+    const frame = subgraphFrameOf(code, nodes, outerOf, closed, finished)
+    // 同一子图在循环多轮里各占一个框：第二轮起给唯一键，避免列表键与折叠状态撞车
     return {
       kind: 'subgraph',
-      subgraph: subgraphFrameOf(code, nodes, outerOf, closed, finished),
+      subgraph: occurrence > 0 ? { ...frame, key: `${code}#${occurrence + 1}` } : frame,
       entries: []
     }
   }
@@ -511,6 +519,47 @@ function newFrameEntry(
   }
 }
 
+/** 收集条目下所有真实步骤节点（含嵌套框），用于按本次子图出现范围算框状态 */
+function stepsOfEntries(
+  entries: readonly WfTimelineEntry[],
+  out: TrialWorkflowNodeView[] = []
+): TrialWorkflowNodeView[] {
+  for (const entry of entries) {
+    if (entry.kind === 'step') {
+      out.push(entry.node)
+    } else {
+      stepsOfEntries(entry.entries, out)
+    }
+  }
+  return out
+}
+
+/**
+ * 按某一次子图出现自己的内部节点与对应父 SUBGRAPH 轮次计算框信息。
+ *
+ * <p>同一子图编码在循环里会出现多次；若仍拿全卡节点算，第 1 轮框会被第 2 轮状态带成
+ * 进行中，成员也混在一起。这里只取该框内部的步骤节点与对应轮次的父节点。
+ */
+function subgraphFrameForOccurrence(
+  code: string,
+  key: string,
+  entries: readonly WfTimelineEntry[],
+  nodes: readonly TrialWorkflowNodeView[],
+  outerOf: Map<string, string>,
+  closed?: string,
+  finished = false,
+  occurrence = 0
+): WfSubgraphFrame {
+  const views = nodes
+    .filter((node) => isSubgraphNode(node) && (node.code || '').trim() === code)
+    .sort((left, right) => attemptOfNode(left) - attemptOfNode(right))
+  // 父 SUBGRAPH 节点按轮次出现：第 N 个框对应第 N 个父节点
+  const parent = views.length ? views[Math.min(occurrence, views.length - 1)] : undefined
+  const members = stepsOfEntries(entries)
+  const scoped = parent ? [parent, ...members] : members
+  return { ...subgraphFrameOf(code, scoped, outerOf, closed, finished), key }
+}
+
 /** 按最新节点重算一个框的标题 / 状态 */
 function refreshFrame(
   entry: WfTimelineEntry,
@@ -518,21 +567,24 @@ function refreshFrame(
   nodes: readonly TrialWorkflowNodeView[],
   outerOf: Map<string, string>,
   closed?: string,
-  finished = false
+  finished = false,
+  occurrence = 0
 ): void {
   if (entry.kind === 'loop') {
     entry.loop = loopFrameOf(entry.loop.code, nodes, chain, outerOf, closed, finished)
     return
   }
   if (entry.kind === 'subgraph') {
-    entry.subgraph = subgraphFrameOf(entry.subgraph.code, nodes, outerOf, closed, finished)
+    entry.subgraph = subgraphFrameForOccurrence(entry.subgraph.code, entry.subgraph.key,
+      entry.entries, nodes, outerOf, closed, finished, occurrence)
   }
 }
 
 /**
  * 把节点列表整理成时间线条目（循环框 + 框内条目）。
  *
- * <p>同一循环的后续轮次只追加进同一个框，不重复套框；循环节点自己的轮次行
+ * <p>同一循环的后续轮次只追加进同一个循环框，不重复套框；子图在循环里多轮各占
+ * 自己位置的一只子图框，离开后再进入不追加到旧框里。循环节点自己的轮次行
  * 只用来算框的「第 N/M 轮」，不再作为独立步骤画出来。
  *
  * @param nodes    投影后的节点（顺序即图顺序，同一节点的多轮各占一条）
@@ -563,27 +615,69 @@ export function buildWorkflowTimeline(
   const outerOf = outerMapOf(visible)
   const code = (status || '').trim().toUpperCase()
   const finished = code === 'SUCCESS' || code === 'FAILED' || code === 'CANCELLED'
-  // 框编码 → 已经开出来的框条目（同轮复用，保证多轮只有一个框）
+  // 循环框编码 → 已经开出来的框条目（跨轮复用，保证同一循环只有一个框）
   const frames = new Map<string, WfTimelineEntry>()
+  // 子图编码 → 已出现次数；同一轮只复用一次出现，换轮才递增
+  const subgraphCounters = new Map<string, number>()
+  // 子图框条目 → 它是该编码的第几次出现（从 0 开始），重算状态时对应父 SUBGRAPH 轮次
+  const occurrenceOf = new WeakMap<WfTimelineEntry, number>()
+  // 子图「编码 + 当前轮次」→ 已建框条目：同一轮中途离开再进来仍归回这一只框
+  const subgraphFramesByRound = new Map<string, WfTimelineEntry>()
+  // 子图框条目 → 它的「编码 + 轮次」标识，对齐框链时区分不同轮次
+  const subgraphRoundKeyOf = new WeakMap<WfTimelineEntry, string>()
+  // 子图编码 → 当前遍历到的父 SUBGRAPH 节点轮次（不同轮次必须分开建框）
+  const currentSubgraphRound = new Map<string, number>()
   const root: WfTimelineEntry[] = []
   /** 当前打开的框链，外层在前 */
   const stack: WfTimelineEntry[] = []
 
-  /** 把打开的框链对齐到目标链（外层在前）：多退少补，复用的框不重复建 */
+  /** 子图当前轮次的框标识：编码 + 轮次，保证同轮复用、跨轮分开 */
+  const subgraphKeyOf = (code: string): string => {
+    const round = currentSubgraphRound.get(code) || 1
+    return `${code}@${round}`
+  }
+
+  /** 把打开的框链对齐到目标链（外层在前）：多退少补，循环框复用，子图框同轮复用、跨轮独立 */
   const alignTo = (chain: string[]) => {
     let common = 0
     while (common < stack.length && common < chain.length
       && frameCodeOf(stack[common]) === chain[common]) {
+      const stacked = stack[common]
+      /*
+       * 子图框还要轮次一致才留在栈上：同一子图跨轮时即便中间没插外层节点，
+       * 也必须退出旧框重建新框，不能把下一轮内部节点追加进上一轮框里。
+       */
+      if (stacked.kind === 'subgraph'
+        && subgraphRoundKeyOf.get(stacked) !== subgraphKeyOf(chain[common])) {
+        break
+      }
       common += 1
     }
     stack.length = common
     for (let index = common; index < chain.length; index += 1) {
       const frameCode = chain[index]
-      let entry = frames.get(frameCode)
+      const kind = frameKindOf(frameCode, visible)
+      /*
+       * 循环框跨轮复用同一只；子图框按「编码 + 当前轮次」复用：
+       * 同一轮里被外层等待节点短暂打断后再次进入，仍归回原来的框，不拆出第二只；
+       * 轮次变了则标识不同，新建独立框，不把不同轮次合成一只。
+       */
+      const subgraphKey = kind === 'subgraph' ? subgraphKeyOf(frameCode) : ''
+      let entry = kind === 'loop'
+        ? frames.get(frameCode)
+        : subgraphFramesByRound.get(subgraphKey)
       if (!entry) {
-        entry = newFrameEntry(frameCode, frameKindOf(frameCode, visible),
-          chain.slice(0, index + 1), visible, outerOf, closed, finished)
-        frames.set(frameCode, entry)
+        const occurrence = kind === 'subgraph' ? (subgraphCounters.get(frameCode) || 0) : 0
+        entry = newFrameEntry(frameCode, kind, chain.slice(0, index + 1), visible, outerOf,
+          closed, finished, occurrence)
+        if (kind === 'subgraph') {
+          subgraphCounters.set(frameCode, occurrence + 1)
+          occurrenceOf.set(entry, occurrence)
+          subgraphFramesByRound.set(subgraphKey, entry)
+          subgraphRoundKeyOf.set(entry, subgraphKey)
+        } else {
+          frames.set(frameCode, entry)
+        }
         const host = stack.length ? frameEntriesOf(stack[stack.length - 1]) : root
         host.push(entry)
       }
@@ -597,6 +691,13 @@ export function buildWorkflowTimeline(
       return
     }
     const codeOfNode = (node.code || '').trim()
+    /*
+     * 子图父节点标明当前轮次：后续归到这只子图的内部节点按轮次归框，
+     * 同一轮打断后重进复用同一只，换轮则另起一只。
+     */
+    if (isSubgraphNode(node)) {
+      currentSubgraphRound.set(codeOfNode, attemptOfNode(node))
+    }
     /*
      * 子图父节点同理：子图节点行已经出现时，用一层「被调工作流名 · vN」框代替它；
      * 子图还没铺出内部节点（旧卡片 / 尚未跑到）时仍按普通步骤画，信息不丢。
@@ -617,7 +718,8 @@ export function buildWorkflowTimeline(
         continue
       }
       const nextChain = [...chain, frameCodeOf(entry)]
-      refreshFrame(entry, nextChain, visible, outerOf, closed, finished)
+      const occurrence = entry.kind === 'subgraph' ? (occurrenceOf.get(entry) || 0) : 0
+      refreshFrame(entry, nextChain, visible, outerOf, closed, finished, occurrence)
       refresh(entry.entries, nextChain)
     }
   }
