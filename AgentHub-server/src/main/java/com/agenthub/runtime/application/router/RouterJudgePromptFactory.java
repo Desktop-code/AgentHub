@@ -108,20 +108,29 @@ public class RouterJudgePromptFactory {
         String reasonRule = "每项都必须带一句中文 reason：说明为什么选这位（引用该专家简介里的职责，"
                 + "或指出用户这句请求的关键特征），只写一句、不超过 40 字；"
                 + "禁止出现 route_key、模板名、父模型、子模型、作为 AI 模型、根据系统设定等内部说法。";
+        // 网关的结构化沿用结论：只作为布尔字段交给工作流，工作流不再读 reason 做词语匹配
+        String continuesRule = "每项还必须带布尔字段 continues_previous：只有当用户这一句是在上一轮已有结果或交付产物上"
+                + "继续修改、补充、完善时才填 true；是在提一件新事情，或者上一轮没有可承接的结果时填 false。"
+                + "只看语义是否承接上一轮结果，不靠固定动作词；即使又选到同一位，只要不是在接着上一轮结果做也填 false。";
         int maxN = runtime.maxRouteChildrenOrDefault();
         if (runtime.multiIntentOn()) {
             prompt.append("本次做意图路由：用户可能含多个意图。输出 JSON 数组，每项 ")
-                    .append("{\"route_key\":\"...\",\"sub_query\":\"切给该子的子问题\",\"reason\":\"一句话依据\"}。")
+                    .append("{\"route_key\":\"...\",\"sub_query\":\"切给该子的子问题\",\"reason\":\"一句话依据\","
+                            + "\"continues_previous\":true}")
+                    .append("（或 false）。")
                     .append(reasonRule)
+                    .append(continuesRule)
                     .append("同一件事的先后步骤仍是一个意图，只派一位最合适的；")
                     .append("只有用户明确提出互不包含的几件事时才输出多项。")
                     .append("同 route_key 只出现一次；最多 ").append(maxN).append(" 项。")
                     .append("单意图则数组长度为 1。不要解释。都不合适时回复 []。\n");
         } else {
             prompt.append("本次只做路由选择：输出 JSON 数组且仅一项 ")
-                    .append("{\"route_key\":\"...\",\"sub_query\":\"...\",\"reason\":\"一句话依据\"}，"
-                            + "或只回复一个 route_key。")
+                    .append("{\"route_key\":\"...\",\"sub_query\":\"...\",\"reason\":\"一句话依据\","
+                            + "\"continues_previous\":true}")
+                    .append("（或 false），或只回复一个 route_key。")
                     .append(reasonRule)
+                    .append(continuesRule)
                     .append("不要解释。都不合适时回复 [] 或 NONE。\n");
         }
         // 沿用线路说明放在候选列表之前：先给定上下文，再看候选，模型更容易「先认同再选择」

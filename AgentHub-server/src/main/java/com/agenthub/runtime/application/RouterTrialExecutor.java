@@ -676,7 +676,8 @@ public class RouterTrialExecutor {
                     && MaPauseMember.STEP_CHECK_RETRY.equals(paused.getStepKind())
                     && !intents.isEmpty()) {
                 intents.set(0, new RoutedIntent(pausedIntent.candidate(), pausedIntent.subQuery(),
-                        pausedIntent.reason(), GateReworkTexts.retryCheckLine(paused.getParticipantName())));
+                        pausedIntent.reason(), GateReworkTexts.retryCheckLine(paused.getParticipantName()),
+                        pausedIntent.continuesPrevious()));
                 log.info("检查重新检查按新访次续跑 sessionId={} key={}", sessionId, paused.getRouteKey());
             }
             /*
@@ -754,7 +755,8 @@ public class RouterTrialExecutor {
                     String routeLine = RouterTexts.serialRouteLine("本轮计划 ", intent.candidate(),
                             planPositionOf(planMembers, member), planMembers.size());
                     nextIntents.add(new RoutedIntent(intent.candidate(),
-                            task.isEmpty() ? intent.subQuery() : task, intent.reason(), routeLine));
+                            task.isEmpty() ? intent.subQuery() : task, intent.reason(), routeLine,
+                            intent.continuesPrevious()));
                     // 按新计划的普通步上场：不沿用停等前的补课 / 复检步骤类型
                     nextSources.add(null);
                 }

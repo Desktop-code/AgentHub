@@ -11,6 +11,7 @@ import com.agenthub.workflow.domain.repository.WorkflowHumanTaskRepository;
 import com.agenthub.workflow.domain.repository.WorkflowNodeRunRepository;
 import com.agenthub.workflow.domain.service.WorkflowAgentInvoker;
 import com.agenthub.workflow.domain.service.WorkflowAssigneeRule;
+import com.agenthub.workflow.domain.service.WorkflowCarriedAnswer;
 import com.agenthub.workflow.domain.service.WorkflowNodeConfig;
 import com.agenthub.workflow.domain.service.WorkflowNodeInputs;
 import com.agenthub.workflow.domain.service.WorkflowStateMachine;
@@ -104,6 +105,17 @@ public class WorkflowActivityNodes {
          * 既不装选项工具，也不多一次出站。
          */
         boolean awaitReply = WorkflowNodeConfig.trueValue(node.getConfig(), "awaitReply");
+        /*
+         * 本次运行的答复是从上一轮沿用来的、而且正是这一步问过的：
+         * 用户上一轮已经答过，这里不再出站问第二遍，直接用沿用答复作为这一步的产出，
+         * 后面的条件边与入参映射照常读到 {@code input.reply}。
+         *
+         * <p>两种编码都认：子图里的询问节点在运行行上带范围前缀，画布上的原编码也要能对上。
+         */
+        if (awaitReply && (WorkflowCarriedAnswer.carriedFor(ctx, scope.outputCode(node))
+                || WorkflowCarriedAnswer.carriedFor(ctx, row.getNodeCode()))) {
+            return carriedReply(node, row, WorkflowCarriedAnswer.carriedText(ctx));
+        }
         WorkflowAgentInvoker.Reply reply = awaitReply
                 ? agentInvoker.invokeForReply(agentId, message, userId, run.getId(), node.getCode())
                 : new WorkflowAgentInvoker.Reply(
@@ -123,6 +135,10 @@ public class WorkflowActivityNodes {
         ObjectNode shaped = WorkflowNodeInputs.shapeOutput(raw,
                 WorkflowNodeConfig.objectValue(node.getConfig(), "outputMapping"));
         row.setOutputJson(shaped.toString());
+        /*
+         * awaitReply 只在「本次还没有回复」时停：沿用来的答复已经写进 {@code input.reply}，
+         * 这里自然算作已回复，同一个问题不会再问第二遍。
+         */
         if (awaitReply && !replyProvided(ctx)) {
             enterReplyWait(run, node, row, shaped, reply.choiceJson(), operatorId);
             return ActivitySignal.paused();
@@ -215,6 +231,29 @@ public class WorkflowActivityNodes {
         runs.transition(run, WorkflowRunStatus.RUNNING, WorkflowRunStatus.PAUSED_HUMAN,
                 null, null, operatorId);
         return ActivitySignal.paused();
+    }
+
+    /**
+     * 询问节点直接以沿用答复收口：不建等待、不入人工待办、也不出站。
+     *
+     * <p>产出仍按该节点的 {@code outputMapping} 收口，与出站回来的那一步形状一致，
+     * 后续节点的映射不会因为这一步没出站而取不到文本；正文开头写明这是沿用的确认，
+     * 卡片上看得出来这一步没有重新问用户。同时把答复记到节点的 {@code reply_text}，
+     * 刷新回放与点选续跑读到的是同一句。
+     *
+     * @param node  节点定义（取 outputMapping）
+     * @param row   已写成 RUNNING 的运行行
+     * @param reply 上一轮已确认的答复（非空）
+     * @return 成功信号
+     */
+    private ActivitySignal carriedReply(WorkflowNode node, WorkflowNodeRun row, String reply) {
+        ObjectNode raw = json.createObjectNode();
+        raw.put("text", "沿用上一轮已确认：" + reply);
+        row.setOutputJson(WorkflowNodeInputs.shapeOutput(raw,
+                WorkflowNodeConfig.objectValue(node.getConfig(), "outputMapping")).toString());
+        // 回复的持久真源是 reply_text：回放要把「我答了什么」挂回这一步
+        nodeRuns.markReply(row.getRunId(), row.getNodeCode(), reply);
+        return ActivitySignal.success();
     }
 
     /**

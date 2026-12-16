@@ -78,8 +78,18 @@ public final class WorkflowCardProjector implements WorkflowRunListener, Workflo
      * 没有循环图时为空，节点照旧平铺，展示与改动前一致。
      */
     private final Map<String, String> loopGroupByNode = new LinkedHashMap<>();
-    /** 节点 id → 图内位置：开始时刻相同时按图顺序排，未开始的节点排在最后 */
+    /** 节点 id → 图内位置：排序时刻相同时按图顺序排，未开始的节点排在最后 */
     private final Map<String, Integer> nodeIndexById = new LinkedHashMap<>();
+    /**
+     * 节点 id → 层级图位置：外层图索引在前、子图内部索引在后。
+     *
+     * <p>未开始的节点排序时刻都相同，不能直接拿展平后的图索引比：子图内部节点是后补进
+     * 索引表的，拿平索引比会让外层后续节点插到子图内部节点前面。按层级路径比较，
+     * 同一子图（无论哪一轮）的内部等待节点都稳定落在该子图节点之后、外层后续节点之前。
+     */
+    private final Map<String, List<Integer>> nodePathById = new LinkedHashMap<>();
+    /** 节点编码 → 节点 id：子图范围只带父 SUBGRAPH 节点编码，需要靠它接上父节点的层级路径 */
+    private final Map<String, String> nodeIdByCode = new LinkedHashMap<>();
     /**
      * 子图节点 id → 原始编码。子图运行行用带范围前缀的编码保证唯一，
      * 卡片附注仍显示用户画布上的原编码，不把内部前缀暴露给用户。
@@ -245,13 +255,17 @@ public final class WorkflowCardProjector implements WorkflowRunListener, Workflo
         loopGroupByNode.clear();
         loopGroupByNode.putAll(WorkflowLoopCards.groupByNode(graphNodes,
                 WorkflowLoopCards.bodiesOf(graphNodes, outgoing)));
-        // 图内位置：多轮行是后插进库的，出快照时按「开始时刻 + 图顺序」重排，轮次才不会散
+        // 图内位置：多轮行是后插进库的，出快照时按「排序时刻 + 层级图顺序」重排，轮次才不会散
         nodeIndexById.clear();
+        nodePathById.clear();
+        nodeIdByCode.clear();
         List<WorkflowNode> ordered = graphNodes == null ? List.of() : graphNodes;
         for (int index = 0; index < ordered.size(); index += 1) {
             WorkflowNode node = ordered.get(index);
             if (node != null && node.getId() != null) {
                 nodeIndexById.put(node.getId(), index);
+                nodePathById.put(node.getId(), List.of(index));
+                registerCode(node);
             }
         }
         java.util.Set<String> seen = new java.util.HashSet<>();
@@ -325,10 +339,21 @@ public final class WorkflowCardProjector implements WorkflowRunListener, Workflo
      */
     private void registerScope(WorkflowScopeView scope) {
         String defaultGroup = scope.parentNodeCode();
+        // 子图内部节点的层级路径接在父 SUBGRAPH 节点后面；父节点还没登记时退到最末，不抢外层前序位置
+        List<Integer> parentPath = List.of(Integer.MAX_VALUE);
+        String parentId = defaultGroup == null ? null : nodeIdByCode.get(defaultGroup.trim());
+        if (parentId != null) {
+            List<Integer> registered = nodePathById.get(parentId);
+            if (registered != null && !registered.isEmpty()) {
+                parentPath = registered;
+            }
+        }
         // 子图内部的循环仍用同一套循环框；编码带范围前缀，不会和父图循环撞框
         loopGroupByNode.putAll(WorkflowLoopCards.groupByNode(scope.nodes(),
                 WorkflowLoopCards.bodiesOf(scope.nodes(), scope.outgoing())));
-        for (WorkflowNode node : scope.nodes()) {
+        List<WorkflowNode> scopeNodes = scope.nodes();
+        for (int position = 0; position < scopeNodes.size(); position += 1) {
+            WorkflowNode node = scopeNodes.get(position);
             if (node == null || node.getId() == null) {
                 continue;
             }
@@ -343,6 +368,11 @@ public final class WorkflowCardProjector implements WorkflowRunListener, Workflo
             if (!isBoundary(node) && !nodeIndexById.containsKey(node.getId())) {
                 nodeIndexById.put(node.getId(), nodeIndexById.size());
             }
+            // 子图内部按「父路径 + 本范围图内位置」记层级位置，等待节点才不会越过外层后续节点
+            List<Integer> path = new ArrayList<>(parentPath);
+            path.add(position);
+            nodePathById.put(node.getId(), List.copyOf(path));
+            registerCode(node);
         }
         // 同一节点可能有多轮（循环内的子图），每一轮各占一条；同 key 以新行为准
         Map<String, List<WorkflowNodeRun>> rowsByNode = new LinkedHashMap<>();
@@ -390,10 +420,11 @@ public final class WorkflowCardProjector implements WorkflowRunListener, Workflo
         String nodeKey = (node.getId() == null ? node.getCode() : node.getId()) + "#" + attempt;
         nodes.put(nodeKey, toView(node, row));
         /*
-         * 这一拍的开始时刻：多轮排序靠它落回原位。
-         * 只有真的拿到开始时间才覆盖——补帧 / 旧快照没有 startTime 时不能把已知时刻抹掉。
+         * 这一拍的排序时刻：多轮与跳过的节点都靠它落回原位。
+         * 开始时间可能为空（分支没选中直接 SKIPPED），此时用落库的结束时刻；
+         * 只有真的拿到时刻才覆盖——补帧 / 旧快照没有时间时不能把已知时刻抹掉。
          */
-        if (row != null && row.getStartTime() != null) {
+        if (row != null && (row.getStartTime() != null || row.getEndTime() != null)) {
             nodeStartMs.put(nodeKey, startMsOf(row, attempt));
         }
         // 先收正文再出快照：这一拍就能看到刚完成那一步的文字，而不是下一拍才补
@@ -1102,19 +1133,23 @@ public final class WorkflowCardProjector implements WorkflowRunListener, Workflo
          */
         synchronized (this) {
             List<Map.Entry<String, WorkflowRunView.Node>> entries = new ArrayList<>(nodes.entrySet());
-            // 按开始时刻排，时刻相同按图顺序：循环体第 2 轮才会落在上一轮之后、下游节点之前
+            // 按排序时刻排，时刻相同按图顺序：循环体第 2 轮与跳过的节点都会落回实际发生的位置
             entries.sort((left, right) -> {
                 String leftId = left.getKey().substring(0, Math.max(0, left.getKey().lastIndexOf('#')));
                 String rightId = right.getKey().substring(0, Math.max(0, right.getKey().lastIndexOf('#')));
-                long leftAt = nodeStartMs.getOrDefault(left.getKey(), 0L);
-                long rightAt = nodeStartMs.getOrDefault(right.getKey(), 0L);
+                long leftAt = nodeStartMs.getOrDefault(left.getKey(), Long.MAX_VALUE);
+                long rightAt = nodeStartMs.getOrDefault(right.getKey(), Long.MAX_VALUE);
                 if (leftAt != rightAt) {
                     return Long.compare(leftAt, rightAt);
                 }
-                int leftIndex = nodeIndexById.getOrDefault(leftId, Integer.MAX_VALUE);
-                int rightIndex = nodeIndexById.getOrDefault(rightId, Integer.MAX_VALUE);
-                if (leftIndex != rightIndex) {
-                    return Integer.compare(leftIndex, rightIndex);
+                /*
+                 * 时刻相同（尤其是都还没开始）：按层级图位置比较。
+                 * 子图内部节点路径是「父 SUBGRAPH 的图位置 + 子图内部序号」，
+                 * 因此外层后续节点的 [后续位置] 一定排在子图内部 [子图位置, 内部序号] 之后。
+                 */
+                int pathCompare = comparePath(pathOf(leftId), pathOf(rightId));
+                if (pathCompare != 0) {
+                    return pathCompare;
                 }
                 // 同一节点的多轮：按轮次升序，保证第 1 轮在上、第 2 轮在下
                 return Integer.compare(left.getValue().attempt(), right.getValue().attempt());
@@ -1126,8 +1161,39 @@ public final class WorkflowCardProjector implements WorkflowRunListener, Workflo
         return List.copyOf(list);
     }
 
+    /** 登记节点编码 → id，供子图范围按父节点编码接上级路径；编码为空时跳过。 */
+    private void registerCode(WorkflowNode node) {
+        String code = node.getCode() == null ? "" : node.getCode().trim();
+        if (!code.isEmpty()) {
+            nodeIdByCode.putIfAbsent(code, node.getId());
+        }
+    }
+
+    /** 取节点层级图位置；未登记时退回单层图索引，再没有就排最后。 */
+    private List<Integer> pathOf(String nodeId) {
+        List<Integer> path = nodePathById.get(nodeId);
+        if (path != null && !path.isEmpty()) {
+            return path;
+        }
+        Integer index = nodeIndexById.get(nodeId);
+        return index == null ? List.of(Integer.MAX_VALUE) : List.of(index);
+    }
+
+    /** 层级图位置按段字典序比较：前缀相同时短的在前（父 SUBGRAPH 节点排在自己的内部节点前）。 */
+    private static int comparePath(List<Integer> left, List<Integer> right) {
+        int size = Math.min(left.size(), right.size());
+        for (int index = 0; index < size; index += 1) {
+            int compared = Integer.compare(left.get(index), right.get(index));
+            if (compared != 0) {
+                return compared;
+            }
+        }
+        return Integer.compare(left.size(), right.size());
+    }
+
     /**
-     * 一轮的开始时刻（epoch 毫秒）。没开始过（PENDING）按最大，排在已发生的轮次之后。
+     * 一轮的排序时刻（epoch 毫秒）。开始过用开始时刻；分支没选中直接跳过的节点没有开始时刻，
+     * 用被跳过时落下的结束时刻，留在它实际发生的位置；两者都没有（还没开始）才排到最后。
      *
      * @param row     运行态；可空
      * @param attempt 轮次（同一时刻时用它兜底排序）
@@ -1137,9 +1203,9 @@ public final class WorkflowCardProjector implements WorkflowRunListener, Workflo
         if (row == null) {
             return Long.MAX_VALUE;
         }
-        LocalDateTime start = row.getStartTime();
-        if (start != null) {
-            return start.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
+        LocalDateTime at = row.getStartTime() != null ? row.getStartTime() : row.getEndTime();
+        if (at != null) {
+            return at.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
         }
         // 还没开始：一律排到最后，再由图顺序与轮次排定，未跑的节点不会挤进已发生的轮次中间
         return Long.MAX_VALUE;

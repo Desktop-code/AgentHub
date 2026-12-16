@@ -179,10 +179,13 @@ class WorkflowHumanTaskAssigneeTest {
             }
         };
         WorkflowRunAssembler assembler = new WorkflowRunAssembler(store.nodeRuns(), store.humanTasks());
-        return new WorkflowHumanTaskAppService(store.humanTasks(), store.nodeRuns(), store.runs(), engine,
-                codec, assembler, () -> 1L, operator,
+        WorkflowHumanTaskAppService service = new WorkflowHumanTaskAppService(store.humanTasks(), store.nodeRuns(),
+                store.runs(), engine, codec, assembler, () -> 1L, operator,
                 (module, action, targetType, targetId, summary) -> {
                 }, store.defs(), json, new RecordingTraceWriter(), new RecordingWorkbenchTimeline());
+        // 权限与结果断言依赖续跑在测试调用线程同步收口
+        service.setResumeExecutor(Runnable::run);
+        return service;
     }
 
     private WorkflowHumanTask openTask(WorkflowRun run) {

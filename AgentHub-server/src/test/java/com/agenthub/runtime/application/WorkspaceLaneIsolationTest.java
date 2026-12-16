@@ -43,7 +43,7 @@ import static org.mockito.Mockito.mock;
  *
  * <p>只落系统临时目录下的本测试根，不连数据库、不起 Spring；清单用内存替身。
  * 覆盖：并行线路互不可见、提示词隔离、临时目录上交 / 失败不回写、部分成功、
- * 内层运行不新开 trial-、运行中下载回落到当前沙箱、单文件 / 单沙箱限额。
+ * 内层运行不新开 trial-、运行中下载从当前沙箱取、单文件 / 单沙箱限额。
  */
 class WorkspaceLaneIsolationTest {
 
@@ -227,7 +227,7 @@ class WorkspaceLaneIsolationTest {
     }
 
     /**
-     * 运行中下载先找会话根，未上交时回落到当前线路沙箱，仍先做归属校验。
+     * 运行中下载：文件还在当前线路沙箱时从那里取，仍先做归属校验。
      */
     @Test
     void downloadResolvesActiveLaneBeforeHandover() throws Exception {

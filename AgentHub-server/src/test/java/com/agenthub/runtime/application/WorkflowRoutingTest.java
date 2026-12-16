@@ -8,6 +8,7 @@ import com.agenthub.agent.domain.model.MaCandidate;
 import com.agenthub.agent.domain.repository.AgentDefRepository;
 import com.agenthub.agent.domain.repository.AgentRouteRepository;
 import com.agenthub.runtime.application.prompt.SystemPromptAssembler;
+import com.agenthub.runtime.application.router.RoutedIntent;
 import com.agenthub.runtime.application.router.WorkflowTargetRunner;
 import com.agenthub.runtime.domain.model.EffectiveLimits;
 import com.agenthub.runtime.domain.model.MaRunSpec;
@@ -19,6 +20,7 @@ import com.agenthub.runtime.infra.agentscope.ReActTrialExecutor;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 
 import java.util.ArrayList;
@@ -26,6 +28,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -117,6 +120,39 @@ class WorkflowRoutingTest {
         verify(workflowTargets, times(1)).run(any(), any(), anyString(), anyLong(), anyLong(), anyLong(), any());
         verify(react, never()).execute(any(), anyString(), anyLong(), anyLong(), any());
         assertTrue(routed.turn().getAssistantText().contains("报销单已生成"));
+    }
+
+    /** 网关模型的结构化沿用结论随意图下传到工作流目标执行入口。 */
+    @Test
+    void judgeStructuredContinuationConclusionReachesWorkflowTarget() {
+        AgentDef parent = null;
+        when(react.judge(any(), any(), anyString(), any()))
+                .thenReturn("[{\"route_key\":\"wf_reimburse\",\"sub_query\":\"再补一点明细\","
+                        + "\"reason\":\"承接上一轮报销单继续修改\",\"continues_previous\":true}]");
+
+        MaRunSpec spec = spec(workflowCandidate(1), Optional.of(workflowTarget()));
+        executor.execute(parent, spec, "再补一点明细", "再补一点明细", 7L, 43L, null);
+
+        ArgumentCaptor<RoutedIntent> intentCaptor = ArgumentCaptor.forClass(RoutedIntent.class);
+        verify(workflowTargets, times(1)).run(intentCaptor.capture(), any(), anyString(), anyLong(), anyLong(),
+                anyLong(), any());
+        assertTrue(intentCaptor.getValue().continuesPrevious());
+    }
+
+    /** 网关模型没有给出沿用结论：按不沿用下传，不能因为又进了同一个工作流就沿用。 */
+    @Test
+    void missingContinuationConclusionIsPassedAsFalse() {
+        AgentDef parent = null;
+        when(react.judge(any(), any(), anyString(), any()))
+                .thenReturn("[{\"route_key\":\"wf_reimburse\",\"sub_query\":\"报销上个月差旅\"}]");
+
+        MaRunSpec spec = spec(workflowCandidate(1), Optional.of(workflowTarget()));
+        executor.execute(parent, spec, "我要报销差旅", "我要报销差旅", 7L, 44L, null);
+
+        ArgumentCaptor<RoutedIntent> intentCaptor = ArgumentCaptor.forClass(RoutedIntent.class);
+        verify(workflowTargets, times(1)).run(intentCaptor.capture(), any(), anyString(), anyLong(), anyLong(),
+                anyLong(), any());
+        assertFalse(intentCaptor.getValue().continuesPrevious());
     }
 
     /** 工作流候选被停用：不进候选池，判路由不会命中，也不会委托出去。 */

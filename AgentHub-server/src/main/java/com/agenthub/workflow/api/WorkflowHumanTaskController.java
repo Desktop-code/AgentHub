@@ -20,7 +20,7 @@ import java.util.List;
 /**
  * 人工待办接口。所属域：workflow。
  * <p>路径：{@code /api/workflow/human-tasks}；权限 {@code workflow:human:act}。
- * <p>approve / reject 都同步续跑，返回最新 run 详情，前端直接刷新画布高亮；
+ * <p>approve / reject 先记下人工处理并立即返回最新 run 详情，后续节点在后台继续；
  * 列表接口只做导航（run / 工作流 / 节点 / 规则 / 到期），不返回表单与结果正文。
  */
 @RestController

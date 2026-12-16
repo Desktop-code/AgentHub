@@ -365,6 +365,95 @@ test('子图失败：框标失败，内部出错节点仍在框里', () => {
   assert.deepEqual(allStepsOf(subgraph.entries).map((item) => item.status), ['FAILED'])
 })
 
+test('循环多轮调用同一子图：每轮子图框留在自己位置，条件节点各自跟在对应轮后面', () => {
+  const nodes = [
+    node({ code: 'outer', name: '外层循环', type: 'LOOP', status: 'SUCCESS', attempt: 1,
+      loopRound: 2, loopTotal: 3, loopDecision: 'BODY' }),
+    node({ code: 'call', name: '子流程 · v1', type: 'SUBGRAPH', status: 'SUCCESS', group: 'outer',
+      attempt: 1 }),
+    node({ code: 'x1_body', displayCode: 'body', name: '实现', status: 'SUCCESS', group: 'call',
+      attempt: 1 }),
+    node({ code: 'check', name: '检查是否有问题', status: 'SUCCESS', group: 'outer', attempt: 1 }),
+    node({ code: 'call', name: '子流程 · v1', type: 'SUBGRAPH', status: 'RUNNING', group: 'outer',
+      attempt: 2 }),
+    node({ code: 'x1_body', displayCode: 'body', name: '实现', status: 'RUNNING', group: 'call',
+      attempt: 2 }),
+    node({ code: 'check', name: '检查是否有问题', status: 'RUNNING', group: 'outer', attempt: 2 })
+  ]
+  const timeline = buildWorkflowTimeline(nodes, undefined, 'RUNNING')
+  const outer = loopsOf(timeline)[0]
+  assert.ok(outer, '外层循环框应存在')
+  const order = outer.entries.map((entry) => {
+    if (entry.kind === 'subgraph') {
+      return `subgraph:${entry.subgraph.key}`
+    }
+    if (entry.kind === 'step') {
+      return `${entry.node.code}#${entry.node.attempt}`
+    }
+    return entry.kind
+  })
+  assert.deepEqual(order, ['subgraph:call', 'check#1', 'subgraph:call#2', 'check#2'],
+    '第 2 轮子图框不能追加进第 1 轮框，两轮条件各自跟在对应轮后面')
+  const frames = outer.entries.filter((entry): entry is WfSubgraphEntry => entry.kind === 'subgraph')
+  assert.equal(frames.length, 2, '同一子图跨轮应各占一只框')
+  assert.equal(frames[0].subgraph.state, 'done', '第 1 轮子图已收口，不被第 2 轮带成进行中')
+  assert.equal(frames[1].subgraph.state, 'running')
+  assert.deepEqual(allStepsOf(frames[0].entries).map((item) => item.attempt), [1])
+  assert.deepEqual(allStepsOf(frames[1].entries).map((item) => item.attempt), [2])
+})
+
+test('同一轮子图内部有等待节点：留在同一只框里，外层等待条件排在这个框后面', () => {
+  const nodes = [
+    node({ code: 'outer', name: '外层循环', type: 'LOOP', status: 'RUNNING', attempt: 1,
+      loopRound: 1, loopTotal: 3, loopDecision: 'BODY' }),
+    node({ code: 'call', name: '实现和检查 · v2', type: 'SUBGRAPH', status: 'RUNNING', group: 'outer',
+      attempt: 1 }),
+    node({ code: 'x1_impl', displayCode: 'impl', name: '游戏实现', status: 'RUNNING', group: 'call',
+      attempt: 1 }),
+    node({ code: 'x1_exp', displayCode: 'exp', name: '体验检查', status: 'PENDING', group: 'call',
+      attempt: 1, note: '等待前置节点' }),
+    node({ code: 'check', name: '检查是否有问题', status: 'PENDING', group: 'outer', attempt: 1,
+      note: '等待前置节点' })
+  ]
+  const timeline = buildWorkflowTimeline(nodes, undefined, 'RUNNING')
+  const outer = loopsOf(timeline)[0]
+  assert.ok(outer, '外层循环框应存在')
+  const order = outer.entries.map((entry) => entry.kind === 'subgraph'
+    ? `subgraph:${entry.subgraph.key}` : entry.kind === 'step' ? entry.node.code : entry.kind)
+  assert.deepEqual(order, ['subgraph:call', 'check'],
+    '外层等待条件节点不能夹在子图内部节点中间，也不能把子图推到它后面')
+  const frames = outer.entries.filter((entry): entry is WfSubgraphEntry => entry.kind === 'subgraph')
+  assert.equal(frames.length, 1, '同一轮同一子图只应有一只框')
+  assert.equal(frames[0].subgraph.state, 'running')
+  assert.deepEqual(allStepsOf(frames[0].entries).map((item) => item.code), ['x1_impl', 'x1_exp'],
+    '还没开始的内部节点应留在同一只子图框里，排在已开始节点后面')
+})
+
+test('同一轮子图被外层等待节点短暂打断后再次进入：仍归回原来那只框，不拆出第二只', () => {
+  const nodes = [
+    node({ code: 'outer', name: '外层循环', type: 'LOOP', status: 'RUNNING', attempt: 1,
+      loopRound: 1, loopTotal: 3, loopDecision: 'BODY' }),
+    node({ code: 'call', name: '实现和检查 · v2', type: 'SUBGRAPH', status: 'RUNNING', group: 'outer',
+      attempt: 1 }),
+    node({ code: 'x1_impl', displayCode: 'impl', name: '游戏实现', status: 'RUNNING', group: 'call',
+      attempt: 1 }),
+    // 模拟旧快照或其它来源把外层等待条件节点夹在子图两个内部节点之间
+    node({ code: 'check', name: '检查是否有问题', status: 'PENDING', group: 'outer', attempt: 1,
+      note: '等待前置节点' }),
+    node({ code: 'x1_exp', displayCode: 'exp', name: '体验检查', status: 'PENDING', group: 'call',
+      attempt: 1, note: '等待前置节点' })
+  ]
+  const timeline = buildWorkflowTimeline(nodes, undefined, 'RUNNING')
+  const outer = loopsOf(timeline)[0]
+  assert.ok(outer, '外层循环框应存在')
+  const order = outer.entries.map((entry) => entry.kind === 'subgraph'
+    ? `subgraph:${entry.subgraph.key}` : entry.kind === 'step' ? entry.node.code : entry.kind)
+  assert.deepEqual(order, ['subgraph:call', 'check'])
+  const frames = outer.entries.filter((entry): entry is WfSubgraphEntry => entry.kind === 'subgraph')
+  assert.equal(frames.length, 1, '同轮打断后重进不能拆出第二只只装等待节点的子图框')
+  assert.deepEqual(allStepsOf(frames[0].entries).map((item) => item.code), ['x1_impl', 'x1_exp'])
+})
+
 test('直播与回放用同一套投影：同一份节点整理出同一棵树', () => {
   const nodes = [
     node({ code: 'call', name: '客服分流 · v3', type: 'SUBGRAPH', status: 'SUCCESS' }),

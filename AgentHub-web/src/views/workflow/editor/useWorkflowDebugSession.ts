@@ -417,7 +417,7 @@ export function useWorkflowDebugSession(options: {
     epoch += 1
     const ticket = epoch
     acting.value = true
-    // 人工通过同样可能同步续跑，处理期间继续按直播读
+    // 人工通过后后续节点可能在后台继续跑，处理期间按直播读
     liveMode = true
     liveMisses = 0
     syncPoll()
@@ -431,7 +431,11 @@ export function useWorkflowDebugSession(options: {
         accept(data.data, ticket)
       }
     } catch {
-      // 拦截器已提示
+      // 请求失败或超时：后台可能已记下人工处理，立即重读这条运行的真实状态，不能停在旧卡点
+      const current = run.value
+      if (ticket === epoch && current) {
+        await pull(current.id, ticket)
+      }
     } finally {
       if (ticket === epoch) {
         acting.value = false

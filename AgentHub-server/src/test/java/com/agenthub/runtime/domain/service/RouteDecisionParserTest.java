@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -112,5 +113,49 @@ class RouteDecisionParserTest {
         String json = RouteDecisionParser.toDecisionJson(List.of(
                 new RouteDecisionParser.Item("a", "问A", "候选人负责A类请求")));
         assertTrue(json.contains("\"reason\":\"候选人负责A类请求\""), json);
+    }
+
+    /** 智能网关的结构化沿用结论必须从字段解析出来，供工作流决定是否沿用上一轮结果。 */
+    @Test
+    void parsesStructuredContinuesPreviousConclusion() {
+        String reply = """
+                [{"route_key":"order","sub_query":"给上一轮产物再加一点内容",
+                  "reason":"接着上一轮继续做","continues_previous":true}]
+                """;
+        List<RouteDecisionParser.Item> items = RouteDecisionParser.parse(
+                reply, List.of("order"), 3, "整句");
+        assertEquals(1, items.size());
+        assertTrue(items.get(0).continuesPrevious());
+    }
+
+    /** 网关没有给出沿用结论（字段缺失 / 旧输出）时按不沿用处理，不能改用自然语言猜。 */
+    @Test
+    void missingContinuesPreviousDefaultsToFalse() {
+        List<RouteDecisionParser.Item> items = RouteDecisionParser.parse(
+                "[{\"route_key\":\"order\",\"sub_query\":\"查订单\",\"reason\":\"继续加点东西\"}]",
+                List.of("order"), 3, "整句");
+        assertEquals(1, items.size());
+        assertFalse(items.get(0).continuesPrevious());
+    }
+
+    /** 模型把布尔写成字符串 / 数值时仍按结构化布尔语义解析；其它值按不沿用。 */
+    @Test
+    void acceptsBooleanLikeStructuredFlagValues() {
+        List<RouteDecisionParser.Item> truthy = RouteDecisionParser.parse(
+                "[{\"route_key\":\"order\",\"sub_query\":\"查订单\",\"continuesPrevious\":\"true\"}]",
+                List.of("order"), 3, "整句");
+        assertTrue(truthy.get(0).continuesPrevious());
+        List<RouteDecisionParser.Item> falsy = RouteDecisionParser.parse(
+                "[{\"route_key\":\"order\",\"sub_query\":\"查订单\",\"continues_previous\":\"false\"}]",
+                List.of("order"), 3, "整句");
+        assertFalse(falsy.get(0).continuesPrevious());
+    }
+
+    /** 决策 JSON 只在结论为继续做时附带标记，旧形状不变。 */
+    @Test
+    void decisionJsonKeepsContinueFlagWhenTrue() {
+        String json = RouteDecisionParser.toDecisionJson(List.of(
+                new RouteDecisionParser.Item("a", "问A", "依据", true)));
+        assertTrue(json.contains("\"continues_previous\":\"true\""), json);
     }
 }

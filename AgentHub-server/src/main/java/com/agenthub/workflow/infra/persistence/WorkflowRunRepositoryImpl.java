@@ -219,6 +219,45 @@ public class WorkflowRunRepositoryImpl implements WorkflowRunRepository {
                 .toList();
     }
 
+    /**
+     * {@inheritDoc}
+     *
+     * <p>只认终态：上一轮必须已经收口，才能说「接着它的结果继续做」。
+     */
+    @Override
+    public Optional<WorkflowRun> findLatestFinishedByWorkbenchSession(Long workflowId, Long workbenchSessionId) {
+        if (workflowId == null || workbenchSessionId == null) {
+            return Optional.empty();
+        }
+        WorkflowRunEntity entity = mapper.selectOne(new LambdaQueryWrapper<WorkflowRunEntity>()
+                .eq(WorkflowRunEntity::getWorkflowId, workflowId)
+                .eq(WorkflowRunEntity::getWorkbenchSessionId, workbenchSessionId)
+                .in(WorkflowRunEntity::getStatus,
+                        WorkflowRunStatus.SUCCESS.name(), WorkflowRunStatus.FAILED.name(),
+                        WorkflowRunStatus.CANCELLED.name())
+                .orderByDesc(WorkflowRunEntity::getId)
+                .last("LIMIT 1"));
+        return entity == null ? Optional.empty() : Optional.of(toDomain(entity));
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>只认 PAUSED_HUMAN，且不做任何超时结算：入口判断时只读状态。
+     */
+    @Override
+    public Optional<WorkflowRun> findPausedHumanByWorkbenchSession(Long workbenchSessionId) {
+        if (workbenchSessionId == null) {
+            return Optional.empty();
+        }
+        WorkflowRunEntity entity = mapper.selectOne(new LambdaQueryWrapper<WorkflowRunEntity>()
+                .eq(WorkflowRunEntity::getWorkbenchSessionId, workbenchSessionId)
+                .eq(WorkflowRunEntity::getStatus, WorkflowRunStatus.PAUSED_HUMAN.name())
+                .orderByDesc(WorkflowRunEntity::getId)
+                .last("LIMIT 1"));
+        return entity == null ? Optional.empty() : Optional.of(toDomain(entity));
+    }
+
     /** {@inheritDoc} */
     @Override
     public Optional<WorkflowRun> findWaitingReplyByWorkbenchSession(Long workbenchSessionId) {

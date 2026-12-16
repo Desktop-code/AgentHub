@@ -6,6 +6,7 @@ import com.agenthub.common.error.BizException;
 import com.agenthub.common.error.ErrorCode;
 import com.agenthub.common.text.TextClip;
 import com.agenthub.common.web.OperatorContext;
+import com.agenthub.runtime.domain.service.WorkflowAgentFileScope;
 import com.agenthub.workflow.api.dto.WorkflowHumanTaskItemResp;
 import com.agenthub.workflow.application.config.WorkflowGraphCodec;
 import com.agenthub.workflow.domain.enums.HumanTaskStatus;
@@ -38,7 +39,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Service;
+import org.springframework.web.context.request.RequestAttributes;
+import org.springframework.web.context.request.RequestContextHolder;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -47,13 +51,16 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.RejectedExecutionException;
 
 /**
  * 人工待办处理用例。所属域：workflow 的 application。
  * <p>职责：approve / reject 人工卡点，批准后把 run 从 PAUSED_HUMAN 拉回 RUNNING 并续跑；
  * 以及「懒超时」：GET run 详情或人工接口调用时把到期待办按策略自动结算。
- * <p>为什么续跑同步做：试跑是控制台单用户场景，同步能立即把节点状态回给画布；
- * 生产异步执行器是后续刀的事。
+ * <p>请求线程只落人工决定与状态迁移，后续节点交给后台执行器继续跑；
+ * 续跑线程沿用同一次运行的共享目录与工作台会话号，结束后再把结果追写回工作台会话。
  * <p>权限：接口层要求 {@code workflow:human:act}；这里再按 assigneeRule（USER/ROLE）校验处理人。
  */
 @Service
@@ -88,6 +95,19 @@ public class WorkflowHumanTaskAppService {
      * 与改动前一致。这是展示 / 续跑旁路，单测可不起 Spring 容器。
      */
     private WorkflowScopeTreeBuilder scopeTreeBuilder;
+    /**
+     * 共享运行目录。人工通过、驳回后沿错误边继续、超时自动通过，都从这里续跑。
+     * 单测不注入时仍直接跑引擎。
+     */
+    private WorkflowRunWorkspace runWorkspace;
+    /**
+     * 人工处理后的后台续跑执行器。
+     *
+     * <p>Spring 装配 {@code workflowTrialExecutor}：人工决定与状态迁移在请求线程落库后立即返回，
+     * 后续节点在后台继续，不被前端请求超时当成失败。单测可注入当前线程执行器保持同步断言；
+     * 未注入时用公共后台池兜底，避免退回请求线程阻塞接口。
+     */
+    private Executor resumeExecutor = ForkJoinPool.commonPool();
 
     /**
      * 单测构造：不接直播。
@@ -139,7 +159,24 @@ public class WorkflowHumanTaskAppService {
      * @param workbenchTimeline 工作台时间线（人工恢复后追写结果）；无工作台会话时不写
      * @param trialLive       调试试跑直播挂载口；可空
      */
-    @Autowired
+    /**
+     * 兼容旧装配：接直播挂载口，不显式注入后台执行器（使用兜底公共池）。
+     *
+     * @param humanTasks      待办仓储
+     * @param nodeRuns        节点运行态
+     * @param runs            run 仓储
+     * @param engine          调度引擎（批准后续跑）
+     * @param codec           图解析（取 HUMAN 节点出边）
+     * @param assembler       详情组装
+     * @param tenantProvider  当前租户
+     * @param operatorContext 当前操作人
+     * @param operLogWriter   操作日志
+     * @param defs            工作流定义（待办列表展示工作流名）
+     * @param json            全站 ObjectMapper
+     * @param traces          工作流埋点
+     * @param workbenchTimeline 工作台时间线（人工恢复后追写结果）；无工作台会话时不写
+     * @param trialLive       调试直播挂载口；可空
+     */
     public WorkflowHumanTaskAppService(WorkflowHumanTaskRepository humanTasks,
                                        WorkflowNodeRunRepository nodeRuns,
                                        WorkflowRunRepository runs,
@@ -154,6 +191,45 @@ public class WorkflowHumanTaskAppService {
                                        WorkflowTraceWriter traces,
                                        WorkbenchTimelinePort workbenchTimeline,
                                        ObjectProvider<WorkflowTrialLive> trialLive) {
+        this(humanTasks, nodeRuns, runs, engine, codec, assembler, tenantProvider, operatorContext,
+                operLogWriter, defs, json, traces, workbenchTimeline, trialLive, null);
+    }
+
+    /**
+     * Spring 装配构造：人工通过 / 驳回后的续跑交给工作流后台调度池。
+     *
+     * @param humanTasks      待办仓储
+     * @param nodeRuns        节点运行态
+     * @param runs            run 仓储
+     * @param engine          调度引擎（批准后续跑）
+     * @param codec           图解析（取 HUMAN 节点出边）
+     * @param assembler       详情组装
+     * @param tenantProvider  当前租户
+     * @param operatorContext 当前操作人
+     * @param operLogWriter   操作日志
+     * @param defs            工作流定义（待办列表展示工作流名）
+     * @param json            全站 ObjectMapper
+     * @param traces          工作流埋点
+     * @param workbenchTimeline 工作台时间线（人工恢复后追写结果）；无工作台会话时不写
+     * @param trialLive       调试直播挂载口；可空
+     * @param resumeExecutor  人工续跑后台执行器；空时使用兜底公共池
+     */
+    @Autowired
+    public WorkflowHumanTaskAppService(WorkflowHumanTaskRepository humanTasks,
+                                       WorkflowNodeRunRepository nodeRuns,
+                                       WorkflowRunRepository runs,
+                                       WorkflowEngine engine,
+                                       WorkflowGraphCodec codec,
+                                       WorkflowRunAssembler assembler,
+                                       WorkflowTenantProvider tenantProvider,
+                                       OperatorContext operatorContext,
+                                       OperLogWriter operLogWriter,
+                                       WorkflowDefRepository defs,
+                                       ObjectMapper json,
+                                       WorkflowTraceWriter traces,
+                                       WorkbenchTimelinePort workbenchTimeline,
+                                       ObjectProvider<WorkflowTrialLive> trialLive,
+                                       @Qualifier("workflowTrialExecutor") Executor resumeExecutor) {
         this.humanTasks = humanTasks;
         this.nodeRuns = nodeRuns;
         this.runs = runs;
@@ -168,6 +244,18 @@ public class WorkflowHumanTaskAppService {
         this.traces = traces;
         this.workbenchTimeline = workbenchTimeline;
         this.trialLive = trialLive;
+        if (resumeExecutor != null) {
+            this.resumeExecutor = resumeExecutor;
+        }
+    }
+
+    /**
+     * 单测可注入当前线程执行器（{@code Runnable::run}），让续跑在测试调用线程同步收口。
+     *
+     * @param executor 执行器；空表示恢复到兜底公共池
+     */
+    public void setResumeExecutor(Executor executor) {
+        this.resumeExecutor = executor == null ? ForkJoinPool.commonPool() : executor;
     }
 
     /**
@@ -181,6 +269,19 @@ public class WorkflowHumanTaskAppService {
     @Autowired(required = false)
     public void setScopeTreeBuilder(WorkflowScopeTreeBuilder scopeTreeBuilder) {
         this.scopeTreeBuilder = scopeTreeBuilder;
+    }
+
+    /**
+     * 注入共享运行目录（可选）。
+     *
+     * <p>用 setter 而不是构造参数：已有单测直接 new 本类。
+     * 通过、过期自动通过、驳回后沿错误边继续，都绑同一次运行的目录。
+     *
+     * @param runWorkspace 共享运行目录；可空
+     */
+    @Autowired(required = false)
+    public void setRunWorkspace(WorkflowRunWorkspace runWorkspace) {
+        this.runWorkspace = runWorkspace;
     }
 
     /**
@@ -441,19 +542,22 @@ public class WorkflowHumanTaskAppService {
             throw new BizException(ErrorCode.BAD_REQUEST, "该人工待办已处理，请刷新后查看最新状态");
         }
 
+        boolean deferred;
         if (approved) {
-            approveNode(run, nodeRun, note, operatorId);
+            deferred = approveNode(run, nodeRun, note, operatorId);
             operLogWriter.write("workflow", "human_approve", "workflow_human_task",
                     String.valueOf(taskId), "人工通过 run=" + run.getId());
         } else {
-            rejectNode(run, nodeRun, note, operatorId);
+            deferred = rejectNode(run, nodeRun, note, operatorId);
             operLogWriter.write("workflow", "human_reject", "workflow_human_task",
                     String.valueOf(taskId), "人工驳回 run=" + run.getId());
         }
         WorkflowRun fresh = runs.findById(run.getId()).orElse(run);
-        // 刀5B：工作台触发的人工恢复，把终态结果 / 下一个卡点提示追写回原会话。
-        // 放在返回前、且自带 try/catch：时间线是旁路，写失败不能让人工处理变红。
-        projectWorkbench(fresh, approved);
+        if (!deferred) {
+            // 驳回直接收 FAILED 不经过后台续跑：这里按原口径追写工作台时间线后返回
+            projectWorkbench(fresh, approved);
+        }
+        // 已派发后台续跑时先返回当前状态；后续节点在后台继续，跑完后自行追写工作台时间线
         return assembler.detail(fresh);
     }
 
@@ -509,7 +613,135 @@ public class WorkflowHumanTaskAppService {
     }
 
     /**
+     * 人工通过 / 驳回带错误边续跑：后台线程继续调度。
+     *
+     * <p>请求线程已经记下人工决定并完成状态迁移，这里只负责把后续节点交给执行器；
+     * 人工决定已成功返回，后续节点跑多久都不会再让前端请求超时。
+     *
+     * @param run        已回到 RUNNING 的 run
+     * @param operatorId 操作人（请求线程捕获）
+     * @param approved   本次是人工通过还是驳回
+     */
+    private void scheduleResume(WorkflowRun run, long operatorId, boolean approved) {
+        Long runId = run.getId();
+        Long tenantId = run.getTenantId();
+        // 请求属性不可继承到池线程：在请求线程先抓一份，后台执行时再装回去
+        RequestAttributes attrs = RequestContextHolder.getRequestAttributes();
+        try {
+            resumeExecutor.execute(() -> executeResume(runId, operatorId, tenantId, approved, attrs));
+        } catch (RejectedExecutionException ex) {
+            // 队列满不能把已记录的人工决定留在永远 RUNNING：收成失败并追写工作台
+            log.warn("人工续跑队列已满，本次未开始调度 runId={}", runId);
+            refuseResume(runId, operatorId, approved);
+        }
+    }
+
+    /**
+     * 后台续跑执行体：对齐租户与操作人，恢复工作台文件范围，再跑引擎并追写会话。
+     *
+     * @param runId      run 主键
+     * @param operatorId 操作人
+     * @param tenantId   提交时捕获的租户；可空
+     * @param approved   本次是人工通过还是驳回
+     * @param attrs      提交时的请求属性；可空
+     */
+    private void executeResume(Long runId, long operatorId, Long tenantId, boolean approved,
+                               RequestAttributes attrs) {
+        RequestAttributes previous = RequestContextHolder.getRequestAttributes();
+        boolean switched = false;
+        WorkflowRun projectedRun = null;
+        try {
+            if (attrs != null) {
+                RequestContextHolder.setRequestAttributes(attrs, false);
+            }
+            switched = switchOperator(operatorId);
+            WorkflowRun fresh = runId == null ? null : runs.findById(runId).orElse(null);
+            if (fresh == null) {
+                return;
+            }
+            // 租户以提交时的快照为准：池线程不读当前请求身份，避免串到别人的运行
+            if (tenantId != null && (fresh.getTenantId() == null || !tenantId.equals(fresh.getTenantId()))) {
+                log.warn("人工续跑租户不一致，跳过调度 runId={}", runId);
+                return;
+            }
+            if (WorkflowRunStatus.parse(fresh.getStatus()) != WorkflowRunStatus.RUNNING) {
+                // 已被取消 / 其它入口收口：不重复调度，只按真实状态追写工作台
+                projectedRun = fresh;
+                return;
+            }
+            try {
+                executeWithLive(fresh, operatorId);
+            } catch (RuntimeException ex) {
+                log.warn("人工续跑后台执行失败 runId={} type={} cause={}",
+                        runId, ex.getClass().getSimpleName(), ex);
+            }
+            // 刀5B：工作台触发的人工恢复，把终态结果 / 下一个卡点提示追写回原会话。
+            // 时间线是旁路，写失败不能掩盖续跑结果；放在后台执行完后追写，语义与同步一致。
+            projectedRun = runs.findById(runId).orElse(fresh);
+        } catch (RuntimeException ex) {
+            log.warn("人工续跑后台执行失败 runId={} type={} cause={}",
+                    runId, ex.getClass().getSimpleName(), ex);
+            try {
+                projectedRun = runId == null ? null : runs.findById(runId).orElse(null);
+            } catch (RuntimeException ignored) {
+                // 读取失败时不再强行追写，避免二次异常打断后台收口
+            }
+        } finally {
+            if (projectedRun != null) {
+                projectWorkbench(projectedRun, approved);
+            }
+            if (switched) {
+                endSwitch();
+            }
+            if (previous != null) {
+                RequestContextHolder.setRequestAttributes(previous, false);
+            } else {
+                RequestContextHolder.resetRequestAttributes();
+            }
+        }
+    }
+
+    /**
+     * 后台队列已满：把仍为 RUNNING 的续跑按失败收口，并释放停等目录、直播与 trace。
+     *
+     * @param runId      运行主键
+     * @param operatorId 操作人
+     * @param approved   本次是人工通过还是驳回
+     */
+    private void refuseResume(Long runId, long operatorId, boolean approved) {
+        if (runId == null) {
+            return;
+        }
+        try {
+            WorkflowRun fresh = runs.findById(runId).orElse(null);
+            if (fresh != null && WorkflowRunStatus.parse(fresh.getStatus()) == WorkflowRunStatus.RUNNING) {
+                String reason = "续跑队列已满，人工处理已记录但后续节点未能开始，请稍后重试";
+                WorkflowStateMachine.requireRun(WorkflowRunStatus.RUNNING, WorkflowRunStatus.FAILED);
+                runs.updateStatusIfMatches(runId, WorkflowRunStatus.RUNNING.name(),
+                        WorkflowRunStatus.FAILED.name(), reason, null, LocalDateTime.now(), operatorId);
+                if (runWorkspace != null) {
+                    WorkflowRun updated = runs.findById(runId).orElse(fresh);
+                    runWorkspace.discard(updated);
+                }
+                nodeRuns.cancelOpen(runId);
+                finishLive(runId);
+            }
+            WorkflowRun after = runs.findById(runId).orElse(fresh);
+            if (after != null) {
+                projectWorkbench(after, approved);
+            }
+        } catch (RuntimeException ex) {
+            log.warn("人工续跑队列已满且收口失败 runId={} type={}",
+                    runId, ex.getClass().getSimpleName());
+        }
+    }
+
+    /**
      * 人工通过 / 驳回带错误边续跑时挂上调试直播；工作台 run 的实现返回空，行为不变。
+     *
+     * <p>工作台运行在人工恢复后继续调度时，必须把工作台会话号带进节点文件范围：
+     * 否则沙箱会按运行编号回落到 {@code trial-<runId>}，节点写出的文件落不到当前会话目录。
+     * 没有工作台会话的调试运行不在这里打开范围，仍走原来的目录与直播口径。
      *
      * @param run        已回到 RUNNING 的 run
      * @param operatorId 操作人
@@ -517,13 +749,63 @@ public class WorkflowHumanTaskAppService {
     private void executeWithLive(WorkflowRun run, long operatorId) {
         WorkflowTrialLive live = liveOrNull();
         WorkflowRunListener listener = openLive(live, run);
+        boolean fileScopeOpened = openWorkbenchFileScope(run);
         try {
-            engine.execute(run, operatorId, listener);
+            // 目录规则在 WorkflowRunWorkspace：与工作台首轮、输入框续跑、后台调度同一套
+            if (runWorkspace != null) {
+                runWorkspace.around(run, () -> engine.execute(run, operatorId, listener));
+            } else {
+                engine.execute(run, operatorId, listener);
+            }
         } finally {
             // 同线程成对收口：最后一帧按库里终态落定，节点过程范围同时释放
             if (live != null && listener != null) {
                 finishLive(run.getId());
             }
+            if (fileScopeOpened) {
+                WorkflowAgentFileScope.close();
+            }
+        }
+    }
+
+    /**
+     * 打开工作台人工续跑的文件范围：沙箱会话用工作台会话号，目录仍由共享运行作用域绑定。
+     *
+     * <p>只处理有工作台会话的运行；调试运行没有会话号，保持原来的 {@code trial-<runId>} 口径。
+     *
+     * @param run 已回到 RUNNING 的 run
+     * @return true 表示本次打开了范围，必须在 finally 关闭
+     */
+    private boolean openWorkbenchFileScope(WorkflowRun run) {
+        Long sessionId = run == null ? null : run.getWorkbenchSessionId();
+        if (sessionId == null || sessionId <= 0) {
+            return false;
+        }
+        WorkflowAgentFileScope.open(null, "", "", sessionId);
+        return true;
+    }
+
+    /**
+     * 把登录身份装到后台线程；没有 Web 上下文时 Sa-Token 会拒绝切换，续跑仍按操作人 id 继续。
+     *
+     * @param operatorId 操作人
+     * @return true 表示需要在 finally 里 {@code endSwitch}
+     */
+    private static boolean switchOperator(long operatorId) {
+        try {
+            StpUtil.switchTo(operatorId);
+            return true;
+        } catch (RuntimeException ex) {
+            return false;
+        }
+    }
+
+    /** 结束登录切换；失败只忽略，避免掩盖续跑本身的收尾。 */
+    private static void endSwitch() {
+        try {
+            StpUtil.endSwitch();
+        } catch (RuntimeException ex) {
+            // 切换没真正生效时 endSwitch 也会抛，不影响 run 结果
         }
     }
 
@@ -579,9 +861,11 @@ public class WorkflowHumanTaskAppService {
     }
 
     /**
-     * 通过：节点 SUCCESS，按 NORMAL/COND/DEFAULT 出边继续；run 回 RUNNING 后同步续跑。
+     * 通过：节点 SUCCESS，按 NORMAL/COND/DEFAULT 出边继续；run 回 RUNNING 后把续跑派发到后台。
+     *
+     * @return true 表示已派发后台续跑，调用方不要在这里同步追写工作台
      */
-    private void approveNode(WorkflowRun run, WorkflowNodeRun nodeRun, String note, long operatorId) {
+    private boolean approveNode(WorkflowRun run, WorkflowNodeRun nodeRun, String note, long operatorId) {
         List<WorkflowEdge> selected = normalEdges(run, nodeRun);
         nodeRun.setStatus(WorkflowStateMachine.requireNode(
                 WorkflowNodeRunStatus.WAITING_HUMAN, WorkflowNodeRunStatus.SUCCESS).name());
@@ -594,13 +878,16 @@ public class WorkflowHumanTaskAppService {
         nodeRuns.update(nodeRun);
 
         resume(run, operatorId);
-        executeWithLive(run, operatorId);
+        scheduleResume(run, operatorId, true);
+        return true;
     }
 
     /**
-     * 驳回：HUMAN 有 ERROR 出边则走错误边续跑，否则整 run FAILED。
+     * 驳回：HUMAN 有 ERROR 出边则走错误边续跑（后台），否则整 run 立即 FAILED。
+     *
+     * @return true 表示已派发后台续跑，false 表示已直接收成终态
      */
-    private void rejectNode(WorkflowRun run, WorkflowNodeRun nodeRun, String note, long operatorId) {
+    private boolean rejectNode(WorkflowRun run, WorkflowNodeRun nodeRun, String note, long operatorId) {
         List<WorkflowEdge> errorEdges = errorEdges(run, nodeRun);
         nodeRun.setStatus(WorkflowStateMachine.requireNode(
                 WorkflowNodeRunStatus.WAITING_HUMAN, WorkflowNodeRunStatus.FAILED).name());
@@ -610,10 +897,10 @@ public class WorkflowHumanTaskAppService {
         nodeRuns.update(nodeRun);
 
         if (!errorEdges.isEmpty()) {
-            // 与普通节点失败同语义：错误边接管，run 继续
+            // 与普通节点失败同语义：错误边接管，run 继续（后台执行，接口先返回）
             resume(run, operatorId);
-            executeWithLive(run, operatorId);
-            return;
+            scheduleResume(run, operatorId, false);
+            return true;
         }
         WorkflowStateMachine.requireRun(WorkflowRunStatus.PAUSED_HUMAN, WorkflowRunStatus.FAILED);
         run.setStatus(WorkflowRunStatus.FAILED.name());
@@ -621,6 +908,10 @@ public class WorkflowHumanTaskAppService {
         run.setEndTime(LocalDateTime.now());
         runs.updateStatus(run.getId(), WorkflowRunStatus.FAILED.name(), run.getErrorSummary(),
                 null, run.getEndTime(), operatorId);
+        // 驳回不再进引擎：停等时留下的目录记录释放，已写文件留在 .run，不上交
+        if (runWorkspace != null) {
+            runWorkspace.discard(run);
+        }
         // 其余未走分支统一收口，画布上不再出现「一直转圈」
         nodeRuns.cancelOpen(run.getId());
         // 这条 FAILED 不经过引擎：把调试直播也按库收口，避免抽屉还停在上一段「等待人工」
@@ -633,6 +924,7 @@ public class WorkflowHumanTaskAppService {
             log.warn("人工拒绝后收口 trace 失败 runId={} type={}",
                     run.getId(), ex.getClass().getSimpleName());
         }
+        return false;
     }
 
     private void resume(WorkflowRun run, long operatorId) {

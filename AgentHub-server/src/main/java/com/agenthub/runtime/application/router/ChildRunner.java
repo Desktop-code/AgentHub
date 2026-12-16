@@ -2601,7 +2601,8 @@ public class ChildRunner {
      * @return 新意图
      */
     private static RoutedIntent withRouteLine(RoutedIntent intent, String line) {
-        return new RoutedIntent(intent.candidate(), intent.subQuery(), intent.reason(), line);
+        return new RoutedIntent(intent.candidate(), intent.subQuery(), intent.reason(), line,
+                intent.continuesPrevious());
     }
 
     /**

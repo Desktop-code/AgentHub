@@ -97,7 +97,10 @@ public class WorkflowTargetRunnerAdapter implements WorkflowTargetRunner {
         try {
             WorkflowWorkbenchOutcome outcome;
             try {
-                outcome = runs.runFromWorkbench(target.workflowId(), query, sessionId, userId, collector);
+                // 把智能网关的结构化意图结论原样交给工作流：只有网关判定继续做才沿用上一轮结果
+                boolean continuesPrevious = intent != null && intent.continuesPrevious();
+                outcome = runs.runFromWorkbench(target.workflowId(), query, sessionId, userId,
+                        continuesPrevious, collector);
             } catch (BizException ex) {
                 // 业务失败（未发布 / 默认发布缺失 / 图不可执行 / 超节点上限）：给原因，不抛到外层打断整轮
                 log.info("工作台工作流未能启动 workflowId={} sessionId={} reason={}",
@@ -116,9 +119,14 @@ public class WorkflowTargetRunnerAdapter implements WorkflowTargetRunner {
 
             WorkflowRun run = outcome.run();
             WorkflowDef def = shellOf(target);
-            // 复用未结束 run：绝不能再说「已运行完成」，统一按「没有重复发起」口径提示，
-            // 等待人工 / 等待回复的 run 各自给出该怎么继续
-            String text = outcome.reused()
+            /*
+             * 复用未结束 run：绝不能再说「已运行完成」，统一按「没有重复发起」口径提示，
+             * 等待人工 / 等待回复的 run 各自给出该怎么继续。
+             * 停在人工审批时这句话不是审批结果：明确告诉用户本次没有开始处理，也没有送进那条运行。
+             */
+            String text = outcome.humanWaiting()
+                    ? WorkflowOutcomeTexts.humanPendingText(label)
+                    : outcome.reused()
                     ? WorkflowOutcomeTexts.inFlightText(label, run)
                     : WorkflowOutcomeTexts.assistantText(def, run, json);
             // 终态卡片：状态与正文一次给齐，前端据此把描边转绿并展开产物区
