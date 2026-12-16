@@ -471,9 +471,10 @@ public class RouterTrialExecutor {
     /**
      * 串行方案续跑收口后的模型综述：与首跑同一套口径。
      *
-     * <p>只有方案开关打开、且本轮真的出了平台收口时才请求一次；综述与这次调用自己的思考
-     * 一起挂回 {@code ma-close-} 同一张卡，顺序为「模型思考 → 综述正文 → 产物」。
-     * 失败 / 超时 / 空回复一律降级为平台拼接，产物仍在，不影响续跑已经成功收口的结论。
+     * <p>只有方案开关打开、且本轮真的出了平台收口时才请求一次。平台收口先压住不推页面，
+     * 综述成功后再把思考与正文挂回 {@code ma-close-} 同一张卡推出去，
+     * 顺序为「模型思考 → 综述正文 → 产物」。
+     * 失败 / 超时 / 空回复 / 模型不可用再推平台拼接，产物仍在，不影响续跑已经成功收口的结论。
      *
      * @param closing       刚出的平台收口；空表示本轮不允许收口
      * @param parent        编排根；方案链路可空
@@ -490,10 +491,21 @@ public class RouterTrialExecutor {
         if (closing == null || runtime == null || !runtime.maModelSummaryOn()) {
             return;
         }
-        Optional<AnswerAggregator.RoundSummary> summary =
-                answers.summarizeRoundClosing(parent, spec, closing.bodyJson(), userId, sessionId, deadlineNanos);
-        summary.ifPresent(result -> RoundPlanClosing.attachModelSummary(
-                closing.planId(), result.text(), result.thinking(), progress));
+        boolean attached = false;
+        try {
+            Optional<AnswerAggregator.RoundSummary> summary =
+                    answers.summarizeRoundClosing(parent, spec, closing.bodyJson(), userId, sessionId, deadlineNanos);
+            if (summary.isPresent()) {
+                AnswerAggregator.RoundSummary result = summary.get();
+                attached = RoundPlanClosing.attachModelSummary(
+                        closing.planId(), result.text(), result.thinking(), progress);
+            }
+        } finally {
+            // 没挂上综述就放行压着的平台拼接，避免这一轮收口卡一直不出现
+            if (!attached) {
+                RoundPlanClosing.publishHeld(closing.planId(), progress);
+            }
+        }
     }
 
     /**
@@ -804,9 +816,11 @@ public class RouterTrialExecutor {
                     if (handOffToNext && paused != null) {
                         doneBefore.add(paused);
                     }
+                    // 与首跑同一口径：综述开关打开时先不推平台拼接
+                    boolean awaitSummary = runtime != null && runtime.maModelSummaryOn();
                     RoundPlanClosing.Document closing = RoundPlanClosing.emit(roundPlan, state.getSchemeName(),
                             RoundPlanClosing.fromResume(roundPlan.plan().members(), byKey, doneBefore, outcomes),
-                            progress);
+                            progress, !awaitSummary);
                     appendRoundSummary(closing, parent, spec, runtime, userId, sessionId, deadlineNanos, progress);
                 }
             } else {

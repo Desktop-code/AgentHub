@@ -27,10 +27,12 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
@@ -546,41 +548,44 @@ class RoundPlanClosingTest {
     }
 
     /**
-     * 综述补到同一张收口卡上时，直播里必须先摘掉旧的一份，再推新的那一份。
+     * 开关打开时平台收口先不推。综述成功后，直播的第一张收口就是带思考和正文的那一份。
      *
-     * <p>不摘就会在直播镜像里拼成 {@code {...}{...}}：刷新 / 续跑读到尾部不是合法 JSON，
-     * 综述正文与思考一起丢掉（手测现象正是「综述正文有、思考折叠没有」）。
-     * 摘掉后只留最新一份，直播与回放读同一条。
+     * <p>中间不能先推平台拼接再撤回：页面会先闪一下按成员拼出来的正文。
+     * 落库槽位也只留这一份，刷新 / 回放读到的与直播是同一条。
      */
     @Test
-    void modelSummaryReplacesLiveClosingBodyInsteadOfAppendingTwice() throws Exception {
+    void heldSummaryIsTheFirstLiveClosing() throws Exception {
         RoutedIntent impl = intent("game_implement", "游戏实现", "按规则写代码");
         List<RoutedIntent> roster = List.of(impl);
         List<ChildOutcome> outcomes = List.of(done(impl, "p-impl", "已写好"));
         SchemeRoundPlanTracker tracker = doneTracker(roster, outcomes);
 
         RoundPlanClosing.Document first = RoundPlanClosing.emit(tracker, "游戏研发团队",
-                RoundPlanClosing.fromIntents(roster, outcomes), progress);
+                RoundPlanClosing.fromIntents(roster, outcomes), progress, false);
+        verify(progress, never()).assistant(anyString());
+        verify(progress, never()).beginParticipant(any());
+
         boolean attached = RoundPlanClosing.attachModelSummary(first.planId(), "本轮已交付实现。",
                 "先核对成员结论，再写综述。", progress);
 
         assertTrue(attached);
-        // 顺序必须是「声明归属 → 摘旧 → 推新」，摘不到时前端才会退回按最后一份解析
         ArgumentCaptor<String> pushed = ArgumentCaptor.forClass(String.class);
         InOrder order = inOrder(progress);
-        order.verify(progress).attributeParticipant(first.participantId());
-        order.verify(progress).assistantRetracted(first.bodyJson());
+        order.verify(progress).beginParticipant(argThat(who -> who != null
+                && who.id().startsWith(RoundPlanClosing.PARTICIPANT_PREFIX)));
         order.verify(progress).assistant(pushed.capture());
+        verify(progress, times(1)).assistant(anyString());
+        verify(progress, never()).assistantRetracted(anyString());
 
         JsonNode root = JSON.readTree(pushed.getValue());
         assertEquals("本轮已交付实现。", root.path("modelSummary").asText());
         assertEquals("先核对成员结论，再写综述。", root.path("modelThinking").asText());
         assertEquals(first.planId(), root.path("planId").asText());
-        // 待落库槽位换成同一份：刷新 / 回放读到带综述与思考的收口
+        // 平台拼接仍留在 JSON 里，只是这一帧已经带上综述，前端不再画它
+        assertTrue(root.path("text").asText().contains("游戏实现：已写好"));
         List<RoundPlanClosing.Document> docs = RoundPlanClosing.drain();
         assertEquals(1, docs.size());
-        assertEquals(root.path("modelThinking").asText(),
-                JSON.readTree(docs.get(0).bodyJson()).path("modelThinking").asText());
+        assertEquals(pushed.getValue(), docs.get(0).bodyJson());
     }
 
     /**
@@ -594,12 +599,13 @@ class RoundPlanClosingTest {
         SchemeRoundPlanTracker tracker = doneTracker(roster, outcomes);
 
         RoundPlanClosing.Document first = RoundPlanClosing.emit(tracker, "游戏研发团队",
-                RoundPlanClosing.fromIntents(roster, outcomes), progress);
+                RoundPlanClosing.fromIntents(roster, outcomes), progress, false);
         assertTrue(RoundPlanClosing.attachModelSummary(first.planId(), "本轮已交付实现。", "  ", progress));
 
         ArgumentCaptor<String> pushed = ArgumentCaptor.forClass(String.class);
-        verify(progress, times(2)).assistant(pushed.capture());
-        JsonNode root = JSON.readTree(pushed.getAllValues().get(1));
+        verify(progress, times(1)).assistant(pushed.capture());
+        verify(progress, never()).assistantRetracted(anyString());
+        JsonNode root = JSON.readTree(pushed.getValue());
         assertEquals("本轮已交付实现。", root.path("modelSummary").asText());
         assertFalse(root.has("modelThinking"), "没有思考就不写字段，前端不会留空折叠");
     }
@@ -620,6 +626,36 @@ class RoundPlanClosingTest {
 
         verify(progress, times(1)).assistant(anyString());
         assertEquals(first.bodyJson(), RoundPlanClosing.drain().get(0).bodyJson());
+    }
+
+    /**
+     * 综述没挂上时，再把压着的平台拼接推出去。这一帧就是最终卡，落库也只有这一份。
+     */
+    @Test
+    void heldClosingPublishesPlatformBodyWhenSummaryDoesNotAttach() throws Exception {
+        RoutedIntent impl = intent("game_implement", "游戏实现", "按规则写代码");
+        List<RoutedIntent> roster = List.of(impl);
+        List<ChildOutcome> outcomes = List.of(done(impl, "p-impl", "已写好"));
+        SchemeRoundPlanTracker tracker = doneTracker(roster, outcomes);
+
+        RoundPlanClosing.Document first = RoundPlanClosing.emit(tracker, "游戏研发团队",
+                RoundPlanClosing.fromIntents(roster, outcomes), progress, false);
+        assertFalse(RoundPlanClosing.attachModelSummary(first.planId(), "   ", "思考", progress));
+        verify(progress, never()).assistant(anyString());
+
+        RoundPlanClosing.publishHeld(first.planId(), progress);
+
+        ArgumentCaptor<String> pushed = ArgumentCaptor.forClass(String.class);
+        verify(progress, times(1)).assistant(pushed.capture());
+        verify(progress, never()).assistantRetracted(anyString());
+        assertFalse(pushed.getValue().contains("modelSummary"));
+        assertTrue(pushed.getValue().contains("游戏实现：已写好"));
+        List<RoundPlanClosing.Document> docs = RoundPlanClosing.drain();
+        assertEquals(1, docs.size());
+        assertEquals(pushed.getValue(), docs.get(0).bodyJson());
+        // 已经推过的不再补第二帧
+        RoundPlanClosing.publishHeld(first.planId(), progress);
+        verify(progress, times(1)).assistant(anyString());
     }
 
     private static MaPauseMember pauseMember(RoutedIntent intent, String participantId, String conclusion) {

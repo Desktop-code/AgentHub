@@ -46,8 +46,11 @@ import java.util.Set;
  * 与综述正文补进同一份 JSON；前端据此把卡片改成「模型思考 → 综述正文 → 产物」，
  * 不再渲染按环节拼接的平台正文。平台字段仍保留，模型不可用时原样降级。
  *
- * <p>直播用现成的方案短交接身份再跟一条助手正文；落库由调用方把 {@link #drain()} 交给时间线。
- * 正文 JSON 与直播是同一份，刷新后投影只读这一份。
+ * <p>直播时机跟模型综述开关走，不按某一轮或某一张卡单独处理：
+ * 开关关着时，组装完立刻推平台拼接；开关打开时先不推，等综述返回后再推最终一份。
+ * 综述成功时这一份就是「模型思考 → 综述正文 → 产物」；失败或模型不可用再推平台拼接。
+ * 落库由调用方把 {@link #drain()} 交给时间线，槽位里始终只有最终那一份，
+ * 刷新和回放读到的与直播终态是同一份 JSON。
  */
 public final class RoundPlanClosing {
 
@@ -72,6 +75,12 @@ public final class RoundPlanClosing {
 
     /** 本请求已经出过的 planId。drain 不清它，请求结束才清，保证同一轮只出一次。 */
     private static final ThreadLocal<Set<String>> SEEN = new ThreadLocal<>();
+
+    /**
+     * 本请求已经推到直播的 planId。
+     * 开关打开时收口先记在槽位里、不进这个集合，综述有了结果再补推最终一份。
+     */
+    private static final ThreadLocal<Set<String>> LIVE = new ThreadLocal<>();
 
     private RoundPlanClosing() {
     }
@@ -173,6 +182,7 @@ public final class RoundPlanClosing {
     public static void beginRequest() {
         OPEN.set(new ArrayList<>());
         SEEN.set(new HashSet<>());
+        LIVE.set(new HashSet<>());
     }
 
     /**
@@ -196,10 +206,13 @@ public final class RoundPlanClosing {
     public static void clearRequest() {
         OPEN.remove();
         SEEN.remove();
+        LIVE.remove();
     }
 
     /**
-     * 按当前计划状态决定是否收口。允许时推一次直播并记入本请求；同一计划再调直接跳过。
+     * 按当前计划状态决定是否收口。允许时记入本请求并立刻推直播；同一计划再调直接跳过。
+     *
+     * <p>模型综述开关关着时走这一条：平台拼接就是最终卡，不必等综述。
      *
      * @param tracker    本轮计划；没有计划时不收口
      * @param schemeName 方案展示名；空则退回「方案」
@@ -209,6 +222,25 @@ public final class RoundPlanClosing {
      */
     public static Document emit(SchemeRoundPlanTracker tracker, String schemeName, List<MemberInput> members,
                                 TrialProgress progress) {
+        return emit(tracker, schemeName, members, progress, true);
+    }
+
+    /**
+     * 按当前计划状态决定是否收口。同一计划再调直接跳过。
+     *
+     * <p>{@code publishLive=false} 只组装并记入待落库槽，不推页面。模型综述开关打开时用这个：
+     * 等综述返回后，成功由 {@link #attachModelSummary} 推最终那一张，失败由 {@link #publishHeld}
+     * 再把平台拼接推出去。开关关着时必须传 true，避免为了等一场不会发生的综述而推迟。
+     *
+     * @param tracker     本轮计划；没有计划时不收口
+     * @param schemeName  方案展示名；空则退回「方案」
+     * @param members     按名单顺序排好的成员输入
+     * @param progress    直播出口；可空（单测 / 非直播）
+     * @param publishLive 是否立刻推直播
+     * @return 新收口；未允许或本计划已经出过时为空
+     */
+    public static Document emit(SchemeRoundPlanTracker tracker, String schemeName, List<MemberInput> members,
+                                TrialProgress progress, boolean publishLive) {
         if (tracker == null || tracker.plan() == null || tracker.planId() == null || tracker.planId().isBlank()) {
             return null;
         }
@@ -228,11 +260,14 @@ public final class RoundPlanClosing {
         String participantId = PARTICIPANT_PREFIX + planId;
         Document doc = new Document(planId, name, Math.max(0, tracker.depth()), text,
                 bodyJson(planId, text, lanes, artifacts), participantId, artifacts);
-        // 先占位再推直播：同一计划第二次进来直接返回，不会把正文再推一遍
+        // 先占位：同一计划第二次进来直接返回，不会把正文再推一遍
         if (!remember(doc)) {
             return null;
         }
-        push(progress, doc);
+        // 开关打开时先压住。页面要等综述结果，不能先看到平台拼接
+        if (publishLive) {
+            push(progress, doc);
+        }
         return doc;
     }
 
@@ -242,11 +277,14 @@ public final class RoundPlanClosing {
      * <p>调用时机必须是 {@link #emit} 之后：平台汇总先形成，再请求综述，两者都挂回
      * 同一张卡（同一个 {@code ma-close-} 身份），不另起成员卡。
      * 落库槽位里的文档同步替换成带 {@code modelThinking} / {@code modelSummary} 的 JSON，
-     * 刷新 / 回放读到的是同一份；直播再推一条完整收口 JSON，前端按同一计划取最后一张。
+     * 刷新 / 回放读到的是这一份。
+     *
+     * <p>这张卡还没推过直播时（开关打开、先压住），这一次就是第一帧：直接推最终 JSON，
+     * 不先撤一段页面上不存在的平台拼接。已经推过时才先撤再推，避免直播镜像拼成两段 JSON。
      *
      * <p>综述成功时前端不再渲染按环节拼接的平台正文，卡片顺序固定为
      * 「模型思考 → 综述正文 → 产物」；平台正文仍留在 JSON 里，作为降级与旧数据的兜底。
-     * 综述为空 / 本请求没有这张收口时不改任何东西，返回 false（调用方保持平台拼接）。
+     * 综述为空 / 本请求没有这张收口时不改任何东西，返回 false（调用方再推平台拼接）。
      *
      * @param planId   本轮计划 id
      * @param summary  综述正文；空则不补
@@ -272,10 +310,42 @@ public final class RoundPlanClosing {
             Document updated = new Document(doc.planId(), doc.schemeName(), doc.depth(), doc.text(), body,
                     doc.participantId(), doc.artifacts());
             list.set(index, updated);
-            pushUpdate(progress, doc.bodyJson(), updated);
+            if (isLive(doc.planId())) {
+                // 平台拼接已经在页面上：先撤再推，不能把两份 JSON 拼进同一条直播
+                pushUpdate(progress, doc.bodyJson(), updated);
+            } else {
+                // 还没推过：第一帧就是带综述的最终卡
+                push(progress, updated);
+            }
             return true;
         }
         return false;
+    }
+
+    /**
+     * 把还压着的平台收口推到直播。已经推过、或槽位里没有这张卡时什么都不做。
+     *
+     * <p>给综述失败、空回复、模型不可用用：这时最终卡就是平台拼接加产物，
+     * 和开关关着时推出的是同一份。成功路径不要走这里，否则会把已经换上综述的卡再推一遍。
+     *
+     * @param planId   本轮计划 id
+     * @param progress 直播出口；可空（单测 / 非直播）
+     */
+    public static void publishHeld(String planId, TrialProgress progress) {
+        String id = planId == null ? "" : planId.trim();
+        if (id.isEmpty() || isLive(id)) {
+            return;
+        }
+        List<Document> list = OPEN.get();
+        if (list == null) {
+            return;
+        }
+        for (Document doc : list) {
+            if (doc != null && id.equals(doc.planId())) {
+                push(progress, doc);
+                return;
+            }
+        }
     }
 
     /**
@@ -752,16 +822,37 @@ public final class RoundPlanClosing {
     }
 
     private static void push(TrialProgress progress, Document doc) {
-        if (progress == null) {
+        if (progress == null || doc == null) {
             return;
         }
         try {
             progress.beginParticipant(ParticipantView.schemeMain(doc.participantId(), doc.schemeName(), doc.depth()));
             progress.assistant(doc.bodyJson());
+            // 推成功才算已经上过直播：失败时还可以再补推这一份
+            markLive(doc.planId());
         } catch (RuntimeException ex) {
             // 直播失败不推翻已经跑完的回合：落库仍用同一份文档，刷新后还能看到
             log.warn("方案收口直播推送失败 planId={} type={}", doc.planId(), ex.getClass().getSimpleName());
         }
+    }
+
+    /** 这张收口是否已经推到当前请求的直播里。 */
+    private static boolean isLive(String planId) {
+        Set<String> live = LIVE.get();
+        return planId != null && live != null && live.contains(planId);
+    }
+
+    /** 记下已经推到直播的计划，避免综述失败时把同一份再推一遍。 */
+    private static void markLive(String planId) {
+        if (planId == null || planId.isBlank()) {
+            return;
+        }
+        Set<String> live = LIVE.get();
+        if (live == null) {
+            live = new HashSet<>();
+            LIVE.set(live);
+        }
+        live.add(planId);
     }
 
     /**

@@ -9,6 +9,8 @@ import com.agenthub.runtime.domain.service.TrialProgress;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 
 import java.util.List;
 import java.util.Optional;
@@ -20,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -123,8 +126,15 @@ class RouterThenSequenceClosingTest {
         topology.finishSerial(tracker, "游戏研发团队", roster, List.of(outcome), List.of(outcome),
                 null, null, null, runtime, "问", 1L, 2L, 3L, progress, null, null);
 
-        // 平台汇总先推一次；综述补上后再推同一张收口卡的完整 JSON（含思考）
-        verify(progress, times(2)).assistant(anyString());
+        // 综述返回之前不推平台拼接；返回之后只推带综述的那一张
+        ArgumentCaptor<String> pushed = ArgumentCaptor.forClass(String.class);
+        InOrder order = inOrder(answers, progress);
+        order.verify(answers).summarizeRoundClosing(any(), any(), anyString(), anyLong(), anyLong(), anyLong());
+        order.verify(progress).assistant(pushed.capture());
+        verify(progress, times(1)).assistant(anyString());
+        verify(progress, never()).assistantRetracted(anyString());
+        assertTrue(pushed.getValue().contains("\"modelSummary\":\"本轮已完成实现，检查通过。\""));
+        assertTrue(pushed.getValue().contains("\"modelThinking\":\"先看结论，再写综述。\""));
         List<RoundPlanClosing.Document> docs = RoundPlanClosing.drain();
         assertEquals(1, docs.size());
         assertTrue(docs.get(0).bodyJson().contains("\"roundClosing\":true"), docs.get(0).bodyJson());
@@ -135,6 +145,8 @@ class RouterThenSequenceClosingTest {
         // 平台拼接仍留在 JSON / text 里：降级与旧读取路径还要用
         assertTrue(docs.get(0).bodyJson().contains("\"text\""), docs.get(0).bodyJson());
         assertTrue(docs.get(0).text().contains("游戏实现：已写好"));
+        // 直播推出的那一帧就是落库的最终那一份
+        assertEquals(docs.get(0).bodyJson(), pushed.getValue());
     }
 
     @Test
@@ -153,12 +165,20 @@ class RouterThenSequenceClosingTest {
         topology.finishSerial(tracker, "游戏研发团队", roster, List.of(outcome), List.of(outcome),
                 null, null, null, runtime, "问", 1L, 2L, 3L, progress, null, null);
 
+        ArgumentCaptor<String> pushed = ArgumentCaptor.forClass(String.class);
+        InOrder order = inOrder(answers, progress);
+        order.verify(answers).summarizeRoundClosing(any(), any(), anyString(), anyLong(), anyLong(), anyLong());
+        order.verify(progress).assistant(pushed.capture());
+        verify(progress, times(1)).assistant(anyString());
+        verify(progress, never()).assistantRetracted(anyString());
         List<RoundPlanClosing.Document> docs = RoundPlanClosing.drain();
         assertEquals(1, docs.size());
         assertTrue(docs.get(0).bodyJson().contains("\"modelSummary\":\"本轮已完成实现。\""),
                 docs.get(0).bodyJson());
         assertFalse(docs.get(0).bodyJson().contains("modelThinking"), docs.get(0).bodyJson());
+        assertFalse(pushed.getValue().contains("modelThinking"), pushed.getValue());
         assertTrue(docs.get(0).text().contains("游戏实现：已写好"));
+        assertEquals(docs.get(0).bodyJson(), pushed.getValue());
     }
 
     @Test
@@ -177,11 +197,41 @@ class RouterThenSequenceClosingTest {
         topology.finishSerial(tracker, "游戏研发团队", roster, List.of(outcome), List.of(outcome),
                 null, null, null, runtime, "问", 1L, 2L, 3L, progress, null, null);
 
+        // 综述先返回空，之后才推平台拼接；不能在调用综述之前就把拼接推出去
+        ArgumentCaptor<String> pushed = ArgumentCaptor.forClass(String.class);
+        InOrder order = inOrder(answers, progress);
+        order.verify(answers).summarizeRoundClosing(any(), any(), anyString(), anyLong(), anyLong(), anyLong());
+        order.verify(progress).assistant(pushed.capture());
         verify(progress, times(1)).assistant(anyString());
+        verify(progress, never()).assistantRetracted(anyString());
         List<RoundPlanClosing.Document> docs = RoundPlanClosing.drain();
         assertEquals(1, docs.size());
         assertFalse(docs.get(0).bodyJson().contains("modelSummary"), docs.get(0).bodyJson());
         assertFalse(docs.get(0).bodyJson().contains("modelThinking"), docs.get(0).bodyJson());
+        assertFalse(pushed.getValue().contains("modelSummary"), pushed.getValue());
+        assertTrue(docs.get(0).text().contains("游戏实现：已写好"));
+        assertEquals(docs.get(0).bodyJson(), pushed.getValue());
+    }
+
+    @Test
+    void modelSummarySwitchOffPushesPlatformClosingWithoutWaiting() {
+        RoutedIntent impl = intent("game_implement", "游戏实现", "按规则写代码");
+        List<RoutedIntent> roster = List.of(impl);
+        ChildOutcome outcome = done(impl, "已写好");
+        SchemeRoundPlanTracker tracker = SchemeRoundPlanTracker.start(3L, 0, "", "1", roster, progress);
+        tracker.finish(List.of(outcome));
+
+        AgentRuntimeConfig runtime = new AgentRuntimeConfig();
+        runtime.setMaModelSummaryEnabled(false);
+        topology.finishSerial(tracker, "游戏研发团队", roster, List.of(outcome), List.of(outcome),
+                null, null, null, runtime, "问", 1L, 2L, 3L, progress, null, null);
+
+        verify(progress, times(1)).assistant(anyString());
+        verify(answers, never()).summarizeRoundClosing(any(), any(), anyString(), anyLong(), anyLong(), anyLong());
+        verify(progress, never()).assistantRetracted(anyString());
+        List<RoundPlanClosing.Document> docs = RoundPlanClosing.drain();
+        assertEquals(1, docs.size());
+        assertFalse(docs.get(0).bodyJson().contains("modelSummary"), docs.get(0).bodyJson());
         assertTrue(docs.get(0).text().contains("游戏实现：已写好"));
     }
 
