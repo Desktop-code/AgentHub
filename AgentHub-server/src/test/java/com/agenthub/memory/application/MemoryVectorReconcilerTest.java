@@ -1,5 +1,7 @@
 package com.agenthub.memory.application;
 
+import com.agenthub.memory.application.vector.MemoryVectorReconciler;
+import com.agenthub.memory.application.vector.MemoryVectorWriter;
 import com.agenthub.memory.domain.model.MemoryItem;
 import com.agenthub.memory.domain.model.MemoryVectorReadiness;
 import com.agenthub.memory.domain.model.MemoryVectorSyncStatus;

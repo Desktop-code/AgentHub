@@ -1,6 +1,6 @@
 package com.agenthub.runtime.domain.model;
 
-import com.agenthub.runtime.domain.service.WorkspaceAccessException;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceAccessException;
 
 import java.util.Locale;
 

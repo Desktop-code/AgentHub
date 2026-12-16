@@ -2,7 +2,7 @@ package com.agenthub.runtime.infra.agentscope;
 
 import com.agenthub.runtime.domain.model.McpToolSpec;
 import com.agenthub.runtime.domain.service.CauseDigest;
-import com.agenthub.runtime.domain.service.LimitHitReasons;
+import com.agenthub.runtime.domain.service.limit.LimitHitReasons;
 import com.agenthub.runtime.domain.service.ToolEnablement;
 import com.agenthub.runtime.domain.service.TrialFailure;
 import com.agenthub.tool.domain.model.ToolSource;

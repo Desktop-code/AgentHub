@@ -4,6 +4,7 @@ import com.agenthub.memory.application.MemoryPolicyAppService;
 import com.agenthub.memory.application.SummaryModelResolver;
 import com.agenthub.memory.domain.model.MemoryPolicy;
 import com.agenthub.memory.domain.service.MemoryModelClient;
+import com.agenthub.runtime.application.session.SessionTitleGeneratorAppService;
 import com.agenthub.runtime.domain.model.RunSession;
 import com.agenthub.runtime.domain.model.TitleSource;
 import com.agenthub.runtime.domain.repository.RunSessionRepository;

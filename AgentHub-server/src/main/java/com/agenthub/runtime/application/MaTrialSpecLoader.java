@@ -12,6 +12,7 @@ import com.agenthub.agent.domain.service.RoutePoolDedupPolicy;
 import com.agenthub.model.domain.model.ModelCapability;
 import com.agenthub.model.domain.model.ModelInstance;
 import com.agenthub.model.domain.repository.ModelInstanceRepository;
+import com.agenthub.runtime.application.workflowaccess.WorkflowRunSpecLoader;
 import com.agenthub.runtime.domain.model.MaRunSpec;
 import com.agenthub.runtime.domain.model.RunSession;
 import com.agenthub.runtime.domain.model.WorkflowRunSpec;

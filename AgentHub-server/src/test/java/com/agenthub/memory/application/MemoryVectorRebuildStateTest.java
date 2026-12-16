@@ -1,5 +1,6 @@
 package com.agenthub.memory.application;
 
+import com.agenthub.memory.application.vector.MemoryVectorRebuildState;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 

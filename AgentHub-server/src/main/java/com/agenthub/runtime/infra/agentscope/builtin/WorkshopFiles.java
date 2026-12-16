@@ -1,7 +1,7 @@
 package com.agenthub.runtime.infra.agentscope.builtin;
 
 import com.agenthub.runtime.domain.service.GeneratedFileMarker;
-import com.agenthub.runtime.domain.service.WorkspaceAccessException;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceAccessException;
 import com.agenthub.runtime.domain.service.sandbox.WorkspaceWriteMode;
 import com.agenthub.runtime.domain.service.sandbox.WorkspaceWriteResult;
 import io.agentscope.core.agent.RuntimeContext;

@@ -1,6 +1,6 @@
 package com.agenthub.runtime.infra.agentscope;
 
-import com.agenthub.runtime.domain.service.ToolResultOffloadPolicy;
+import com.agenthub.runtime.domain.service.limit.ToolResultOffloadPolicy;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;

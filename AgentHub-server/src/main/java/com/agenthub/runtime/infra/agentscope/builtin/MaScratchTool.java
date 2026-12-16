@@ -1,7 +1,7 @@
 package com.agenthub.runtime.infra.agentscope.builtin;
 
 import com.agenthub.runtime.domain.model.ScratchBoard;
-import com.agenthub.runtime.domain.service.LimitHitReasons;
+import com.agenthub.runtime.domain.service.limit.LimitHitReasons;
 import com.agenthub.runtime.domain.service.TrialFailure;
 import com.agenthub.runtime.infra.agentscope.BuiltinToolSchemas;
 import com.agenthub.runtime.infra.agentscope.JavaSchemaAgentTool;

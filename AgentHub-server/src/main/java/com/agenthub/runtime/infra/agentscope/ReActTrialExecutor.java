@@ -16,12 +16,12 @@ import com.agenthub.runtime.domain.service.ChoiceCaptureHolder;
 import com.agenthub.runtime.domain.service.FactKeyCanonicalizer;
 import com.agenthub.runtime.domain.service.GateResultCaptureHolder;
 import com.agenthub.runtime.domain.service.MemberConclusionCaptureHolder;
-import com.agenthub.runtime.domain.service.LimitHitReasons;
+import com.agenthub.runtime.domain.service.limit.LimitHitReasons;
 import com.agenthub.runtime.domain.service.ModelCallErrors;
 import com.agenthub.runtime.domain.service.ModelStreamTimeoutException;
 import com.agenthub.runtime.domain.service.RequiredToolArgs;
-import com.agenthub.runtime.domain.service.RunBudget;
-import com.agenthub.runtime.domain.service.RuntimeLimitResolver;
+import com.agenthub.runtime.domain.service.limit.RunBudget;
+import com.agenthub.runtime.domain.service.limit.RuntimeLimitResolver;
 import com.agenthub.runtime.domain.service.ScratchContext;
 import com.agenthub.runtime.domain.service.TextToolCallGuard;
 import com.agenthub.runtime.domain.service.TrialFailure;
@@ -671,7 +671,7 @@ public class ReActTrialExecutor {
      * @param userText 用户原文
      * @param limits   本 Agent 生效限制
      * @param progress 可空的增量出口；用于推出规划阶段的思考
-     * @return 模型原文；调用方用 {@link com.agenthub.runtime.domain.service.PlanOutputParser} 解析
+     * @return 模型原文；调用方用 {@link com.agenthub.runtime.domain.service.modelreply.PlanOutputParser} 解析
      * @throws TrialFailure 超时或调用失败
      */
     public String plan(MeterScope scope, String prompt, String userText, EffectiveLimits limits,

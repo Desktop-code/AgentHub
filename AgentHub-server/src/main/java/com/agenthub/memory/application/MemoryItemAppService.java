@@ -7,6 +7,7 @@ import com.agenthub.common.api.PageResult;
 import com.agenthub.common.error.BizException;
 import com.agenthub.common.error.ErrorCode;
 import com.agenthub.common.web.OperatorContext;
+import com.agenthub.memory.application.vector.MemoryVectorHook;
 import com.agenthub.memory.domain.model.MemoryItem;
 import com.agenthub.memory.domain.model.MemoryPolicy;
 import com.agenthub.memory.domain.model.MemoryQuery;

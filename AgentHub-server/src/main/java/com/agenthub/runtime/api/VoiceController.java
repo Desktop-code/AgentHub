@@ -7,7 +7,7 @@ import com.agenthub.common.error.BizException;
 import com.agenthub.common.error.ErrorCode;
 import com.agenthub.runtime.api.dto.SpeechReq;
 import com.agenthub.runtime.api.dto.VoiceTextResp;
-import com.agenthub.runtime.application.VoiceIoAppService;
+import com.agenthub.runtime.application.voice.VoiceIoAppService;
 import com.agenthub.runtime.domain.model.SpeechAudio;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpHeaders;

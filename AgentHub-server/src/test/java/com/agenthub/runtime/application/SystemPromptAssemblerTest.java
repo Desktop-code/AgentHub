@@ -5,6 +5,7 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import com.agenthub.agent.domain.model.AgentDef;
 import com.agenthub.prompt.PromptTestFixtures;
+import com.agenthub.runtime.application.prompt.SystemPromptAssembler;
 import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
 

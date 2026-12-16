@@ -3,6 +3,8 @@ package com.agenthub.runtime.application;
 import com.agenthub.agent.domain.model.AgentDef;
 import com.agenthub.agent.infra.PromptBudgetProperties;
 import com.agenthub.prompt.PromptTestFixtures;
+import com.agenthub.runtime.application.prompt.SystemPromptAssembler;
+import com.agenthub.runtime.application.prompt.TrialPromptFactory;
 import com.agenthub.runtime.domain.service.PromptInjectionComposer;
 import com.agenthub.runtime.infra.agentscope.AssembledPromptGuard;
 import org.junit.jupiter.api.Test;

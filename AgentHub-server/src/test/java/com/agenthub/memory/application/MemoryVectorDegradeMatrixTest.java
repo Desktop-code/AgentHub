@@ -1,5 +1,7 @@
 package com.agenthub.memory.application;
 
+import com.agenthub.memory.application.vector.MemoryVectorHook;
+import com.agenthub.memory.application.vector.MemoryVectorWriter;
 import com.agenthub.memory.domain.model.MemoryItem;
 import com.agenthub.memory.domain.model.MemoryVectorHit;
 import com.agenthub.memory.domain.model.MemoryVectorRow;

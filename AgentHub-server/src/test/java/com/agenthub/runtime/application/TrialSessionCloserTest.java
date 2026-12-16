@@ -3,6 +3,7 @@ package com.agenthub.runtime.application;
 import com.agenthub.memory.application.MemoryPolicyAppService;
 import com.agenthub.memory.domain.model.MemoryPolicy;
 import com.agenthub.memory.infra.MemoryProperties;
+import com.agenthub.runtime.application.session.TrialSessionCloser;
 import com.agenthub.runtime.domain.model.RunSession;
 import com.agenthub.runtime.domain.repository.RunSessionRepository;
 import org.junit.jupiter.api.BeforeEach;

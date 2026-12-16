@@ -17,7 +17,7 @@ import com.agenthub.runtime.api.dto.WorkbenchRouteOptionsResp;
 import com.agenthub.runtime.api.dto.WorkbenchRouteReq;
 import com.agenthub.runtime.api.sse.ServletSseFrameSink;
 import com.agenthub.runtime.api.sse.SseBatchOptions;
-import com.agenthub.runtime.application.TrialMessageIdempotency;
+import com.agenthub.runtime.application.session.TrialMessageIdempotency;
 import com.agenthub.runtime.application.TrialRunAppService;
 import com.agenthub.runtime.application.WorkbenchChatAppService;
 import com.agenthub.runtime.domain.model.ChildPlanPendingView;

@@ -1,9 +1,9 @@
 package com.agenthub.runtime.infra.agentscope;
 
 import com.agenthub.runtime.domain.service.CauseDigest;
-import com.agenthub.runtime.domain.service.ToolResultHandle;
-import com.agenthub.runtime.domain.service.ToolResultOffloadPolicy;
-import com.agenthub.runtime.domain.service.WorkspaceAccessException;
+import com.agenthub.runtime.domain.service.limit.ToolResultHandle;
+import com.agenthub.runtime.domain.service.limit.ToolResultOffloadPolicy;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceAccessException;
 import com.agenthub.runtime.domain.service.sandbox.WorkspaceSandboxFacade;
 import com.agenthub.runtime.domain.service.sandbox.WorkspaceWriteMode;
 import com.agenthub.runtime.domain.service.sandbox.WorkspaceWriteResult;

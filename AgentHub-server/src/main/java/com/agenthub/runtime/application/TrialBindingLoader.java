@@ -14,9 +14,10 @@ import com.agenthub.model.domain.model.ModelProvider;
 import com.agenthub.model.domain.repository.ModelCredentialRepository;
 import com.agenthub.model.domain.repository.ModelInstanceRepository;
 import com.agenthub.model.domain.repository.ModelProviderRepository;
+import com.agenthub.runtime.application.prompt.TrialPromptFactory;
 import com.agenthub.runtime.domain.model.EffectiveLimits;
 import com.agenthub.runtime.domain.model.TrialPlan;
-import com.agenthub.runtime.domain.service.RuntimeLimitResolver;
+import com.agenthub.runtime.domain.service.limit.RuntimeLimitResolver;
 import com.agenthub.runtime.domain.service.TrialFailure;
 import org.springframework.stereotype.Component;
 

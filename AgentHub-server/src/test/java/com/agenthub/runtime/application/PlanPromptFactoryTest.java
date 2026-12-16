@@ -1,6 +1,7 @@
 package com.agenthub.runtime.application;
 
 import com.agenthub.prompt.PromptTestFixtures;
+import com.agenthub.runtime.application.prompt.PlanPromptFactory;
 import com.agenthub.runtime.domain.model.PlanStep;
 import org.junit.jupiter.api.Test;
 

@@ -1,5 +1,7 @@
 package com.agenthub.runtime.domain.service;
 
+import com.agenthub.runtime.domain.service.limit.LimitHitReasons;
+
 /**
  * 模型流式响应空闲超时。所属域：runtime（模型出站与引擎侧共用的失败类型）。
  *

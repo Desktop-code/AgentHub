@@ -2,7 +2,7 @@ package com.agenthub.runtime.infra;
 
 import com.agenthub.common.error.BizException;
 import com.agenthub.common.text.UserFacingText;
-import com.agenthub.runtime.application.WorkspaceRunJournal;
+import com.agenthub.runtime.application.workspace.WorkspaceRunJournal;
 import com.agenthub.runtime.application.router.RoutedIntent;
 import com.agenthub.runtime.application.router.RouterClock;
 import com.agenthub.runtime.application.router.WorkflowTargetRunner;
@@ -17,7 +17,7 @@ import com.agenthub.runtime.domain.service.TrialFailure;
 import com.agenthub.runtime.domain.service.TrialProgress;
 import com.agenthub.runtime.domain.service.WorkflowAgentFileScope;
 import com.agenthub.runtime.domain.service.WorkflowCardProjector;
-import com.agenthub.workflow.application.WorkflowRunAppService;
+import com.agenthub.workflow.application.schedule.WorkflowRunAppService;
 import com.agenthub.workflow.domain.model.WorkflowDef;
 import com.agenthub.workflow.domain.model.WorkflowRun;
 import com.agenthub.workflow.domain.model.WorkflowWorkbenchOutcome;

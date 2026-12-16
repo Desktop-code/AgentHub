@@ -2,7 +2,7 @@ package com.agenthub.runtime.infra.agentscope;
 
 import com.agenthub.runtime.domain.model.GeneratedFile;
 import com.agenthub.runtime.domain.model.PromptInjectionStats;
-import com.agenthub.runtime.domain.service.ToolResultOffloadPolicy;
+import com.agenthub.runtime.domain.service.limit.ToolResultOffloadPolicy;
 import com.agenthub.runtime.domain.service.sandbox.SandboxCallSignals;
 import io.agentscope.core.tool.AgentTool;
 import io.agentscope.core.tool.Toolkit;

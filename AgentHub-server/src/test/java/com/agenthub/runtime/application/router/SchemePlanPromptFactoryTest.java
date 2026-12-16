@@ -2,7 +2,7 @@ package com.agenthub.runtime.application.router;
 
 import com.agenthub.agent.domain.model.AgentDef;
 import com.agenthub.agent.domain.model.AgentRoute;
-import com.agenthub.runtime.application.SystemPromptAssembler;
+import com.agenthub.runtime.application.prompt.SystemPromptAssembler;
 import com.agenthub.runtime.domain.model.MaRunSpec;
 import org.junit.jupiter.api.Test;
 

@@ -13,7 +13,7 @@ import com.agenthub.model.domain.service.DashScopeBases;
 import com.agenthub.model.domain.service.ModelCredentialResolver;
 import com.agenthub.model.domain.service.ModelTemperaturePolicy;
 import com.agenthub.runtime.domain.service.CauseDigest;
-import com.agenthub.runtime.domain.service.LimitHitReasons;
+import com.agenthub.runtime.domain.service.limit.LimitHitReasons;
 import com.agenthub.runtime.domain.service.TrialFailure;
 import com.agenthub.runtime.domain.service.VisionMaxTokens;
 import com.agenthub.runtime.model.acl.impl.AdapterEndpointConfig;

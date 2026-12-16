@@ -1,6 +1,6 @@
 package com.agenthub.runtime.infra.agentscope;
 
-import com.agenthub.runtime.domain.service.ToolResultOffloadPolicy;
+import com.agenthub.runtime.domain.service.limit.ToolResultOffloadPolicy;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;

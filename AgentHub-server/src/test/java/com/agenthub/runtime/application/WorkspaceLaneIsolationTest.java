@@ -1,9 +1,14 @@
 package com.agenthub.runtime.application;
 
+import com.agenthub.runtime.application.workspace.WorkspaceActiveRunRegistry;
+import com.agenthub.runtime.application.workspace.WorkspaceDownloadAppService;
+import com.agenthub.runtime.application.workspace.WorkspaceHandoverService;
+import com.agenthub.runtime.application.workspace.WorkspaceRunJournal;
+import com.agenthub.runtime.application.workspace.WorkspaceSeedService;
 import com.agenthub.runtime.domain.model.WorkspaceManifestEntry;
 import com.agenthub.runtime.domain.model.WorkspaceRunKind;
 import com.agenthub.runtime.domain.repository.WorkspaceManifestRepository;
-import com.agenthub.runtime.domain.service.WorkspaceAccessException;
+import com.agenthub.runtime.domain.service.sandbox.WorkspaceAccessException;
 import com.agenthub.runtime.domain.service.ChildSubQueryInput;
 import com.agenthub.runtime.domain.service.sandbox.WorkspaceSandboxFacade;
 import com.agenthub.runtime.domain.service.sandbox.WorkspaceScope;

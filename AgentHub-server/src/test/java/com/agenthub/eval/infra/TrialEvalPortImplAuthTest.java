@@ -9,7 +9,7 @@ import com.agenthub.obs.domain.repository.ObsTraceRepository;
 import com.agenthub.runtime.api.dto.MessageResp;
 import com.agenthub.runtime.api.dto.SessionResp;
 import com.agenthub.runtime.application.TrialRunAppService;
-import com.agenthub.runtime.application.TrialSessionAppService;
+import com.agenthub.runtime.application.session.TrialSessionAppService;
 import com.agenthub.runtime.domain.model.RunStatus;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;

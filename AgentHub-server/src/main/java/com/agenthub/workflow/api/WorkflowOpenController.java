@@ -5,7 +5,7 @@ import com.agenthub.admin.infra.web.AppKeyAuthInterceptor;
 import com.agenthub.common.api.Result;
 import com.agenthub.workflow.api.dto.WorkflowAppInvokeReq;
 import com.agenthub.workflow.api.dto.WorkflowAppInvokeResp;
-import com.agenthub.workflow.application.WorkflowAppInvokeAppService;
+import com.agenthub.workflow.application.schedule.WorkflowAppInvokeAppService;
 import jakarta.validation.Valid;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestAttribute;

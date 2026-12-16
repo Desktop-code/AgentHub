@@ -6,6 +6,7 @@ import com.agenthub.agent.domain.model.MaDef;
 import com.agenthub.agent.domain.repository.MaDefRepository;
 import com.agenthub.agent.domain.service.MaTenantProvider;
 import com.agenthub.model.domain.repository.ModelInstanceRepository;
+import com.agenthub.runtime.application.workflowaccess.WorkflowRunSpecLoader;
 import com.agenthub.runtime.domain.model.MaRunSpec;
 import com.agenthub.runtime.domain.model.WorkflowRunSpec;
 import org.junit.jupiter.api.BeforeEach;
