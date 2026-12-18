@@ -34,6 +34,7 @@ import java.util.Set;
  *   <li>计划卡与 STEP 走现有 {@link TrialProgress#plan} / {@link TrialProgress#step}，
  *       前端沿用同一张卡按 planId 原位更新，不另开时间线；</li>
  *   <li>成员按方案主校验后的角色写成 WORK / GATE；闸门回修仍消费锁定计划里的闸门声明。</li>
+ *   <li>当前计划上的失败定位与已完成步骤补记只留两个静态入口；调度循环、快照和队列不放这里。</li>
  * </ul>
  *
  * <p>派工身份：{@link MaRoundPlan#dispatchId(int, int)} 由 planId + 步序号 + 轮次组成，
@@ -1071,5 +1072,42 @@ public final class SchemeRoundPlanTracker {
      * @param stepIndex 成员在计划里的步序号
      */
     public record MainTicket(String memberKey, int round, int stepIndex) {
+    }
+
+    /**
+     * 把失败收口到真正被打断的那一位成员的计划步骤上。
+     *
+     * <p>只在有本轮计划坐标时生效；单 Agent / 普通路由没有计划卡，不必造一步。
+     *
+     * @param intent 被打断的成员意图；空则只按最后一步收口
+     * @param cause  失败原因
+     */
+    static void failPlanAt(RoutedIntent intent, Throwable cause) {
+        SchemeRoundPlanTracker plan = MaRoundPlanScope.current();
+        if (plan != null) {
+            plan.failAt(intent == null ? null : RoutedIntent.intentKey(intent), cause);
+        }
+    }
+
+    /**
+     * 停链前把已经跑完的成员步骤原地收口。
+     *
+     * <p>并行波次里某一位撞限时，同批其它成员可能已经完成；若不补收口，
+     * 计划卡上会留下永远 RUNNING 的进度行，刷新后与失败终态矛盾。
+     * 只写 STEP 状态，不重写成员正文与产物。
+     *
+     * @param outcomes 已经取到的成员结果（与提交顺序一致）
+     */
+    static void markCompletedPlanSteps(List<ChildOutcome> outcomes) {
+        SchemeRoundPlanTracker plan = MaRoundPlanScope.current();
+        if (plan == null || outcomes == null || outcomes.isEmpty()) {
+            return;
+        }
+        for (ChildOutcome outcome : outcomes) {
+            if (outcome == null || outcome.intent() == null) {
+                continue;
+            }
+            plan.afterStepAt(RoutedIntent.intentKey(outcome.intent()), outcome);
+        }
     }
 }

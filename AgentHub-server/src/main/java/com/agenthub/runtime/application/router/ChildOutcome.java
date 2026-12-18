@@ -14,6 +14,7 @@ import java.util.List;
  *
  * <p>三态：成功（有 turn）、失败（error 非空）、跳过（skipped=true，error 里是中文跳过说明）。
  * 「跳过不是失败」这条纪律由 {@link #hasAnswer()} 与各模板的终答汇总口径共同保证。
+ * <p>按成员键找最后一份结果、结论文本是否为空、产物文件名，也只在这里算一次。
  *
  * @param intent  该子对应的执行意图
  * @param notices 子装配说明（源不可用 / 技能截断等）
@@ -266,5 +267,57 @@ public record ChildOutcome(RoutedIntent intent, List<String> notices, TrialTurn 
      */
     public static String keyOf(ChildOutcome outcome) {
         return outcome.key();
+    }
+
+    /**
+     * @param outcomes 已执行结果
+     * @param key      成员路由键
+     * @return 该成员最后一次结果；没有时 null
+     */
+    static ChildOutcome latestOutcome(List<ChildOutcome> outcomes, String key) {
+        if (outcomes == null || key == null || key.isBlank()) {
+            return null;
+        }
+        for (int i = outcomes.size() - 1; i >= 0; i--) {
+            ChildOutcome outcome = outcomes.get(i);
+            if (outcome != null && key.equals(outcome.key())) {
+                return outcome;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * @param outcome 成员结果
+     * @return 成文结论；没有时为空串
+     */
+    static String assistantOf(ChildOutcome outcome) {
+        return outcome == null || outcome.turn() == null ? "" : outcome.turn().getAssistantText();
+    }
+
+    /**
+     * @param outcome 成员结果
+     * @return true 表示正常成员没交出一句话结论
+     */
+    static boolean isBlankMemberConclusion(ChildOutcome outcome) {
+        String line = outcome == null || outcome.turn() == null ? "" : outcome.turn().getMemberConclusion();
+        return line == null || line.isBlank();
+    }
+
+    /**
+     * 一位成员交给下一手的产物路径：只取文件名，不带工作区绝对路径、工具入参或结果原文。
+     *
+     * @param outcome 成员结果；可空
+     * @return 产物文件名列表；没有产物时为空列表
+     */
+    static List<String> artifactsOf(ChildOutcome outcome) {
+        if (outcome == null || outcome.turn() == null || outcome.turn().getFiles() == null) {
+            return List.of();
+        }
+        return outcome.turn().getFiles().stream()
+                .map(file -> file == null || file.fileName() == null ? "" : file.fileName().trim())
+                .filter(name -> !name.isEmpty())
+                .distinct()
+                .toList();
     }
 }

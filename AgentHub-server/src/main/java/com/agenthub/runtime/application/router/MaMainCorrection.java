@@ -35,6 +35,7 @@ import java.util.Optional;
  * <p>降级：模型缺失 / 超时 / 输出不可解析一律按「没有严重偏离」继续按原计划交下一位
  * （有检查角色时仍由它验收；没有检查角色也不补造一次检查）。
  * 判定失败不能打断主链，也不能伪装成打回。
+ * <p>同一成员连续交回的上限只保留 {@link #MASTER_CORRECTION_CAP} 这一份，串行队列和计划成员访次都读它。
  *
  * <p>提示词：平台这份短契约必须经 {@code ReActTrialExecutor#systemPromptWithPrefix}
  * 补上当前生效 L1 后再出站；少了这一步会被前缀校验在发请求前拒绝，
@@ -46,6 +47,13 @@ public final class MaMainCorrection {
 
     /** 单次判定最多占用的墙钟上限：判定只是交接前的一次轻量检查，不能拖住整轮。 */
     private static final long JUDGE_TIMEOUT_CAP_MS = 30_000L;
+
+    /**
+     * 「主及时纠错」对同一成员的连续交回上限：到顶仍严重偏离就停等问用户，不自动换人。
+     *
+     * <p>与闸门回修的 {@code MaPlanGate.maxRounds()} 分开：主纠错次数不占检查的打回名额。
+     */
+    static final int MASTER_CORRECTION_CAP = 2;
 
     private final ReActTrialExecutor react;
     private final long modelInstanceId;
