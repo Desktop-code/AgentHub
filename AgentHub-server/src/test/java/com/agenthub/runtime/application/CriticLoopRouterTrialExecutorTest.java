@@ -7,6 +7,7 @@ import com.agenthub.agent.domain.model.AgentStatus;
 import com.agenthub.agent.domain.repository.AgentDefRepository;
 import com.agenthub.agent.domain.repository.AgentRouteRepository;
 import com.agenthub.runtime.application.prompt.SystemPromptAssembler;
+import com.agenthub.runtime.application.router.RoutedTurn;
 import com.agenthub.runtime.domain.model.EffectiveLimits;
 import com.agenthub.runtime.domain.model.TrialPlan;
 import com.agenthub.runtime.domain.model.TrialTurn;
@@ -105,7 +106,7 @@ class CriticLoopRouterTrialExecutorTest {
                 turn("这是初稿正文"),
                 turn("{\"decision\":\"ACCEPT\",\"feedback\":\"\"}"));
 
-        RouterTrialExecutor.RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 31L);
+        RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 31L);
 
         // 评审环没有判路由 LLM：一次都不能调用
         verify(react, never()).judge(any(), any(), any(), any());
@@ -136,7 +137,7 @@ class CriticLoopRouterTrialExecutorTest {
                 turn("{\"decision\":\"REVISE\",\"feedback\":\"补充价格与时效\"}"),
                 turn("回修稿"));
 
-        RouterTrialExecutor.RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 32L);
+        RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 32L);
 
         ArgumentCaptor<String> texts = ArgumentCaptor.forClass(String.class);
         verify(react, times(3)).execute(any(), texts.capture(), anyLong(), anyLong(), any());
@@ -160,7 +161,7 @@ class CriticLoopRouterTrialExecutorTest {
         when(react.execute(any(), anyString(), anyLong(), anyLong(), any()))
                 .thenReturn(turn("初稿"), turn("我觉得还可以，没什么要改的"));
 
-        RouterTrialExecutor.RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 33L);
+        RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 33L);
 
         // 只有初稿 + 评审两次调用；没有回修
         verify(react, times(2)).execute(any(), anyString(), anyLong(), anyLong(), any());
@@ -181,7 +182,7 @@ class CriticLoopRouterTrialExecutorTest {
                 .thenReturn(turn("初稿"))
                 .thenThrow(new RuntimeException("评审模型炸了"));
 
-        RouterTrialExecutor.RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 34L);
+        RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 34L);
 
         assertTrue(routed.turn().getAssistantText().startsWith("初稿"), routed.turn().getAssistantText());
         assertTrue(routed.turn().getAssistantText().contains("评审未完成，已返回执行稿"),
@@ -207,7 +208,7 @@ class CriticLoopRouterTrialExecutorTest {
                 turn("{\"decision\":\"REVISE\",\"feedback\":\"再来\"}"),
                 turn("回修3"));
 
-        RouterTrialExecutor.RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 35L);
+        RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 35L);
 
         verify(react, times(7)).execute(any(), anyString(), anyLong(), anyLong(), any());
         assertTrue(routed.turn().getAssistantText().startsWith("回修3"), routed.turn().getAssistantText());

@@ -1373,6 +1373,7 @@ export function appendText(
     if (line) {
       last.conclusion = line
     }
+    carryPendingVisitConclusion(turn, last)
     /*
      * 身份帧只补不擦：直播先到、回放后补都可能，已有种类以先写下的为准，
      * 否则后续 token 用空身份把主纠错思考的 scheme-main 标记冲掉。
@@ -1385,7 +1386,7 @@ export function appendText(
     }
     return
   }
-  turn.blocks.push({
+  const created: AssistantBlock = {
     id: nextBlockId(turn),
     kind,
     text: text || '',
@@ -1394,7 +1395,9 @@ export function appendText(
     conclusion: line || undefined,
     participantKind: identity?.participantKind,
     participantDepth: identity?.participantDepth
-  })
+  }
+  turn.blocks.push(created)
+  carryPendingVisitConclusion(turn, created)
 }
 
 /**
@@ -1551,10 +1554,10 @@ export function appendParticipantEnd(
   if (routeBlock?.closed) {
     /*
      * 同一位已经收过口：不再补错误行，也不把后一次的结论盖到第一次的 route 块上。
-     * 新的一句挂到这次自己的正文块，当前访次才不会退回去切正文。
+     * 新的一句只挂这次上场自己的正文；正文还没到就先记下，等它到达再带走。
      */
     if (conclusion) {
-      stampAssistantConclusion(turn, id, name, conclusion)
+      applyAppearanceConclusion(turn, id, name, conclusion)
     }
     return
   }
@@ -1562,12 +1565,13 @@ export function appendParticipantEnd(
     routeBlock.participantId = routeBlock.participantId || id
     routeBlock.participantName = routeBlock.participantName || name || undefined
     routeBlock.closed = state
-    if (conclusion) {
-      routeBlock.conclusion = conclusion
-    }
+    /*
+     * 不在这里按参与者 id 把结论写上这条路由：未收口的常常是更早一次的占位。
+     * 落到哪一次上场，由下面按这次的边界决定。
+     */
   }
   if (conclusion) {
-    stampAssistantConclusion(turn, id, name, conclusion)
+    applyAppearanceConclusion(turn, id, name, conclusion)
   }
   const note = (chunk.note || '').trim()
   if (state === 'done') {
@@ -1622,30 +1626,223 @@ function openRouteBlock(turn: ChatTurn, id: string, name: string): AssistantBloc
 }
 
 /**
- * 把一句话结论写到这位参与者最后一段正文上。
+ * 把一句话结论写到这一次上场上，不回写更早一次。
  *
- * <p>补课 / 复检与第一次共用参与者 id。终态若写回第一张 route 块，当前这次的卡片就没有结论，
- * 中栏会按正文前几行展示。写在最后一段正文上，投影按块顺序归到当前访次。
+ * <p>同一位多次上场共用参与者 id。终态常常先于这次正文到达，按 id 或名字从后往前
+ * 找「最后一段同名正文」会把后一次的结论盖到前一次的卡上。这里只认这次上场边界
+ * 之后的正文；正文还没进块时先记下，等它到达再带走。
  *
  * @param turn       助手轮
  * @param id         参与者 id
  * @param name       展示名
  * @param conclusion 一句话；调用方已去掉空白
  */
-function stampAssistantConclusion(turn: ChatTurn, id: string, name: string, conclusion: string) {
-  for (let index = turn.blocks.length - 1; index >= 0; index -= 1) {
+function applyAppearanceConclusion(turn: ChatTurn, id: string, name: string, conclusion: string) {
+  const anchor = appearanceAnchor(turn, id, name)
+  let stamped = false
+  for (let index = turn.blocks.length - 1; index > anchor.floor; index -= 1) {
     const block = turn.blocks[index]
-    if (block.kind !== 'assistant') {
-      continue
-    }
-    const sameId = !!id && block.participantId === id
-    const sameName = !!name && (block.participantName || '').trim() === name
-    if (!sameId && !sameName) {
+    if (block.kind !== 'assistant' || isOtherMember(block, id, name)) {
       continue
     }
     block.conclusion = conclusion
+    stamped = true
+    break
+  }
+  const routeAt = anchor.routeIsStart ? anchor.floor : routeAfter(turn, anchor.floor, name)
+  if (routeAt >= 0 && turn.blocks[routeAt]?.kind === 'route') {
+    turn.blocks[routeAt].conclusion = conclusion
+  }
+  if (stamped) {
+    turn.pendingVisitConclusion = undefined
     return
   }
+  const afterId = anchor.floor >= 0 ? (turn.blocks[anchor.floor]?.id || '') : ''
+  turn.pendingVisitConclusion = { afterId, text: conclusion }
+}
+
+/**
+ * 正文晚于终态到达时，把暂存的结论带到这次上场的正文上。
+ *
+ * <p>只认边界之后的新正文。更早一次的正文即使 id 相同也不写。
+ * 块上已经有自己的结论时不覆盖（回放摘要里的那句优先）。
+ *
+ * @param turn  助手轮
+ * @param block 刚写入或刚合并的块
+ */
+function carryPendingVisitConclusion(turn: ChatTurn, block: AssistantBlock) {
+  if (block.kind !== 'assistant') {
+    return
+  }
+  const pending = turn.pendingVisitConclusion
+  if (!pending || (block.conclusion || '').trim()) {
+    return
+  }
+  const index = turn.blocks.indexOf(block)
+  if (pending.afterId) {
+    const after = turn.blocks.findIndex((item) => item.id === pending.afterId)
+    if (after < 0 || index <= after) {
+      return
+    }
+  }
+  block.conclusion = pending.text
+  turn.pendingVisitConclusion = undefined
+}
+
+/**
+ * 这一次上场的边界。
+ *
+ * <p>从块列表末尾往前，停在上一次上场已经结束的地方：已经写过结论的正文、
+ * 询问、点名这一位的上场路由，或另一位的块。没有结论的正文还属于这次，继续往前找边界。
+ * 不按参与者 id 把更早的正文当成这次的。
+ *
+ * @param turn 助手轮
+ * @param id   参与者 id
+ * @param name 展示名
+ * @return floor 是边界下标（-1 表示从开头算）；routeIsStart 表示边界本身就是这次的上场路由
+ */
+function appearanceAnchor(turn: ChatTurn, id: string, name: string): { floor: number; routeIsStart: boolean } {
+  const blocks = turn.blocks
+  for (let index = blocks.length - 1; index >= 0; index -= 1) {
+    const block = blocks[index]
+    if (block.kind === 'assistant') {
+      if (isOtherMember(block, id, name) || (block.conclusion || '').trim()) {
+        return { floor: index, routeIsStart: false }
+      }
+      continue
+    }
+    if (block.kind === 'choice') {
+      return { floor: index, routeIsStart: false }
+    }
+    if (block.kind === 'route') {
+      if (isMainJudgmentLine(block.text || '')) {
+        continue
+      }
+      if (routeOpensMember(turn, block, name)) {
+        return { floor: index, routeIsStart: true }
+      }
+      if (routeNamesOtherMember(turn, block, name)) {
+        return { floor: index, routeIsStart: false }
+      }
+    }
+    if (isOtherMember(block, id, name)) {
+      return { floor: index, routeIsStart: false }
+    }
+  }
+  return { floor: -1, routeIsStart: false }
+}
+
+/**
+ * 边界之后、属于这一位的上场路由。正文未到时，投影靠它把结论留在这次访次上。
+ *
+ * @param turn  助手轮
+ * @param floor 边界下标
+ * @param name  展示名
+ * @return 路由下标；没有时 -1
+ */
+function routeAfter(turn: ChatTurn, floor: number, name: string): number {
+  for (let index = turn.blocks.length - 1; index > floor; index -= 1) {
+    const block = turn.blocks[index]
+    if (block.kind === 'route' && routeOpensMember(turn, block, name)) {
+      return index
+    }
+  }
+  return -1
+}
+
+/**
+ * 这条路由是不是把这一位带上场。派工行和机械交回都算，方案主判定短句不算。
+ *
+ * <p>认的是路由正文里的上场对象，或块上已经写好的展示名。
+ * 不拿参与者 id 去碰更早一次的占位路由。
+ *
+ * @param turn  助手轮（交回句要从已出现的名字里认人）
+ * @param block 路由块
+ * @param name  展示名
+ * @return true 表示这次上场从这里开始
+ */
+function routeOpensMember(turn: ChatTurn, block: AssistantBlock, name: string): boolean {
+  const text = (block.text || '').trim()
+  if (!text || isMainJudgmentLine(text)) {
+    return false
+  }
+  const parsed = (parseRouteParticipant(text)?.name || '').trim()
+  if (parsed) {
+    return !!name && parsed === name
+  }
+  if (name && isReworkHandoffLine(text)) {
+    return reworkHandoffTargetOf(text, memberNamesOn(turn, name)) === name
+  }
+  return !!name && (block.participantName || '').trim() === name
+}
+
+/**
+ * 这条路由点的是不是另一位。点不到名字的说明行不算边界。
+ *
+ * @param turn  助手轮
+ * @param block 路由块
+ * @param name  当前这位的展示名
+ * @return true 表示这是别人的上场行
+ */
+function routeNamesOtherMember(turn: ChatTurn, block: AssistantBlock, name: string): boolean {
+  const text = (block.text || '').trim()
+  if (!text || isMainJudgmentLine(text)) {
+    return false
+  }
+  const parsed = (parseRouteParticipant(text)?.name || '').trim()
+  if (parsed && parsed !== name) {
+    return true
+  }
+  if (isReworkHandoffLine(text)) {
+    const target = reworkHandoffTargetOf(text, memberNamesOn(turn, name))
+    return !!target && target !== name
+  }
+  return false
+}
+
+/**
+ * 本轮已经出现过的展示名，再加上当前这位。交回句靠最长名字认人。
+ *
+ * @param turn 助手轮
+ * @param name 当前展示名
+ * @return 名字列表
+ */
+function memberNamesOn(turn: ChatTurn, name: string): string[] {
+  const names: string[] = []
+  const current = (name || '').trim()
+  if (current) {
+    names.push(current)
+  }
+  for (const block of turn.blocks) {
+    const one = (block.participantName || '').trim()
+    if (one && !names.includes(one)) {
+      names.push(one)
+    }
+  }
+  return names
+}
+
+/**
+ * 这块是不是明确属于另一位。没有身份的块不算别人：它可能就是这次还没贴上名字的正文。
+ *
+ * @param block 候选块
+ * @param id    当前参与者 id
+ * @param name  当前展示名
+ * @return true 表示这是别人的块
+ */
+function isOtherMember(block: AssistantBlock, id: string, name: string): boolean {
+  const blockId = (block.participantId || '').trim()
+  const blockName = (block.participantName || '').trim()
+  if (!blockId && !blockName) {
+    return false
+  }
+  if (id && blockId === id) {
+    return false
+  }
+  if (name && blockName === name) {
+    return false
+  }
+  return true
 }
 
 /**

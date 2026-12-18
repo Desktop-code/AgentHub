@@ -10,6 +10,7 @@ import com.agenthub.agent.domain.repository.AgentDefRepository;
 import com.agenthub.agent.domain.repository.AgentRouteRepository;
 import com.agenthub.runtime.application.prompt.SystemPromptAssembler;
 import com.agenthub.runtime.application.router.Candidate;
+import com.agenthub.runtime.application.router.RoutedTurn;
 import com.agenthub.runtime.application.router.RouterTexts;
 import com.agenthub.runtime.application.router.SchemePlanCoordinator;
 import com.agenthub.runtime.domain.model.EffectiveLimits;
@@ -129,7 +130,7 @@ class MaSpecRoutingTest {
         stubChildAnswer("方案子答");
 
         MaRunSpec spec = spec("FIXED_SEQUENCE", null, candidate(20L, "plan_child", 1));
-        RouterTrialExecutor.RoutedTurn routed = executor.execute(parent, spec, "用户原问", "用户原问",
+        RoutedTurn routed = executor.execute(parent, spec, "用户原问", "用户原问",
                 7L, 41L, null);
 
         verify(react, times(1)).execute(any(), anyString(), anyLong(), anyLong(), any());
@@ -170,7 +171,7 @@ class MaSpecRoutingTest {
         stubChildAnswer("方案子答");
 
         MaRunSpec spec = spec("FIXED_PARALLEL", null, candidate(20L, "plan_child", 1));
-        RouterTrialExecutor.RoutedTurn routed = executor.execute(parent, spec, "用户原问", "用户原问",
+        RoutedTurn routed = executor.execute(parent, spec, "用户原问", "用户原问",
                 7L, 43L, null);
 
         verify(react, times(1)).execute(any(), anyString(), anyLong(), anyLong(), any());

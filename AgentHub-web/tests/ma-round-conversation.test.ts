@@ -2990,6 +2990,80 @@ test('补课的第二次终态不盖掉第一次的结论', () => {
   assert.equal(makeup.text.includes('1. 平局'), false)
 })
 
+test('后一次终态先于正文到达时，结论不写到更早一次的正文上', () => {
+  /*
+   * 同一位多次上场共用参与者 id。终态帧经常先于这次正文进块，
+   * 按 id 或名字去找最后一段同名正文，会把后一次的结论盖到前一次的卡上。
+   * 锁：边界之后还没有正文时，更早那次的正文保持原样；正文到达后只带走这次的结论。
+   */
+  const turn = liveTurn('live-impl', 'streaming')
+  appendParticipantBegin(turn, { id: 'impl', name: '游戏实现', kind: 'agent', begin: true })
+  appendText(turn, 'assistant', '第一次只说明了还没拿到材料', 'impl', '游戏实现')
+  appendRoute(turn, '本轮计划 2/2 · 游戏实现（game_implement）', 'impl', '游戏实现')
+  appendParticipantEnd(turn, {
+    id: 'impl',
+    name: '游戏实现',
+    state: 'done',
+    conclusion: '后一次：材料仍未到'
+  })
+
+  const before = turn.blocks.filter((block) => block.kind === 'assistant')
+  assert.equal(before.length, 1)
+  assert.equal(before[0]?.conclusion, undefined, '正文还没到时，不能把后一次结论写到前一次正文上')
+
+  appendText(turn, 'assistant', '第二次核对了补上的内容', 'impl', '游戏实现')
+  const assistants = turn.blocks.filter((block) => block.kind === 'assistant')
+  assert.equal(assistants[0]?.conclusion, undefined)
+  assert.equal(assistants[1]?.conclusion, '后一次：材料仍未到')
+
+  const conversation = buildMaRoundConversation({ turn, plan: threeMemberPlan() })
+  assert.ok(conversation)
+  const visits = conversation.messages.filter((message) => message.title === '游戏实现')
+  assert.equal(visits.length, 2)
+  assert.equal(visits[0].card.conclusion, undefined)
+  assert.equal(visits[1].card.conclusion, '后一次：材料仍未到')
+})
+
+test('回放里终态事件先于这次正文时，结论仍落在这次上场', () => {
+  const turns = turnsFromEvents([
+    { id: 1, sessionId: 9, seq: 1, eventType: 'user', contentText: '继续做' },
+    {
+      id: 2,
+      sessionId: 9,
+      seq: 2,
+      eventType: 'participant',
+      contentText: JSON.stringify({ id: 'p-impl', name: '游戏实现', kind: 'agent', begin: true, depth: 1 })
+    },
+    { id: 3, sessionId: 9, seq: 3, eventType: 'assistant', contentText: '第一次只说明了还没拿到材料' },
+    { id: 4, sessionId: 9, seq: 4, eventType: 'route', contentText: '本轮计划 2/2 · 游戏实现（game_implement）' },
+    {
+      id: 5,
+      sessionId: 9,
+      seq: 5,
+      eventType: 'participant',
+      contentText: JSON.stringify({
+        id: 'p-impl',
+        name: '游戏实现',
+        begin: false,
+        state: 'done',
+        conclusion: '后一次：材料仍未到'
+      })
+    },
+    { id: 6, sessionId: 9, seq: 6, eventType: 'assistant', contentText: '第二次核对了补上的内容' }
+  ])
+  const assistant = turns.find((item) => item.role === 'assistant')
+  assert.ok(assistant)
+  const bodies = assistant.blocks.filter((block) => block.kind === 'assistant')
+  assert.equal(bodies[0]?.conclusion, undefined)
+  assert.equal(bodies[1]?.conclusion, '后一次：材料仍未到')
+  const conversation = buildMaRoundConversation({ turn: assistant, plan: threeMemberPlan() })
+  assert.ok(conversation)
+  const visits = conversation.messages.filter((message) => message.title === '游戏实现')
+  assert.equal(visits.length, 2)
+  assert.equal(visits[0].card.conclusion, undefined)
+  assert.equal(visits[1].card.conclusion, '后一次：材料仍未到')
+})
+
 test('需用户确认时不被通过／不通过盖住', () => {
   const asking = memberAnswerView({
     answer: '再来一局是重开还是撤销？',

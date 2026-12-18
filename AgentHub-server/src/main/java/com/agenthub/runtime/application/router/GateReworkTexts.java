@@ -88,6 +88,41 @@ public final class GateReworkTexts {
     }
 
     /**
+     * 只选定交付方式之后，让检查按本轮已经交付的内容继续。
+     *
+     * <p>输入里不放用户刚选的那句选项，也不重复刚才的问句：那两样拼回去，
+     * 同一位会把「怎么交付」再问一遍。没有可核对正文时要求给出结构化不通过，
+     * 随后仍由闸门策略决定是否交回，这里不另写派工。
+     *
+     * @param task           原始任务 / 本步子问
+     * @param deliverable    本轮交付者已经写出的正文；可空
+     * @param delivererLabel 交付者展示名
+     * @param artifacts      本轮产物文件名；可空
+     * @return 非空输入文本
+     */
+    public static String continueWithDelivered(String task, String deliverable, String delivererLabel,
+                                               List<String> artifacts) {
+        String body = safe(deliverable);
+        StringBuilder text = new StringBuilder();
+        text.append("本轮问题：\n").append(safe(task)).append("\n\n");
+        text.append("【继续原来的检查】\n");
+        text.append("用户只选定了交付方式，没有在这次选择里提供新材料，也没有承诺下一条自己贴上。\n");
+        text.append("不要再询问材料如何提供，不要等用户再贴一份。请只根据下面这份本轮已经交付的内容继续原来的检查。\n\n");
+        text.append("【").append(labelOr(delivererLabel, "交付者")).append("本轮已交付的内容】\n");
+        if (body.isEmpty()) {
+            text.append("（本轮交付里没有可核对正文）\n\n");
+        } else {
+            text.append(clip(body, DELIVERABLE_LIMIT)).append("\n\n");
+        }
+        if (artifacts != null && !artifacts.isEmpty()) {
+            text.append("【本轮产物】\n").append(String.join("、", artifacts)).append("\n\n");
+        }
+        text.append("给出结构化结论：有可核对内容则按原标准 verdict=PASS 或 FAIL；");
+        text.append("没有可核对正文则 verdict=FAIL，并在 unmet 里列出缺了什么。不要向用户提问。");
+        return text.toString();
+    }
+
+    /**
      * 交回修复的机械短交接：方案主对这一句负责，不调模型、不改写检查结论。
      *
      * @param delivererLabel 被交回的交付者展示名

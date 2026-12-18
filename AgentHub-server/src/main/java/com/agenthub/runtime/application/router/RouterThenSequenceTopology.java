@@ -4,8 +4,6 @@ import com.agenthub.agent.domain.model.AgentDef;
 import com.agenthub.agent.domain.model.AgentRuntimeConfig;
 import com.agenthub.obs.domain.ObsTraceHolder;
 import com.agenthub.obs.domain.ObsTraceScope;
-import com.agenthub.runtime.application.RouterTrialExecutor.RouteSegment;
-import com.agenthub.runtime.application.RouterTrialExecutor.RoutedTurn;
 import com.agenthub.runtime.application.RouterTrialExecutor;
 import com.agenthub.runtime.domain.model.AgentChoice;
 import com.agenthub.runtime.domain.model.EffectiveLimits;
@@ -645,7 +643,7 @@ public final class RouterThenSequenceTopology {
          * 投影认不出这条短句就把卡丢掉——直播没有、刷新却有。这里让它们一起出站，
          * 直播位置与落库顺序（短句 → 名单 → 卡）一致。
          */
-        ChildRunner.emitMainNote(progress, new MaMainNote(roundPlan.planId() + "-add-propose-" + nextVersion,
+        MaMainCorrection.emitMainNote(progress, new MaMainNote(roundPlan.planId() + "-add-propose-" + nextVersion,
                 schemeName, text, rev.reasoning()), confirm.awaiting());
         log.info("方案动态加人待确认 planId={} version={} added={} trigger={}",
                 roundPlan.planId(), nextVersion, rev.addedKeys(), trigger);

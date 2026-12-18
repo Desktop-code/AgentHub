@@ -666,6 +666,13 @@ export interface ChatTurn {
    * 只有「每轮各记各的」才能保证 id 不撞、也不因别的会话推进而跳号。
    */
   blockSeq?: number
+  /**
+   * 这一次上场的结论先到、正文还没进块时的暂存（前端态）。
+   *
+   * <p>只挂到边界之后新到的正文上，不回写更早一次。按事件重放时会重新算，
+   * 不落库。afterId 是这次上场边界块的 id；空串表示从本轮开头算。
+   */
+  pendingVisitConclusion?: { afterId: string; text: string }
 }
 
 /**

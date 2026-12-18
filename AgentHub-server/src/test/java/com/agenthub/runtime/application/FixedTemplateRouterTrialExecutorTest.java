@@ -7,6 +7,7 @@ import com.agenthub.agent.domain.model.AgentStatus;
 import com.agenthub.agent.domain.repository.AgentDefRepository;
 import com.agenthub.agent.domain.repository.AgentRouteRepository;
 import com.agenthub.runtime.application.prompt.SystemPromptAssembler;
+import com.agenthub.runtime.application.router.RoutedTurn;
 import com.agenthub.runtime.domain.model.EffectiveLimits;
 import com.agenthub.runtime.domain.model.TrialPlan;
 import com.agenthub.runtime.domain.model.TrialTurn;
@@ -107,7 +108,7 @@ class FixedTemplateRouterTrialExecutorTest {
         when(react.execute(any(), anyString(), anyLong(), anyLong(), any()))
                 .thenReturn(turn("答"));
 
-        RouterTrialExecutor.RoutedTurn routed = executor.execute(parent, "帮我分析三个问题", 7L, 21L);
+        RoutedTurn routed = executor.execute(parent, "帮我分析三个问题", 7L, 21L);
 
         // 固定模板必须跳过判路由 LLM：一次都不能调用
         verify(react, never()).judge(any(), any(), any(), any());
@@ -136,7 +137,7 @@ class FixedTemplateRouterTrialExecutorTest {
                 .thenThrow(new RuntimeException("模型炸了"))
                 .thenReturn(turn("第二步答案"));
 
-        RouterTrialExecutor.RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 22L);
+        RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 22L);
 
         verify(react, never()).judge(any(), any(), any(), any());
         ArgumentCaptor<String> modelText = ArgumentCaptor.forClass(String.class);
@@ -285,7 +286,7 @@ class FixedTemplateRouterTrialExecutorTest {
                 });
 
         List<String> pushes = new ArrayList<>();
-        RouterTrialExecutor.RoutedTurn routed =
+        RoutedTurn routed =
                 executor.execute(parent, "用户原问", "用户原问", 7L, 31L, assistantRecorder(pushes));
 
         // 两位参与者先各交一次成文结论，随后才是汇总的两段增量。
@@ -308,7 +309,7 @@ class FixedTemplateRouterTrialExecutorTest {
                 .thenReturn(new ReActTrialExecutor.StreamedAnswer("汇总稿", false));
 
         List<String> pushes = new ArrayList<>();
-        RouterTrialExecutor.RoutedTurn routed =
+        RoutedTurn routed =
                 executor.execute(parent, "用户原问", "用户原问", 7L, 32L, assistantRecorder(pushes));
 
         // 参与者结论先按人交出；汇总没流式投递时只补推一次整段，不能再叠第二遍

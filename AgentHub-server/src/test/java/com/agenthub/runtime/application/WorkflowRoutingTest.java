@@ -9,6 +9,7 @@ import com.agenthub.agent.domain.repository.AgentDefRepository;
 import com.agenthub.agent.domain.repository.AgentRouteRepository;
 import com.agenthub.runtime.application.prompt.SystemPromptAssembler;
 import com.agenthub.runtime.application.router.RoutedIntent;
+import com.agenthub.runtime.application.router.RoutedTurn;
 import com.agenthub.runtime.application.router.WorkflowTargetRunner;
 import com.agenthub.runtime.domain.model.EffectiveLimits;
 import com.agenthub.runtime.domain.model.MaRunSpec;
@@ -114,7 +115,7 @@ class WorkflowRoutingTest {
                 .thenReturn("[{\"route_key\":\"wf_reimburse\",\"sub_query\":\"报销上个月差旅\"}]");
 
         MaRunSpec spec = spec(workflowCandidate(1), Optional.of(workflowTarget()));
-        RouterTrialExecutor.RoutedTurn routed = executor.execute(parent, spec, "我要报销差旅", "我要报销差旅",
+        RoutedTurn routed = executor.execute(parent, spec, "我要报销差旅", "我要报销差旅",
                 7L, 41L, null);
 
         verify(workflowTargets, times(1)).run(any(), any(), anyString(), anyLong(), anyLong(), anyLong(), any());

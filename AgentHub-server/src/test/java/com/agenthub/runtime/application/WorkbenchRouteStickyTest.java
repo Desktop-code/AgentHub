@@ -9,6 +9,7 @@ import com.agenthub.agent.domain.model.MaCandidate;
 import com.agenthub.agent.domain.repository.AgentDefRepository;
 import com.agenthub.agent.domain.repository.AgentRouteRepository;
 import com.agenthub.runtime.application.prompt.SystemPromptAssembler;
+import com.agenthub.runtime.application.router.RoutedTurn;
 import com.agenthub.runtime.domain.model.EffectiveLimits;
 import com.agenthub.runtime.domain.model.MaRunSpec;
 import com.agenthub.runtime.domain.model.RouteHint;
@@ -112,7 +113,7 @@ class WorkbenchRouteStickyTest {
         when(react.judge(any(), any(), anyString(), any()))
                 .thenReturn("[{\"route_key\":\"after_sale\",\"sub_query\":\"退款进度\"}]");
 
-        RouterTrialExecutor.RoutedTurn routed = executor.execute(parent(), spec(),
+        RoutedTurn routed = executor.execute(parent(), spec(),
                 "退款进度", "退款进度", 7L, 1L, null, RouteHint.sticky("after_sale"));
 
         ArgumentCaptor<String> prompt = ArgumentCaptor.forClass(String.class);
@@ -136,7 +137,7 @@ class WorkbenchRouteStickyTest {
         when(react.judge(any(), any(), anyString(), any()))
                 .thenReturn("[{\"route_key\":\"order\",\"sub_query\":\"查订单\"}]");
 
-        RouterTrialExecutor.RoutedTurn routed = executor.execute(parent(), spec(),
+        RoutedTurn routed = executor.execute(parent(), spec(),
                 "查订单", "查订单", 7L, 2L, null, RouteHint.sticky("after_sale"));
 
         assertEquals("order", routed.sticky().routeKey());
@@ -152,7 +153,7 @@ class WorkbenchRouteStickyTest {
     /** 手动换线：跳过判路由直接命中，说明写「手动换线」。 */
     @Test
     void forcedRouteSkipsJudgeAndHitsTarget() {
-        RouterTrialExecutor.RoutedTurn routed = executor.execute(parent(), spec(),
+        RoutedTurn routed = executor.execute(parent(), spec(),
                 "完全无关的一句话", "完全无关的一句话", 7L, 3L, null,
                 RouteHint.forced("after_sale", "order"));
 
@@ -172,7 +173,7 @@ class WorkbenchRouteStickyTest {
                 "[{\"route_key\":\"after_sale\",\"sub_query\":\"退款\"},"
                         + "{\"route_key\":\"order\",\"sub_query\":\"订单\"}]");
 
-        RouterTrialExecutor.RoutedTurn routed = executor.execute(parent(), spec(),
+        RoutedTurn routed = executor.execute(parent(), spec(),
                 "退款和订单一起看", "退款和订单一起看", 7L, 4L, null, RouteHint.sticky("after_sale"));
 
         RouteSticky sticky = routed.sticky();
@@ -188,7 +189,7 @@ class WorkbenchRouteStickyTest {
         when(react.judge(any(), any(), anyString(), any()))
                 .thenReturn("[{\"route_key\":\"after_sale\",\"sub_query\":\"退款\"}]");
 
-        RouterTrialExecutor.RoutedTurn routed = executor.execute(parent(), spec(),
+        RoutedTurn routed = executor.execute(parent(), spec(),
                 "退款", "退款", 7L, 5L, null, RouteHint.forced("after_sale", "deleted_route"));
 
         assertEquals("after_sale", routed.sticky().routeKey());

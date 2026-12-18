@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.List;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -42,5 +43,36 @@ class MaWaitStopTextsTest {
         assertFalse(MaWaitStopTexts.isStop(null));
         // 没有 JSON 契约时的兜底：明确答继续不判停止
         assertFalse(MaWaitStopTexts.isStop("ANSWER：用户在回答实现语言"));
+    }
+
+    /** 内容到达判定：承诺下一条才是 NEXT_MESSAGE；只选定交付方式是 ROUND；真正的决定仍是 CONTENT。 */
+    @Test
+    void answerReadyPromptSeparatesDeliveryChannelFromTheDecisionItself() {
+        String prompt = MaWaitStopTexts.answerReadySystemPrompt();
+        assertTrue(prompt.contains("{\"decision\":\"CONTENT\"}"));
+        assertTrue(prompt.contains("{\"decision\":\"NEXT_MESSAGE\"}"));
+        assertTrue(prompt.contains("{\"decision\":\"ROUND\"}"));
+        assertTrue(prompt.contains("交付渠道"));
+        assertTrue(prompt.contains("不是 CONTENT"));
+        assertTrue(prompt.contains("也不是 NEXT_MESSAGE"));
+        assertTrue(prompt.contains("选定方案"));
+    }
+
+    /** 只有明确的 NEXT_MESSAGE 才算等下一条；ROUND 和 CONTENT、空输出都不是。 */
+    @Test
+    void answerReadyDecisionRequiresTheContract() {
+        assertTrue(MaWaitStopTexts.hasAnswerReadyDecision("{\"decision\":\"NEXT_MESSAGE\"}"));
+        assertTrue(MaWaitStopTexts.hasAnswerReadyDecision("{\"decision\":\"CONTENT\"}"));
+        assertTrue(MaWaitStopTexts.hasAnswerReadyDecision("{\"decision\":\"ROUND\"}"));
+        assertFalse(MaWaitStopTexts.hasAnswerReadyDecision(""));
+        assertFalse(MaWaitStopTexts.hasAnswerReadyDecision(null));
+        assertFalse(MaWaitStopTexts.hasAnswerReadyDecision("还没想好"));
+
+        assertTrue(MaWaitStopTexts.awaitsNextMessage("{\"decision\":\"NEXT_MESSAGE\"}"));
+        assertFalse(MaWaitStopTexts.awaitsNextMessage("{\"decision\":\"CONTENT\"}"));
+        assertFalse(MaWaitStopTexts.awaitsNextMessage("{\"decision\":\"ROUND\"}"));
+        assertFalse(MaWaitStopTexts.awaitsNextMessage(""));
+        assertEquals(MaWaitStopTexts.AnswerArrival.ROUND,
+                MaWaitStopTexts.arrivalOf("{\"decision\":\"ROUND\"}"));
     }
 }

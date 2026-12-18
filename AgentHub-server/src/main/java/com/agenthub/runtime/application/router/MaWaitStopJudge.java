@@ -17,9 +17,10 @@ import java.util.Optional;
 /**
  * 等待卡「停 / 答」的模型兜底判定。所属域：runtime 的 application（MA 专用）。
  *
- * <p>只在规则（{@code MaWaitStopIntent}）吃不准、且用户确实自己打字时才调用一次。
+ * <p>停 / 答：只在规则（{@code MaWaitStopIntent}）吃不准、且用户确实自己打字时才调用一次。
  * 不参与机械交接、不写交接短句、不规划下一步、不改名单；调用失败 / 超时 / 没有可用模型
  * 一律按「不当停、当作答复继续」，避免误杀正常答复。
+ * 内容到达是另一条：失败、被拦下或没有结论时按还没判定处理，不立刻续跑，也不当成只选定了交付方式。
  *
  * <p>模型来源：复用方案已绑定的判路由 / 汇总模型（{@link RouterTrialExecutor#resolveRouterModel}，
  * 解析口径仍是 {@code AnswerAggregator} 那一份），不新增模型槽位；方案没绑定模型时直接跳过，
@@ -99,11 +100,13 @@ public class MaWaitStopJudge {
     }
 
     /**
-     * 判断用户点选的选项是否只是承诺在下一条消息里再提供所需内容。
+     * 判断用户这次选择是材料本身、承诺下一条自己提供，还是只选定了交付方式。
      *
-     * <p>只看这次选择本身有没有带来内容，不按选项文案里的字样做特例。
-     * 模型不可用 / 失败 / 超时一律 false（按已带来内容继续），保持原有续跑口径，
-     * 不能因为判定失败把用户卡在等待里。
+     * <p>只看模型给出的结构化结论，不按选项文案里的字样做特例。
+     * 判定提示是平台手拼的短契约，出站前必须补上当前生效的平台前缀，
+     * 否则会被「系统提示词未带平台前缀」拦下，模型一次都不会请求。
+     * 模型不可用、被拦下、超时、抛错或没有给出三种结论之一时，返回未判定。
+     * 未判定不能当成「已带来内容」立刻续跑，也不能当成「只选定了交付方式」。
      *
      * @param parent    编排根；旧 Agent 固定串行时可能为空
      * @param spec      方案执行来源；可空
@@ -112,38 +115,69 @@ public class MaWaitStopJudge {
      * @param question  当前等待的问句；可空
      * @param options   当前可点选项文案；可空
      * @param reply     用户这次选择原文（服务端权威选项文案）
-     * @return true 表示等待用户的下一条消息再继续
+     * @return 三种结论之一；空回复按内容本身（不发出站）；失败按未判定
      */
-    public boolean awaitsNextMessage(AgentDef parent, MaRunSpec spec, long userId, long sessionId,
-                                     String question, List<String> options, String reply) {
+    public MaWaitStopTexts.AnswerArrival arrival(AgentDef parent, MaRunSpec spec, long userId, long sessionId,
+                                                 String question, List<String> options, String reply) {
         if (reply == null || reply.isBlank()) {
-            return false;
+            return MaWaitStopTexts.AnswerArrival.CONTENT;
         }
         Optional<Long> model = router.resolveRouterModel(parent, spec);
         if (model.isEmpty()) {
-            log.info("回答内容判定跳过：方案未绑定可用判路由 / 汇总模型 sessionId={}", sessionId);
-            return false;
+            // 判不了就不能假定材料已经在这次选择里，也不能假定只是选定了交付方式
+            log.info("回答内容判定跳过：方案未绑定可用判路由 / 汇总模型，按未判定 sessionId={}", sessionId);
+            return MaWaitStopTexts.AnswerArrival.UNDECIDED;
         }
         EffectiveLimits limits = new EffectiveLimits(JUDGE_TIMEOUT_MS, 1, 10_000L, 0, 0,
                 JUDGE_TIMEOUT_MS, 1, 1, 4_000);
         Long rootId = parent == null ? null : parent.getId();
         String text;
         try {
+            /*
+             * 判定提示不走模板装配。出站前补上当前生效的平台前缀，
+             * 否则 AssembledPromptGuard 会直接拒绝。
+             */
             text = react.evaluateAnswerReady(
                     MeterScope.console(rootId, model.get(), sessionId, userId),
-                    MaWaitStopTexts.answerReadySystemPrompt(),
+                    react.systemPromptWithPrefix(MaWaitStopTexts.answerReadySystemPrompt()),
                     MaWaitStopTexts.answerReadyInput(question, options, reply),
                     limits);
         } catch (TrialFailure ex) {
-            log.info("回答内容判定失败，按已带来内容继续 sessionId={} reason={}", sessionId, ex.getMessage());
-            return false;
+            log.info("回答内容判定失败，按未判定 sessionId={} reason={}", sessionId, ex.getMessage());
+            return MaWaitStopTexts.AnswerArrival.UNDECIDED;
         } catch (RuntimeException ex) {
-            log.warn("回答内容判定异常，按已带来内容继续 sessionId={} type={}", sessionId,
+            log.warn("回答内容判定异常，按未判定 sessionId={} type={}", sessionId,
                     ex.getClass().getSimpleName());
-            return false;
+            return MaWaitStopTexts.AnswerArrival.UNDECIDED;
         }
-        boolean waits = MaWaitStopTexts.awaitsNextMessage(text);
-        log.info("回答内容判定完成 sessionId={} awaitsNextMessage={}", sessionId, waits);
-        return waits;
+        MaWaitStopTexts.AnswerArrival arrival = MaWaitStopTexts.arrivalOf(text);
+        if (arrival == MaWaitStopTexts.AnswerArrival.UNDECIDED) {
+            log.info("回答内容判定没有给出结论，按未判定 sessionId={}", sessionId);
+            return arrival;
+        }
+        log.info("回答内容判定完成 sessionId={} arrival={}", sessionId, arrival);
+        return arrival;
+    }
+
+    /**
+     * 判断用户是否明确承诺在下一条消息里自己提供所需内容。
+     *
+     * <p>只选定交付方式不是这种承诺。未判定也按「先别当成内容已到」返回 true，
+     * 避免判定失败后立刻把同一位重跑。
+     *
+     * @param parent    编排根；可空
+     * @param spec      方案执行来源；可空
+     * @param userId    会话归属人
+     * @param sessionId 会话主键
+     * @param question  当前等待的问句；可空
+     * @param options   当前可点选项文案；可空
+     * @param reply     用户这次选择原文
+     * @return true 表示要等用户的下一条消息，或这次判定没有结论
+     */
+    public boolean awaitsNextMessage(AgentDef parent, MaRunSpec spec, long userId, long sessionId,
+                                     String question, List<String> options, String reply) {
+        MaWaitStopTexts.AnswerArrival arrival = arrival(parent, spec, userId, sessionId, question, options, reply);
+        return arrival == MaWaitStopTexts.AnswerArrival.NEXT_MESSAGE
+                || arrival == MaWaitStopTexts.AnswerArrival.UNDECIDED;
     }
 }

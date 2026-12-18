@@ -7,6 +7,7 @@ import com.agenthub.agent.domain.model.AgentStatus;
 import com.agenthub.agent.domain.repository.AgentDefRepository;
 import com.agenthub.agent.domain.repository.AgentRouteRepository;
 import com.agenthub.runtime.application.prompt.SystemPromptAssembler;
+import com.agenthub.runtime.application.router.RoutedTurn;
 import com.agenthub.runtime.domain.model.EffectiveLimits;
 import com.agenthub.runtime.domain.model.TrialPlan;
 import com.agenthub.runtime.domain.model.TrialTurn;
@@ -119,7 +120,7 @@ class VoteRouterTrialExecutorTest {
             return turn(plan.getAgentId() == 10L ? "答A（短）" : "答B（完整）");
         });
 
-        RouterTrialExecutor.RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 31L);
+        RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 31L);
 
         // 判路由 1 次 + 投票 1 次；不因 VOTE 多调汇总模型
         verify(react, times(2)).judge(any(), any(), any(), any());
@@ -152,7 +153,7 @@ class VoteRouterTrialExecutorTest {
             return turn("答A");
         });
 
-        RouterTrialExecutor.RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 32L);
+        RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 32L);
 
         // 只有判路由那一次，投票被跳过
         verify(react, times(1)).judge(any(), any(), any(), any());
@@ -177,7 +178,7 @@ class VoteRouterTrialExecutorTest {
             return turn(plan.getAgentId() == 10L ? "答A" : "答B");
         });
 
-        RouterTrialExecutor.RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 33L);
+        RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 33L);
 
         String answer = routed.turn().getAssistantText();
         assertTrue(answer.contains("答A"), answer);
@@ -201,7 +202,7 @@ class VoteRouterTrialExecutorTest {
             return turn(plan.getAgentId() == 10L ? "答A" : "答B");
         });
 
-        RouterTrialExecutor.RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 34L);
+        RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 34L);
 
         String answer = routed.turn().getAssistantText();
         assertTrue(answer.contains("答A"), answer);
@@ -225,7 +226,7 @@ class VoteRouterTrialExecutorTest {
             return turn(plan.getAgentId() == 10L ? "答A" : "答B");
         });
 
-        RouterTrialExecutor.RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 35L);
+        RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 35L);
 
         verify(react, never()).judge(any(), any(), any(), any());
         String answer = routed.turn().getAssistantText();
@@ -269,7 +270,7 @@ class VoteRouterTrialExecutorTest {
             return turn(plan.getAgentId() == 10L ? "答A" : "答B");
         });
 
-        RouterTrialExecutor.RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 37L);
+        RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 37L);
 
         verify(react, times(1)).judge(any(), any(), any(), any());
         assertEquals("答A", routed.turn().getAssistantText());
@@ -288,7 +289,7 @@ class VoteRouterTrialExecutorTest {
             return turn(plan.getAgentId() == 10L ? "答A" : "答B");
         });
 
-        RouterTrialExecutor.RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 38L);
+        RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 38L);
 
         verify(react, never()).judge(any(), any(), any(), any());
         String answer = routed.turn().getAssistantText();

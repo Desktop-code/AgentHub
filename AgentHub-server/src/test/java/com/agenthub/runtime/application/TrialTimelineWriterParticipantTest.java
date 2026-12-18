@@ -1,5 +1,7 @@
 package com.agenthub.runtime.application;
 
+import com.agenthub.runtime.application.router.RouteSegment;
+import com.agenthub.runtime.application.router.RoutedTurn;
 import com.agenthub.runtime.domain.model.EventType;
 import com.agenthub.runtime.domain.model.GeneratedFile;
 import com.agenthub.runtime.domain.model.ParticipantView;
@@ -54,11 +56,11 @@ class TrialTimelineWriterParticipantTest {
         reasoning.setType(EventType.REASONING);
         reasoning.setContent("先列提纲");
         child.getTraces().add(reasoning);
-        RouterTrialExecutor.RouteSegment segment = new RouterTrialExecutor.RouteSegment(
+        RouteSegment segment = new RouteSegment(
                 "路由到 文稿起草（draft），依据：纪要", child, null).withParticipant(expert);
         TrialTurn answer = new TrialTurn();
         answer.setAssistantText("### 文稿起草\n正文");
-        RouterTrialExecutor.RoutedTurn routed = new RouterTrialExecutor.RoutedTurn(
+        RoutedTurn routed = new RoutedTurn(
                 "路由到 文稿起草", null, List.of(segment), List.of(), answer, null)
                 .withGateway(gateway)
                 .withNotes("判定一下", "默认接待", "汇总思考");
@@ -102,13 +104,13 @@ class TrialTimelineWriterParticipantTest {
         TrialTurn reportTurn = new TrialTurn();
         reportTurn.setAssistantText("报告已起草完成并保存到工作区");
         reportTurn.getFiles().add(new GeneratedFile("制度知识要点结构化报告.md", 9500, "p-writer", "报告撰写专家"));
-        RouterTrialExecutor.RouteSegment first = new RouterTrialExecutor.RouteSegment(
+        RouteSegment first = new RouteSegment(
                 "路由到 制度知识专家（policy）", policyTurn, null).withParticipant(policy);
-        RouterTrialExecutor.RouteSegment second = new RouterTrialExecutor.RouteSegment(
+        RouteSegment second = new RouteSegment(
                 "路由到 报告撰写专家（writer）", reportTurn, null).withParticipant(writer);
         TrialTurn concat = new TrialTurn();
         concat.setAssistantText("### 制度知识专家\n撰写处理原则\n\n### 报告撰写专家\n报告已起草");
-        RouterTrialExecutor.RoutedTurn routed = new RouterTrialExecutor.RoutedTurn(
+        RoutedTurn routed = new RoutedTurn(
                 "已分发", null, java.util.List.of(first, second), java.util.List.of(), concat, null);
 
         timeline.appendRouterSegments(9L, 1, routed, new ArrayList<>());

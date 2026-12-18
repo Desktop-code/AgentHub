@@ -4,8 +4,6 @@ import com.agenthub.agent.domain.model.AgentDef;
 import com.agenthub.agent.domain.model.AgentRuntimeConfig;
 import com.agenthub.obs.domain.ObsTraceHolder;
 import com.agenthub.obs.domain.ObsTraceScope;
-import com.agenthub.runtime.application.RouterTrialExecutor.RouteSegment;
-import com.agenthub.runtime.application.RouterTrialExecutor.RoutedTurn;
 import com.agenthub.runtime.application.RouterTrialExecutor;
 import com.agenthub.runtime.domain.model.EffectiveLimits;
 import com.agenthub.runtime.domain.model.MaRunSpec;

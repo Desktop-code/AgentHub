@@ -6,6 +6,7 @@ import com.agenthub.agent.domain.model.AgentStatus;
 import com.agenthub.agent.domain.repository.AgentDefRepository;
 import com.agenthub.audit.domain.OperLogWriter;
 import com.agenthub.common.web.OperatorContext;
+import com.agenthub.runtime.application.router.RoutedTurn;
 import com.agenthub.runtime.application.session.SessionTitleGeneratorAppService;
 import com.agenthub.runtime.application.session.StaleRunCloser;
 import com.agenthub.runtime.application.session.TrialMessageIdempotency;
@@ -167,7 +168,7 @@ class TrialRunTitleTriggerTest {
                 runtime, java.util.List.of(), null, null);
         when(maSpecs.resolve(any(), any())).thenReturn(spec);
         when(router.execute(any(), any(), anyString(), anyString(), anyLong(), anyLong(), any(), any()))
-                .thenReturn(new RouterTrialExecutor.RoutedTurn("", "", java.util.List.of(),
+                .thenReturn(new RoutedTurn("", "", java.util.List.of(),
                         java.util.List.of(), turn("方案已执行"), null));
 
         service.send(SESSION_ID, "先把候选理一遍");

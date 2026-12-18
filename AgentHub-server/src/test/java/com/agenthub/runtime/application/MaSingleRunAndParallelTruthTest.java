@@ -10,6 +10,7 @@ import com.agenthub.agent.domain.repository.AgentRouteRepository;
 import com.agenthub.runtime.application.prompt.SystemPromptAssembler;
 import com.agenthub.runtime.application.router.Candidate;
 import com.agenthub.runtime.application.router.MaNestedContext;
+import com.agenthub.runtime.application.router.RoutedTurn;
 import com.agenthub.runtime.application.router.RouterTexts;
 import com.agenthub.runtime.application.router.SchemePlanCoordinator;
 import com.agenthub.runtime.domain.model.EffectiveLimits;
@@ -142,7 +143,7 @@ class MaSingleRunAndParallelTruthTest {
                 null, null, false,
                 java.util.Map.of(wrapperMaId, wrapper), java.util.Map.of());
 
-        RouterTrialExecutor.RoutedTurn routed = executor.execute(null, scheme, "用户原问", "用户原问",
+        RoutedTurn routed = executor.execute(null, scheme, "用户原问", "用户原问",
                 7L, 61L, null);
 
         // 两位专家各跑一次；迁移副本既不执行，也不在时间线上留一行「已跳过 企业综合台」
@@ -197,7 +198,7 @@ class MaSingleRunAndParallelTruthTest {
         assertTrue(agents.findById(secondId).isPresent(), "第二位子 Agent 桩缺失");
         assertEquals(3, scheme.runtime().maxRouteChildrenOrDefault(), "并行上限应保留默认 3");
 
-        RouterTrialExecutor.RoutedTurn routed =
+        RoutedTurn routed =
                 executor.execute(null, scheme, "先整理条款再起草请示", "先整理条款再起草请示", 7L, 62L, null);
 
         assertEquals(2, observedPeak.get(),

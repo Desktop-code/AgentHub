@@ -9,6 +9,7 @@ import com.agenthub.agent.domain.repository.AgentDefRepository;
 import com.agenthub.agent.domain.repository.AgentRouteRepository;
 import com.agenthub.runtime.application.prompt.SystemPromptAssembler;
 import com.agenthub.runtime.application.router.Candidate;
+import com.agenthub.runtime.application.router.RoutedTurn;
 import com.agenthub.runtime.application.router.RouterTexts;
 import com.agenthub.runtime.application.router.SchemePlanCoordinator;
 import com.agenthub.runtime.application.router.WorkflowTargetRunner;
@@ -156,7 +157,7 @@ class EntryMultiQuestionDispatchTest {
      */
     @Test
     void namedSchemeAndWorkflowBothRun() {
-        RouterTrialExecutor.RoutedTurn routed = executor.execute(parent(), entry(), BOTH, BOTH, 7L, 11L, null, null);
+        RoutedTurn routed = executor.execute(parent(), entry(), BOTH, BOTH, 7L, 11L, null, null);
 
         // 入口决策块：两问、按序、两边的名字都在
         assertTrue(routed.decisionBlock().contains("已拆成 2 个问题"), routed.decisionBlock());
@@ -179,7 +180,7 @@ class EntryMultiQuestionDispatchTest {
     /** 两个不相干的问题：后一问不能被前一问吞掉。 */
     @Test
     void twoUnrelatedQuestionsBothHitTheirTargets() {
-        RouterTrialExecutor.RoutedTurn routed = executor.execute(parent(), entry(), TWO, TWO, 7L, 12L, null, null);
+        RoutedTurn routed = executor.execute(parent(), entry(), TWO, TWO, 7L, 12L, null, null);
 
         assertTrue(routed.decisionBlock().contains("已拆成 2 个问题"), routed.decisionBlock());
         assertTrue(routed.summary().contains("知识问答"), routed.summary());
@@ -191,7 +192,7 @@ class EntryMultiQuestionDispatchTest {
     /** 同一件事的两块交付仍是一问：只交给覆盖它的方案，不拆、不拉工作流。 */
     @Test
     void oneQuestionWithTwoDeliverablesStaysSingleRoute() {
-        RouterTrialExecutor.RoutedTurn routed = executor.execute(parent(), entry(), SINGLE_MULTI, SINGLE_MULTI, 7L, 13L, null, null);
+        RoutedTurn routed = executor.execute(parent(), entry(), SINGLE_MULTI, SINGLE_MULTI, 7L, 13L, null, null);
 
         assertNull(routed.decisionBlock());
         assertTrue(routed.summary().contains("企业综合台"), routed.summary());
@@ -206,7 +207,7 @@ class EntryMultiQuestionDispatchTest {
     /** 单问制度咨询：仍由判路由选中的专家处理，入口块只有一条路线。 */
     @Test
     void singleQuestionStaysOnItsExpert() {
-        RouterTrialExecutor.RoutedTurn routed = executor.execute(parent(), entry(), SINGLE, SINGLE, 7L, 14L, null, null);
+        RoutedTurn routed = executor.execute(parent(), entry(), SINGLE, SINGLE, 7L, 14L, null, null);
 
         assertNull(routed.decisionBlock());
         assertTrue(routed.summary().contains("知识问答"), routed.summary());
@@ -248,7 +249,7 @@ class EntryMultiQuestionDispatchTest {
         String text = "请文件车间整理操作空间并比对两份原稿；另外请数据车间汇总金额并做名单去重；"
                 + "另外请合规车间扫描敏感词并推算到期日；另外请文书车间生成编号并套模板出成稿";
 
-        RouterTrialExecutor.RoutedTurn routed = executor.execute(parent(), entry, text, text, 7L, 21L, null, null);
+        RoutedTurn routed = executor.execute(parent(), entry, text, text, 7L, 21L, null, null);
 
         String decision = routed.decisionBlock();
         assertTrue(decision != null && decision.contains("已拆成 4 个问题"), decision);
@@ -270,7 +271,7 @@ class EntryMultiQuestionDispatchTest {
     /** 闲聊仍走接待助手，不因为入口支持拆问而改变。 */
     @Test
     void greetingStaysWithReception() {
-        RouterTrialExecutor.RoutedTurn routed = executor.execute(parent(), entry(), "你好", "你好", 7L, 15L, null, null);
+        RoutedTurn routed = executor.execute(parent(), entry(), "你好", "你好", 7L, 15L, null, null);
 
         assertNull(routed.decisionBlock());
         assertTrue(routed.summary().contains("接待助手"), routed.summary());

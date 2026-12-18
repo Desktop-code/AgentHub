@@ -6,7 +6,6 @@ import com.agenthub.agent.domain.model.AgentRuntimeConfig;
 import com.agenthub.agent.domain.model.AgentStatus;
 import com.agenthub.agent.domain.model.MaCandidate;
 import com.agenthub.agent.domain.repository.AgentDefRepository;
-import com.agenthub.runtime.application.RouterTrialExecutor.RoutedChoice;
 import com.agenthub.runtime.application.RouterTrialExecutor;
 import com.agenthub.runtime.domain.model.EffectiveLimits;
 import com.agenthub.runtime.domain.model.MaRunSpec;

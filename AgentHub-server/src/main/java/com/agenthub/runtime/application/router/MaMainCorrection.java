@@ -1,6 +1,7 @@
 package com.agenthub.runtime.application.router;
 
 import com.agenthub.agent.domain.model.AgentDef;
+import com.agenthub.runtime.domain.model.AgentChoice;
 import com.agenthub.runtime.domain.model.EffectiveLimits;
 import com.agenthub.runtime.domain.model.MaMainNote;
 import com.agenthub.runtime.domain.model.MaMainVerdict;
@@ -17,10 +18,14 @@ import org.slf4j.LoggerFactory;
 import java.util.Optional;
 
 /**
- * 主及时纠错的一次判断。所属域：runtime 的 application（MA 专用）。
+ * 主及时纠错：一次判断，以及用这份短交接身份写出直播帧。所属域：runtime 的 application（MA 专用）。
  *
- * <p>只在「非闸门成员交卷、即将交给下一位」时由 {@link ChildRunner} 调用；开关关闭时
+ * <p>判断只在「非闸门成员交卷、即将交给下一位」时由 {@link ChildRunner} 调用；开关关闭时
  * {@link #create} 直接返回 null，不产生任何模型调用，交接与改前逐字一致。
+ *
+ * <p>短交接帧也由本类写出。直播和回放必须用 {@link #noteParticipant} 这一份身份，
+ * 帧顺序（身份、短句、思考、终态，有选项时再追加选项）留在这里。
+ * {@link NestedAttribution} 只夹住归属，不决定帧内容。
  *
  * <p>模型：复用方案自己的判路由 / 汇总模型（{@link AnswerAggregator#resolveRouterModel}），
  * 不新增用途槽、不改模板、不把方案主变成 REACT。单轮、不挂工具，正文是机器 JSON，
@@ -177,5 +182,93 @@ public final class MaMainCorrection {
      */
     public static ParticipantView noteParticipant(MaMainNote note) {
         return ParticipantView.schemeMain(note.participantId(), note.participantName(), 0);
+    }
+
+    /**
+     * 直播侧落一条方案主短交接：身份 + 短句 + 判定思考。
+     *
+     * <p>顺序与回放一致（身份 → 短句 → 思考）：前端才能把这思考挂在这条短句下面。
+     * 每条交接用独立参与者 id，前一条的思考不会被后一条接走。
+     *
+     * @param progress 增量出口；可空
+     * @param note     短交接记录；可空
+     */
+    public static void emitMainNote(TrialProgress progress, MaMainNote note) {
+        if (progress == null || note == null || note.line().isBlank()) {
+            return;
+        }
+        ParticipantView who = noteParticipant(note);
+        /*
+         * 留一条可检索的短句出站记录：手测「开关开着却只看到机械交接」时，
+         * 先看这条日志能不能证明判定短句真的发给了直播出口，再决定查前端投影还是查判定。
+         * 只写身份、短句与思考长度，不写思考正文。
+         */
+        log.info("主及时纠错短句出站 participant={} kind={} line={} reasonChars={} reasoningChars={}",
+                who.id(), who.kind(), note.line(),
+                note.reason() == null ? 0 : note.reason().length(),
+                note.reasoning() == null ? 0 : note.reasoning().length());
+        /*
+         * 这一单元自带身份，不许被外层参与者包装器改挂。
+         *
+         * <p>短句常常是从外层方案的包装器里发出来的：包装器会在每次转发前先声明「这段是方案的」，
+         * 短句帧因此被改挂回方案，随后紧跟的确认卡也继承方案身份。投影按「成员访次 / 短句身份」
+         * 认人，两边都对不上就会把卡丢掉——现象正是「直播里名单出来了，名单下面没有确认卡，
+         * 刷新回放却有」。这里把「身份 → 短句 → 判定思考 → 终态」整段夹住，
+         * 期间任何包装器只转发、不改挂，直播与落库读到的都是这条短句自己的身份。
+         */
+        NestedAttribution.pin(() -> {
+            progress.beginParticipant(who);
+            progress.attributeParticipant(who.id());
+            // 严重偏离时把判定依据接在短句后面同一路下发：前端按同一段正文渲染在短句下方
+            progress.route(note.displayLine());
+            if (note.reasoning() != null) {
+                // 判定思考是整段收完的，不该按流式跟滚铺开；与汇总结论的思考同一出口
+                progress.reasoningPinned(note.reasoning());
+            }
+            progress.endParticipant(who, "done", null);
+        });
+    }
+
+    /**
+     * 直播侧落一条方案主短交接，并在同一身份下挂它的停等选项。
+     *
+     * <p>为什么选项要跟短句一起发：动态补人的确认卡问的是「要不要补这位」，
+     * 它不是任何成员访次，只能挂在「准备补谁 + 这一版名单」那条短句下面。
+     * 两张帧必须在同一个身份单元里写出：短句发完就解开会话身份的话，
+     * 紧接着的选项会被外层包装器改挂回方案，投影认不出这条短句，卡就被丢掉
+     * （直播没有、刷新却有）。这里把选项并进同一段夹持，直播与刷新回放读同一份位置。
+     *
+     * @param progress 增量出口；可空
+     * @param note     短交接记录；可空
+     * @param choice   紧跟短句的停等选项；空表示只发短句
+     */
+    public static void emitMainNote(TrialProgress progress, MaMainNote note, AgentChoice choice) {
+        if (choice == null) {
+            emitMainNote(progress, note);
+            return;
+        }
+        if (progress == null || note == null || note.line().isBlank()) {
+            return;
+        }
+        ParticipantView who = noteParticipant(note);
+        log.info("主及时纠错短句出站 participant={} kind={} line={} reasonChars={} reasoningChars={} choice=1",
+                who.id(), who.kind(), note.line(),
+                note.reason() == null ? 0 : note.reason().length(),
+                note.reasoning() == null ? 0 : note.reasoning().length());
+        // 与两参版本同一段夹持：身份 → 短句 → 思考 → 终态 → 选项，全程只转发不改挂
+        NestedAttribution.pin(() -> {
+            progress.beginParticipant(who);
+            progress.attributeParticipant(who.id());
+            progress.route(note.displayLine());
+            if (note.reasoning() != null) {
+                progress.reasoningPinned(note.reasoning());
+            }
+            progress.endParticipant(who, "done", null);
+            /*
+             * 选项排在终态之后：投影按帧顺序读时，「短句 → 名单 → 卡」与刷新回放完全一致，
+             * 不会因为卡先到、短句后到而在直播里短暂画到别处。
+             */
+            progress.choice(choice);
+        });
     }
 }
