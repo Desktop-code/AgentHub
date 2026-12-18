@@ -284,4 +284,22 @@ public final class RouterObs {
         trace.close(span, close);
         trace.bindParent(null);
     }
+
+    /**
+     * 子 AGENT 挂点：只认父是本层 ROUTE 的那条 LLM；没有则退回本层 ROUTE。
+     * 不读 trace 上「最近一条 LLM」——嵌套或并行外壳会把它改成别的层的模型步。
+     *
+     * @param trace     当前埋点；可空
+     * @param routeSpan 本层 ROUTE 行 id；可空
+     * @return 非根挂点；trace/route 皆空时为 null
+     */
+    public static Long childAgentParent(ObsTraceScope trace, Long routeSpan) {
+        if (trace != null && routeSpan != null) {
+            Long judgeLlm = trace.llmUnder(routeSpan);
+            if (judgeLlm != null) {
+                return judgeLlm;
+            }
+        }
+        return routeSpan;
+    }
 }
