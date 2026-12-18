@@ -8,7 +8,9 @@ import com.agenthub.memory.domain.service.MemoryModelClient;
 import com.agenthub.obs.domain.ObsTraceHolder;
 import com.agenthub.runtime.domain.model.RunSession;
 import com.agenthub.runtime.domain.model.TitleSource;
+import com.agenthub.runtime.domain.model.TrialTurn;
 import com.agenthub.runtime.domain.repository.RunSessionRepository;
+import com.agenthub.runtime.domain.service.CauseDigest;
 import com.agenthub.runtime.domain.service.PromptInjectionHolder;
 import com.agenthub.runtime.domain.service.SessionTitleTexts;
 import com.agenthub.runtime.infra.agentscope.TrialProperties;
@@ -25,8 +27,10 @@ import java.util.concurrent.ThreadPoolExecutor;
 /**
  * 首轮对话结束后异步生成会话标题。所属域：runtime。
  *
- * <p>职责：拿一轮的问答正文，让 SUMMARY 槽模型概括成不超过 {@value SessionTitleTexts#TITLE_LIMIT}
+ * <p>职责：一轮成功收口后，由 {@link #maybeGenerateTitle} 判断要不要交标题任务；
+ * 交了再拿问答正文，让 SUMMARY 槽模型概括成不超过 {@value SessionTitleTexts#TITLE_LIMIT}
  * 个汉字的短标题，写回 {@code agent_run_session.session_title}，来源标为 AUTO。
+ * 收口处不写标题，也不用首问截断占位。
  *
  * <p>关键约束：
  * <ol>
@@ -87,6 +91,53 @@ public class SessionTitleGeneratorAppService {
         this.models = models;
         this.sessions = sessions;
         this.properties = properties;
+    }
+
+    /**
+     * 一轮成功收口后判断要不要提交异步标题。
+     *
+     * <p>为什么只在 message_count == 1 时触发：标题概括的是会话主题，首轮就定了；
+     * 后续轮次再调模型纯属浪费 token。批准计划那条路径的 advance=false、轮次仍是 1，
+     * 因此首轮「计划待批准 → 批准执行完」也能补上标题。调用方必须先落完轮次再进来，
+     * 这里读到的才是累加后的轮次。
+     *
+     * <p>为什么这里不判标题是否已存在：判定要在异步线程读最新库值才准，
+     * 由 {@link #asyncGenerateTitle} 自己做；这里只做「是否首轮、有没有助手正文」这一层过滤。
+     *
+     * <p>工作台虚拟根会话 {@code agentId} 常为空：优先把本轮粘性专家传给生成器解析 SUMMARY 槽；
+     * 仍为空时生成器走平台 SUMMARY / CHAT 降级，不得因此整段跳过。
+     * 本方法不写 {@code session_title}，也不把首问截断当成标题。
+     *
+     * <p>提交必须走传入的 {@code generator}。在本类里直接调 {@code this.asyncGenerateTitle}
+     * 会绕过 Spring 异步代理，标题任务会堵在收口线程上。
+     *
+     * @param generator 真正提交异步任务的实例；收口方传入当前服务，判断逻辑不依赖它的字段
+     * @param session   本轮会话（轮次已累加）
+     * @param userText  用户这一轮原文
+     * @param turn      本轮结果；助手正文为空（待批准）时不触发
+     */
+    public static void maybeGenerateTitle(SessionTitleGeneratorAppService generator, RunSession session,
+                                           String userText, TrialTurn turn) {
+        if (turn == null || turn.isAssistantSuppressed()) {
+            return;
+        }
+        String answer = turn.getAssistantText();
+        if (answer == null || answer.isBlank()) {
+            return;
+        }
+        int count = session.getMessageCount() == null ? 0 : session.getMessageCount();
+        if (count != 1) {
+            return;
+        }
+        // 绑根会话用 agentId；工作台虚拟根用本轮粘性专家；都空则交给异步生成走平台槽
+        Long modelAgentId = session.getAgentId() != null ? session.getAgentId() : session.getStickyAgentId();
+        try {
+            generator.asyncGenerateTitle(session.getId(), modelAgentId, userText, answer);
+        } catch (RuntimeException ex) {
+            // 线程池拒绝等提交期异常：标题可以没有，本轮响应必须正常返回
+            log.warn("提交会话标题生成任务失败 sessionId={} type={} cause={}",
+                    session.getId(), ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
+        }
     }
 
     /**

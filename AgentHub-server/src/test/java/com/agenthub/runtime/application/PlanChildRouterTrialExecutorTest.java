@@ -7,6 +7,7 @@ import com.agenthub.agent.domain.model.AgentStatus;
 import com.agenthub.agent.domain.repository.AgentDefRepository;
 import com.agenthub.agent.domain.repository.AgentRouteRepository;
 import com.agenthub.runtime.application.prompt.SystemPromptAssembler;
+import com.agenthub.runtime.application.router.RoutedTurn;
 import com.agenthub.runtime.domain.model.EffectiveLimits;
 import com.agenthub.runtime.domain.model.PendingPlan;
 import com.agenthub.runtime.domain.model.PlanState;
@@ -115,7 +116,7 @@ class PlanChildRouterTrialExecutorTest {
                 .thenReturn(executed("计划结论"));
         when(react.execute(any(), anyString(), anyLong(), anyLong(), any())).thenReturn(turn("ReAct 结论"));
 
-        RouterTrialExecutor.RoutedTurn routed = executor.execute(parent, "帮我分析", 7L, 41L);
+        RoutedTurn routed = executor.execute(parent, "帮我分析", 7L, 41L);
 
         // 子 P&E 走规划 + 复用执行器，且 openRoot=false（PLAN/步骤挂在子 AGENT 下，不出现假并行）
         verify(planRunner, times(1)).plan(any(), anyString(), anyString(), anyLong(), anyLong(), any());
@@ -142,7 +143,7 @@ class PlanChildRouterTrialExecutorTest {
         when(planRunner.execute(any(), any(PendingPlan.class), any(), eq(false)))
                 .thenReturn(executed("批准后的结论"));
 
-        FutureTask<RouterTrialExecutor.RoutedTurn> run = startAsync(parent, "帮我分析", 42L);
+        FutureTask<RoutedTurn> run = startAsync(parent, "帮我分析", 42L);
         ChildPlanApprovalRegistry.PendingChildPlan waiting = awaitPending(42L);
         // 冒泡载荷必须带 route_key + 中文子名，前端据此定位批的是哪个子
         assertEquals("plan", waiting.routeKey());
@@ -167,7 +168,7 @@ class PlanChildRouterTrialExecutorTest {
                 .thenReturn(planned(PlanState.PENDING, "plan-reject"));
         when(react.execute(any(), anyString(), anyLong(), anyLong(), any())).thenReturn(turn("ReAct 结论"));
 
-        FutureTask<RouterTrialExecutor.RoutedTurn> run = startAsync(parent, "帮我分析", 43L);
+        FutureTask<RoutedTurn> run = startAsync(parent, "帮我分析", 43L);
         awaitPending(43L);
         assertTrue(childApprovals.reject(43L, "plan"));
 
@@ -195,8 +196,8 @@ class PlanChildRouterTrialExecutorTest {
     }
 
     /** 起线程跑根执行，主线程好去模拟「另一个 HTTP 请求」批准。 */
-    private FutureTask<RouterTrialExecutor.RoutedTurn> startAsync(AgentDef parent, String userText, long sessionId) {
-        FutureTask<RouterTrialExecutor.RoutedTurn> task =
+    private FutureTask<RoutedTurn> startAsync(AgentDef parent, String userText, long sessionId) {
+        FutureTask<RoutedTurn> task =
                 new FutureTask<>(() -> executor.execute(parent, userText, 7L, sessionId));
         Thread worker = new Thread(task, "plan-child-test-" + sessionId);
         worker.setDaemon(true);
@@ -205,7 +206,7 @@ class PlanChildRouterTrialExecutorTest {
     }
 
     /** 等根执行收口；超时说明批准没把等待中的子唤醒。 */
-    private RouterTrialExecutor.RoutedTurn awaitResult(FutureTask<RouterTrialExecutor.RoutedTurn> task)
+    private RoutedTurn awaitResult(FutureTask<RoutedTurn> task)
             throws Exception {
         try {
             return task.get(3, TimeUnit.SECONDS);

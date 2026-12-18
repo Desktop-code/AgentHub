@@ -16,12 +16,16 @@ public final class MaWaitStopTexts {
     /** 单次判定输入上限：用户原话通常很短，超长截断避免拖慢判定。 */
     private static final int INPUT_MAX_CHARS = 600;
 
-    /** 模型输出里的 decision 字段。 */
+    /** 模型输出里的 decision 字段。契约值可以带下划线。 */
     private static final Pattern DECISION = Pattern.compile(
-            "\"decision\"\\s*:\\s*\"([A-Za-z]+)\"", Pattern.CASE_INSENSITIVE);
+            "\"decision\"\\s*:\\s*\"([A-Za-z_]+)\"", Pattern.CASE_INSENSITIVE);
 
-    /** 回答内容判定里表示「只是承诺稍后给内容」的标记。 */
+    /** 回答内容判定：用户明确承诺自己在下一条消息里提供材料。 */
     private static final String NEXT_MESSAGE = "NEXT_MESSAGE";
+    /** 回答内容判定：只选定交付方式，材料不在这次选择里，也不是下一条自己来贴。 */
+    private static final String ROUND = "ROUND";
+    /** 回答内容判定：这次选择本身就是材料或可执行的决定。 */
+    private static final String CONTENT = "CONTENT";
 
     private MaWaitStopTexts() {
     }
@@ -85,23 +89,43 @@ public final class MaWaitStopTexts {
     }
 
     /**
+     * 回答内容判定的三种结论。所属域：runtime。
+     *
+     * <p>平台只读这个枚举，不按选项文案做词语匹配。
+     */
+    public enum AnswerArrival {
+        /** 这次选择本身就是材料，或已经是可执行的决定 */
+        CONTENT,
+        /** 用户明确承诺自己在下一条消息里把材料交上来 */
+        NEXT_MESSAGE,
+        /** 只选定交付方式：材料不在这次选择里，也不是承诺下一条自己来贴 */
+        ROUND,
+        /** 没有给出契约结论（空输出、失败、被拦下） */
+        UNDECIDED
+    }
+
+    /**
      * 回答内容判定的系统提示。
      *
-     * <p>只回答一件事：用户这次选择本身有没有带来当前问题所需的内容。
-     * 不能按「稍后 / 下一条」这类字样机械判定，也不能把真正的选择（方案 A、通过、金额等）
-     * 误判成「还没给」；正文是机器 JSON，平台直接读，不流进对话。
+     * <p>只回答一件事：这次选择是材料本身、用户承诺下一条自己提供，还是只选定了交付方式。
+     * 不能按「稍后 / 下一条」这类字样机械判定，也不能把真正的选择（方案、通过、数量等）
+     * 误判成「还没给」。只选定交付方式不是用户承诺自己下一条来贴。
+     * 正文是机器 JSON，平台直接读，不流进对话。
      *
      * @return 判定系统提示；只输出 JSON 契约
      */
     public static String answerReadySystemPrompt() {
         return """
-                你是平台内部的「回答内容判定器」。只做一件事：判断用户这次选择是否已经带来当前问题所需的内容。
-                输出且只输出 JSON：{"decision":"CONTENT"} 或 {"decision":"NEXT_MESSAGE"}。
+                你是平台内部的「回答内容判定器」。只做一件事：判断用户这次选择属于下面哪一种。
+                输出且只输出 JSON：{"decision":"CONTENT"} 或 {"decision":"NEXT_MESSAGE"} 或 {"decision":"ROUND"}。
                 判定口径：
-                - NEXT_MESSAGE：这次选择只是说明稍后提供、下一条消息再发、先准备一下、等等再给，本身没有带来问题所需的材料、数据、文本、文件或决定。
-                - CONTENT：这次选择本身已经包含回答问题所需的信息，或已经明确作出了可执行的选择（例如选定方案、确认通过、给出数量 / 范围 / 风格 / 改动）。
-                - 不要因为选项里出现「稍后 / 下一条 / 还没」等字样就机械判成 NEXT_MESSAGE；要看它是否已经带来所问的内容。
-                - 不要因为选项很短就判成 NEXT_MESSAGE；短选项也可能是完整决定。
+                - NEXT_MESSAGE：用户明确承诺材料由自己在下一条消息里提供。只说明稍后提供、下一条消息再发、先准备一下再交给你，都算 NEXT_MESSAGE。
+                - ROUND：这次选择只选定了交付渠道、方式或时机。所要的材料不在这次选择里，而且用户没有承诺自己下一条把材料交上来。
+                - CONTENT：这次选择本身就是对当前问题的回答：已经包含所要的材料，或已经作出可直接执行的决定（选定方案、确认通过或否决、给出数量 / 范围 / 风格 / 改动）。
+                - 只选定怎么交付、何时交付，不是 CONTENT，也不是 NEXT_MESSAGE。
+                - 用户明确说下一条自己提供材料，不是 ROUND。
+                - 不要因为选项里出现「稍后 / 下一条 / 还没」等字样就机械判成 NEXT_MESSAGE；要看用户是不是在承诺自己接下来交材料。
+                - 不要因为选项很短就判成 NEXT_MESSAGE 或 ROUND；短选项也可能是完整决定。
                 不要解释，不要写交接句，不要规划下一步，不要改成员名单。
                 """;
     }
@@ -119,24 +143,81 @@ public final class MaWaitStopTexts {
     }
 
     /**
-     * 解析回答内容判定结果。
+     * 模型原文里有没有给出契约里的两种结论之一。
      *
-     * <p>只有明确判成 {@code NEXT_MESSAGE} 才算「等用户下一条」；缺失 / 异常 / 其它输出
-     * 一律按已带来内容处理，保持原有续跑口径。
+     * <p>没给出时不能当成 {@code CONTENT} 或 {@code ROUND}。调用方对空输出按未判定处理，
+     * 不能因为输出是空的、被拦下或不成 JSON 就立刻续跑，也不能当成只选定了交付方式。
      *
      * @param reply 模型原文；可空
-     * @return true 表示这次选择只是承诺稍后给内容
+     * @return true 表示能读出 CONTENT、NEXT_MESSAGE 或 ROUND
      */
-    public static boolean awaitsNextMessage(String reply) {
+    public static boolean hasAnswerReadyDecision(String reply) {
+        return arrivalOf(reply) != AnswerArrival.UNDECIDED;
+    }
+
+    /**
+     * 读出回答内容判定的契约结论。
+     *
+     * <p>只认 decision 字段里的三个标记。读不出契约时是 {@link AnswerArrival#UNDECIDED}，
+     * 不能理解成内容已经到了，也不能理解成只选定了交付方式。
+     *
+     * @param reply 模型原文；可空
+     * @return 三种结论之一；没有契约时为未判定
+     */
+    public static AnswerArrival arrivalOf(String reply) {
         String text = reply == null ? "" : reply.trim();
         if (text.isEmpty()) {
-            return false;
+            return AnswerArrival.UNDECIDED;
         }
         Matcher matcher = DECISION.matcher(text);
         if (matcher.find()) {
-            return NEXT_MESSAGE.equalsIgnoreCase(matcher.group(1).trim());
+            return arrivalToken(matcher.group(1));
         }
-        return text.toUpperCase(Locale.ROOT).contains(NEXT_MESSAGE);
+        String upper = text.toUpperCase(Locale.ROOT);
+        if (upper.contains(NEXT_MESSAGE)) {
+            return AnswerArrival.NEXT_MESSAGE;
+        }
+        if (upper.contains(ROUND)) {
+            return AnswerArrival.ROUND;
+        }
+        if (upper.contains(CONTENT)) {
+            return AnswerArrival.CONTENT;
+        }
+        return AnswerArrival.UNDECIDED;
+    }
+
+    /**
+     * 解析回答内容判定结果。
+     *
+     * <p>只有明确判成 {@code NEXT_MESSAGE} 才返回 true。{@code ROUND} 不是等待用户下一条，
+     * 读不出契约时也返回 false；调用方必须先用 {@link #hasAnswerReadyDecision}
+     * 排除空输出，不能把 false 理解成内容已经到了。
+     *
+     * @param reply 模型原文；可空
+     * @return true 表示用户明确承诺自己在下一条消息里提供材料
+     */
+    public static boolean awaitsNextMessage(String reply) {
+        return arrivalOf(reply) == AnswerArrival.NEXT_MESSAGE;
+    }
+
+    /**
+     * @param token decision 字段的原文
+     * @return 对应结论；认不出时为未判定
+     */
+    private static AnswerArrival arrivalToken(String token) {
+        if (token == null) {
+            return AnswerArrival.UNDECIDED;
+        }
+        if (NEXT_MESSAGE.equalsIgnoreCase(token.trim())) {
+            return AnswerArrival.NEXT_MESSAGE;
+        }
+        if (ROUND.equalsIgnoreCase(token.trim())) {
+            return AnswerArrival.ROUND;
+        }
+        if (CONTENT.equalsIgnoreCase(token.trim())) {
+            return AnswerArrival.CONTENT;
+        }
+        return AnswerArrival.UNDECIDED;
     }
 
     /**

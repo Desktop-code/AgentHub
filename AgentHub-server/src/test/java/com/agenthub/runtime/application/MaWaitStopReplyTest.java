@@ -28,6 +28,8 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.nullable;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
@@ -106,18 +108,78 @@ class MaWaitStopReplyTest {
         assertTrue(written.stream().noneMatch(item -> EventType.ERROR.code().equals(item.getEventType())));
     }
 
-    /** 点所列选项：一律按现有逻辑继续，不当作停止。 */
+    /** 点所列选项且判定认为内容已经在这次选择里：按答复继续，不当作停止。 */
     @Test
     void listedOptionClickKeepsExistingFlow() {
         MaPauseSnapshot state = state();
         state.setChoice(AgentChoice.of("用哪种语言实现？",
                 List.of(new AgentChoice.Option("ts", "TypeScript 实现"),
                         new AgentChoice.Option("py", "Python 实现"))));
+        when(judge.arrival(nullable(AgentDef.class), nullable(MaRunSpec.class), anyLong(), anyLong(),
+                nullable(String.class), anyList(), anyString()))
+                .thenReturn(com.agenthub.runtime.application.router.MaWaitStopTexts.AnswerArrival.CONTENT);
 
         assertEquals(MaReplyResumer.ReplyIntent.ANSWER, resumer.replyIntent(session, state, "ts", ""));
         // 回传文案（前端自填同文案）同样视为点选
         assertEquals(MaReplyResumer.ReplyIntent.ANSWER,
                 resumer.replyIntent(session, state, "", "Python 实现"));
+    }
+
+    /** 用户明确承诺下一条自己给：停住等那条消息，不把选项文案当成已经送到。 */
+    @Test
+    void listedOptionWaitsWhenUserPromisesTheNextMessage() {
+        MaPauseSnapshot state = state();
+        state.setChoice(AgentChoice.of("材料怎么给我？",
+                List.of(new AgentChoice.Option("later", "下一条再给"),
+                        new AgentChoice.Option("channel", "选一种交付方式"))));
+        when(judge.arrival(nullable(AgentDef.class), nullable(MaRunSpec.class), anyLong(), anyLong(),
+                nullable(String.class), anyList(), anyString()))
+                .thenReturn(com.agenthub.runtime.application.router.MaWaitStopTexts.AnswerArrival.NEXT_MESSAGE);
+
+        assertEquals(MaReplyResumer.ReplyIntent.WAIT, resumer.replyIntent(session, state, "later", ""));
+    }
+
+    /** 只选定交付方式：不暂停等用户贴正文，也不把这次选择当成内容已经送到。 */
+    @Test
+    void listedOptionUsesRoundWhenOnlyTheDeliveryMethodWasChosen() {
+        MaPauseSnapshot state = state();
+        state.setChoice(AgentChoice.of("材料怎么给我？",
+                List.of(new AgentChoice.Option("later", "下一条再给"),
+                        new AgentChoice.Option("channel", "选一种交付方式"))));
+        when(judge.arrival(nullable(AgentDef.class), nullable(MaRunSpec.class), anyLong(), anyLong(),
+                nullable(String.class), anyList(), anyString()))
+                .thenReturn(com.agenthub.runtime.application.router.MaWaitStopTexts.AnswerArrival.ROUND);
+
+        assertEquals(MaReplyResumer.ReplyIntent.ROUND, resumer.replyIntent(session, state, "channel", ""));
+    }
+
+    /** 内容到达判定抛错：不能降级成已带来内容，必须停住等下一条。 */
+    @Test
+    void listedOptionWaitsWhenContentJudgeFails() {
+        MaPauseSnapshot state = state();
+        // 少于两个选项会被整份作废，这里必须给足，才能走到内容到达判定
+        state.setChoice(AgentChoice.of("材料怎么给我？",
+                List.of(new AgentChoice.Option("later", "下一条再给"),
+                        new AgentChoice.Option("now", "这次就带上"))));
+        when(judge.arrival(nullable(AgentDef.class), nullable(MaRunSpec.class), anyLong(), anyLong(),
+                nullable(String.class), anyList(), anyString()))
+                .thenThrow(new IllegalStateException("系统提示词未带平台前缀"));
+
+        assertEquals(MaReplyResumer.ReplyIntent.WAIT, resumer.replyIntent(session, state, "later", ""));
+    }
+
+    /** 平台自建的重检选项不走内容到达判定，结构化回修仍按原逻辑继续。 */
+    @Test
+    void platformRetryStillAnswersWithoutContentJudge() {
+        MaPauseSnapshot state = state();
+        state.setChoice(AgentChoice.of("检查还缺未满足条件，怎么办？",
+                List.of(new AgentChoice.Option(GateReworkPolicy.OPTION_RETRY, "让检查重新检查"),
+                        new AgentChoice.Option(GateReworkPolicy.OPTION_HOLD, "先停在这里"))));
+
+        assertEquals(MaReplyResumer.ReplyIntent.ANSWER,
+                resumer.replyIntent(session, state, GateReworkPolicy.OPTION_RETRY, ""));
+        verify(judge, never()).arrival(nullable(AgentDef.class), nullable(MaRunSpec.class), anyLong(),
+                anyLong(), nullable(String.class), anyList(), anyString());
     }
 
     /** 原有「先停在这里」仍走 hold 收口，不升级成「用户自己打字停止」。 */

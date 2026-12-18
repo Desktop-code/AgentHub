@@ -15,8 +15,11 @@ import com.agenthub.runtime.application.router.Candidate;
 import com.agenthub.runtime.application.router.Candidates;
 import com.agenthub.runtime.application.router.CompeteTopology;
 import com.agenthub.runtime.application.router.CriticLoopTopology;
+import com.agenthub.runtime.application.router.DeliveryFollowUp;
 import com.agenthub.runtime.application.router.FixedTopology;
 import com.agenthub.runtime.application.router.GateReworkPolicy;
+import com.agenthub.runtime.application.router.RouteSegment;
+import com.agenthub.runtime.application.router.RoutedTurn;
 import com.agenthub.runtime.application.router.RouterCandidateLoader;
 import com.agenthub.runtime.application.router.RouterJudge;
 import com.agenthub.runtime.application.router.RouterJudgePromptFactory;
@@ -784,12 +787,62 @@ public class RouterTrialExecutor {
              * 续跑与首跑同一套补人：再次抛闸门回修到顶 / 主及时纠错到顶时，先出补人确认卡再停等，
              * 不把到顶询问直接交给用户。触发标记只从本次抛出的停等异常取（它不落等待行）。
              */
+            boolean roundDeliveryInput = false;
+            boolean skipRun = false;
             try {
-                outcomes = children.runFixedSequence(parent, state.getModelUser(),
+                /*
+                 * 只选定交付方式：不把问句和选项拼回去。询问型成员仍走上面的交接，这里不改。
+                 * 已确认补人的续跑有自己的名单，也不在这里改派工。
+                 */
+                if (state.isUseRoundDelivery() && !handOffToNext && confirmed.isEmpty()) {
+                    DeliveryFollowUp.ResumePlan follow = DeliveryFollowUp.plan(
+                            state, gatePolicy, roundPlan, byKey, intents, stepSources);
+                    switch (follow.kind()) {
+                        case REWORK -> {
+                            if (roundPlan == null) {
+                                throw new TrialFailure("检查不通过，但本轮没有可回修的计划");
+                            }
+                            SchemeRoundPlanTracker.ReworkTicket ticket = roundPlan.beginRework(follow.gateKey());
+                            if (ticket == null) {
+                                throw new TrialFailure(follow.note().isBlank()
+                                        ? "检查不通过，但计划里没有可交回的交付者" : follow.note());
+                            }
+                            intents = new ArrayList<>(follow.intents());
+                            stepSources = new ArrayList<>(follow.sources());
+                            firstModelText = null;
+                            resumePassFirst = false;
+                            log.info("只选定交付方式后交回修复 sessionId={} gate={} round={}",
+                                    sessionId, follow.gateKey(), ticket.round());
+                        }
+                        case CONTINUE -> {
+                            firstModelText = follow.modelText();
+                            roundDeliveryInput = true;
+                            log.info("只选定交付方式后按本轮交付继续检查 sessionId={} gate={}",
+                                    sessionId, follow.gateKey());
+                        }
+                        case SKIP_GATE -> {
+                            intents = new ArrayList<>(follow.intents());
+                            stepSources = new ArrayList<>(follow.sources());
+                            firstModelText = null;
+                            resumePassFirst = false;
+                            log.info("只选定交付方式时检查已通过，不再重跑 sessionId={}", sessionId);
+                        }
+                        case FINISH -> skipRun = true;
+                        case PAUSE, CONCLUDE -> {
+                            DeliveryFollowUp.applyGatePause(state, follow);
+                            throw new MaPauseSignal(state);
+                        }
+                        case ERROR -> throw new TrialFailure(follow.note().isBlank()
+                                ? "检查不通过，但无法交回" : follow.note());
+                        default -> {
+                        }
+                    }
+                }
+                outcomes = skipRun ? List.of() : children.runFixedSequence(parent, state.getModelUser(),
                         state.getUserText(), userId, sessionId, deadlineNanos, progress, trace,
                         ChildRunner.childAgentParent(trace, route.id()), intents, runtime,
                         resumeScope, prior, firstModelText, true, gatePolicy, spec,
-                        stepSources, resumePassFirst);
+                        stepSources, resumePassFirst, roundDeliveryInput);
             } catch (MaPauseSignal pause) {
                 if (roundPlan != null) {
                     // 提议成立时这里不返回：确认卡已推出去并按停等上抛，由外层停等落库
@@ -1732,245 +1785,5 @@ public class RouterTrialExecutor {
             return RouterObs.maRootName(spec);
         }
         return parent == null ? null : parent.getName();
-    }
-
-    /**
-     * 判路由内部结果。所属域：runtime。
-     *
-     * <p>public 是因为产出方 {@code runtime.application.router.RouterJudge} 与消费方
-     * {@code RouterParallelTopology} 都在 router 包；字段与兼容构造保持拆前语义，
-     * 本刀不搬 DTO，仍随执行器一起演进。
-     *
-     * @param intents    命中的意图（至少 1 项）
-     * @param manual     true 表示本轮由用户手动换线直接命中，跳过了判路由
-     * @param forceMissed true 表示手动换线的目标已失效，本轮回落正常判路由
-     */
-    public record RoutedChoice(List<RoutedIntent> intents, boolean manual, boolean forceMissed,
-                               boolean multiQuestion) {
-
-        /**
-         * 兼容构造：单问选择（点名 / 关键字 / 覆盖 / 模型 / 兜底）都不带「多问拆分」标记。
-         *
-         * @param intents    命中意图
-         * @param manual     是否手动换线
-         * @param forceMissed 强制目标是否失效
-         */
-        private RoutedChoice(List<RoutedIntent> intents, boolean manual, boolean forceMissed) {
-            this(intents, manual, forceMissed, false);
-        }
-    }
-
-    /**
-     * 一轮编排的执行结果。所属域：runtime。
-     *
-     * @param summary      路由说明（时间线首行）
-     * @param decisionBlock 多意图决策块（人话：「已判定 N 个意图，按序分给…」）；单意图为空。
-     *                      机器可读的 route_key JSON 只进 ROUTE span attrs，不在这里
-     * @param segments     每个子的分段
-     * @param notices      SYSTEM 说明
-     * @param turn         终答
-     * @param sticky       线路粘性回写指令；null 表示不改（固定模板 / 评审环 / 竞争选优）
-     * @param judgeReasoning 判路由模型这一轮的推理（入口块 / 方案分流块的思考）；落库后刷新仍可见
-     * @param conclusionName 真汇总记录名（方案名）；没有真汇总时为 null
-     * @param conclusionReasoning 汇总模型的推理；只在该步真的开始时才非空
-     */
-    public record RoutedTurn(String summary, String decisionBlock, List<RouteSegment> segments,
-                             List<String> notices, TrialTurn turn, RouteSticky sticky,
-                             String judgeReasoning, String conclusionName, String conclusionReasoning,
-                             ParticipantView gateway) {
-
-        /**
-         * 兼容构造：多数模板分支不判路由、也没有真汇总。
-         *
-         * @param summary       路由说明
-         * @param decisionBlock 多意图决策块
-         * @param segments      分段
-         * @param notices       说明
-         * @param turn          终答
-         * @param sticky        线路回写指令
-         */
-        public RoutedTurn(String summary, String decisionBlock, List<RouteSegment> segments,
-                          List<String> notices, TrialTurn turn, RouteSticky sticky) {
-            this(summary, decisionBlock, segments, notices, turn, sticky, null, null, null, null);
-        }
-
-        /**
-         * 挂上本轮判定与汇总的推理（只用于落库，不改路由结果）。
-         *
-         * @param judge      判路由推理；可空
-         * @param name       汇总记录名；可空
-         * @param conclusion 汇总推理；可空
-         * @return 补齐推理后的结果
-         */
-        public RoutedTurn withNotes(String judge, String name, String conclusion) {
-            return new RoutedTurn(summary, decisionBlock, segments, notices, turn, sticky,
-                    judge == null || judge.isBlank() ? null : judge,
-                    name == null || name.isBlank() ? null : name,
-                    conclusion == null || conclusion.isBlank() ? null : conclusion,
-                    gateway);
-        }
-
-        /**
-         * 挂上入口身份。嵌套方案没有入口 begin，传 null 时保持原值。
-         *
-         * @param who 入口参与者；可空
-         * @return 带入口身份的结果
-         */
-        public RoutedTurn withGateway(ParticipantView who) {
-            if (who == null) {
-                return this;
-            }
-            return new RoutedTurn(summary, decisionBlock, segments, notices, turn, sticky,
-                    judgeReasoning, conclusionName, conclusionReasoning, who);
-        }
-    }
-
-    /**
-     * 思考落库用的一个子 Agent 段。
-     *
-     * @param routeLine 「路由到 {名}（key），依据：…」
-     * @param turn      该子执行结果；失败时可空
-     * @param error     失败摘要；成功为 null
-     * @param children  目标方案内部的下一层跳（「方案 → 各子专家」逐块展示用）；其余为空表
-     * @param reasoning 该段自己的判定推理（只有方案分流会有：方案在分给子专家前想的那一段）
-     * @param workflow  工作流目标的执行卡片终态（只有 WORKFLOW 目标会非空）；落库后刷新仍能看卡片
-     * @param conclusionName      目标方案自己的汇总结论名；没有真汇总时为 null
-     * @param conclusionReasoning 目标方案汇总模型的推理；随「方案结论：X」一起落库
-     * @param participant         开跑时的身份；与 SSE begin 同一份。没开跑（跳过 / 说明行）为 null
-     * @param mainNote            主及时纠错的短交接 + 判定思考；写在本段之后、下一位 begin 之前
-     */
-    public record RouteSegment(String routeLine, TrialTurn turn, String error, List<NestedRoute> children,
-                               String reasoning, WorkflowRunView workflow, String conclusionName,
-                               String conclusionReasoning, ParticipantView participant, MaMainNote mainNote) {
-
-        /**
-         * 兼容构造：普通子 Agent / 工作流目标没有下一层可展开，也没有自己的判定推理。
-         *
-         * @param routeLine 「路由到 {名}（key），依据：…」
-         * @param turn      该子执行结果；失败时可空
-         * @param error     失败摘要；成功为 null
-         */
-        public RouteSegment(String routeLine, TrialTurn turn, String error) {
-            this(routeLine, turn, error, List.of(), null, null, null, null, null, null);
-        }
-
-        /**
-         * 兼容构造：有下一层但没有自己的判定推理。
-         *
-         * @param routeLine 「路由到 {名}（key），依据：…」
-         * @param turn      该子执行结果；失败时可空
-         * @param error     失败摘要；成功为 null
-         * @param children  下一层跳
-         */
-        public RouteSegment(String routeLine, TrialTurn turn, String error, List<NestedRoute> children) {
-            this(routeLine, turn, error, children, null, null, null, null, null, null);
-        }
-
-        /**
-         * 兼容构造：有判定推理、没有工作流卡片（方案分流走这条）。
-         *
-         * @param routeLine 路由行
-         * @param turn      子执行结果
-         * @param error     失败摘要
-         * @param children  下一层跳
-         * @param reasoning 本段判定推理
-         */
-        public RouteSegment(String routeLine, TrialTurn turn, String error, List<NestedRoute> children,
-                            String reasoning) {
-            this(routeLine, turn, error, children, reasoning, null, null, null, null, null);
-        }
-
-        /**
-         * 兼容构造：有工作流卡片、没有目标方案汇总结论（工作流段与既有调用点走这条）。
-         *
-         * @param routeLine 路由行
-         * @param turn      子执行结果
-         * @param error     失败摘要
-         * @param children  下一层跳
-         * @param reasoning 本段判定推理
-         * @param workflow  卡片终态
-         */
-        public RouteSegment(String routeLine, TrialTurn turn, String error, List<NestedRoute> children,
-                            String reasoning, WorkflowRunView workflow) {
-            this(routeLine, turn, error, children, reasoning, workflow, null, null, null, null);
-        }
-
-        /**
-         * 兼容构造：结论名已有、身份稍后用 {@link #withParticipant} 补。
-         *
-         * @param conclusionName      汇总结论名
-         * @param conclusionReasoning 汇总推理
-         */
-        public RouteSegment(String routeLine, TrialTurn turn, String error, List<NestedRoute> children,
-                            String reasoning, WorkflowRunView workflow, String conclusionName,
-                            String conclusionReasoning) {
-            this(routeLine, turn, error, children, reasoning, workflow, conclusionName, conclusionReasoning,
-                    null, null);
-        }
-
-        /**
-         * 兼容构造：身份已有、没有主及时纠错交接（停等补写 / 旧调用点走这条）。
-         *
-         * @param routeLine           路由行
-         * @param turn                子执行结果
-         * @param error               失败摘要
-         * @param children            下一层跳
-         * @param reasoning           本段判定推理
-         * @param workflow            卡片终态
-         * @param conclusionName      汇总结论名
-         * @param conclusionReasoning 汇总推理
-         * @param participant         开跑时的身份
-         */
-        public RouteSegment(String routeLine, TrialTurn turn, String error, List<NestedRoute> children,
-                            String reasoning, WorkflowRunView workflow, String conclusionName,
-                            String conclusionReasoning, ParticipantView participant) {
-            this(routeLine, turn, error, children, reasoning, workflow, conclusionName, conclusionReasoning,
-                    participant, null);
-        }
-
-        /**
-         * 挂上工作流卡片终态（不改其它字段）。
-         *
-         * @param view 卡片终态；null 时原样返回
-         * @return 带卡片的段
-         */
-        public RouteSegment withWorkflow(WorkflowRunView view) {
-            return view == null ? this
-                    : new RouteSegment(routeLine, turn, error, children, reasoning, view,
-                            conclusionName, conclusionReasoning, participant, mainNote);
-        }
-
-        /**
-         * 挂上开跑时的身份（不改其它字段）。
-         *
-         * @param who 参与者身份；null 时原样返回
-         * @return 带身份的段
-         */
-        public RouteSegment withParticipant(ParticipantView who) {
-            return who == null ? this
-                    : new RouteSegment(routeLine, turn, error, children, reasoning, workflow,
-                            conclusionName, conclusionReasoning, who, mainNote);
-        }
-
-        /**
-         * 挂上主及时纠错的短交接与判定思考（不改其它字段）。
-         *
-         * @param note 短交接记录；null 时原样返回
-         * @return 带 note 的段
-         */
-        public RouteSegment withMainNote(MaMainNote note) {
-            return note == null ? this
-                    : new RouteSegment(routeLine, turn, error, children, reasoning, workflow,
-                            conclusionName, conclusionReasoning, participant, note);
-        }
-
-        /** 下一层跳防御性归一：null → 空表，写时间线时不必逐处判空。 */
-        public RouteSegment {
-            children = children == null ? List.of() : List.copyOf(children);
-            reasoning = reasoning == null || reasoning.isBlank() ? null : reasoning;
-            conclusionName = conclusionName == null || conclusionName.isBlank() ? null : conclusionName;
-            conclusionReasoning =
-                    conclusionReasoning == null || conclusionReasoning.isBlank() ? null : conclusionReasoning;
-        }
     }
 }

@@ -7,6 +7,7 @@ import com.agenthub.agent.domain.model.AgentStatus;
 import com.agenthub.agent.domain.repository.AgentDefRepository;
 import com.agenthub.agent.domain.repository.AgentRouteRepository;
 import com.agenthub.runtime.application.prompt.SystemPromptAssembler;
+import com.agenthub.runtime.application.router.RoutedTurn;
 import com.agenthub.runtime.domain.model.EffectiveLimits;
 import com.agenthub.runtime.domain.model.TrialPlan;
 import com.agenthub.runtime.domain.model.TrialTurn;
@@ -114,7 +115,7 @@ class CompeteRouterTrialExecutorTest {
         when(react.judge(any(), anyString(), anyString(), any()))
                 .thenReturn("{\"winner\":\"b\",\"reason\":\"覆盖更完整\"}");
 
-        RouterTrialExecutor.RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 31L);
+        RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 31L);
 
         verify(react, times(1)).judge(any(), any(), any(), any());
         // 同题：两次子执行都送用户原问全文
@@ -142,7 +143,7 @@ class CompeteRouterTrialExecutorTest {
             return turn(plan.getAgentId() == 10L ? "答A" : "答B");
         });
 
-        RouterTrialExecutor.RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 32L);
+        RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 32L);
 
         verify(react, never()).judge(any(), any(), any(), any());
         assertEquals("答A", routed.turn().getAssistantText());
@@ -163,7 +164,7 @@ class CompeteRouterTrialExecutorTest {
         when(react.judge(any(), anyString(), anyString(), any()))
                 .thenThrow(new RuntimeException("评选模型炸了"));
 
-        RouterTrialExecutor.RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 33L);
+        RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 33L);
 
         assertEquals("答A", routed.turn().getAssistantText());
         assertTrue(routed.notices().stream().anyMatch(note -> note.contains("评选模型调用异常")),
@@ -208,7 +209,7 @@ class CompeteRouterTrialExecutorTest {
         when(react.judge(any(), anyString(), anyString(), any()))
                 .thenReturn("{\"winner\":\"a\",\"reason\":\"唯一成功\"}");
 
-        RouterTrialExecutor.RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 35L);
+        RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 35L);
 
         assertEquals("答A", routed.turn().getAssistantText());
         assertTrue(routed.segments().stream().anyMatch(segment -> segment.error() != null),

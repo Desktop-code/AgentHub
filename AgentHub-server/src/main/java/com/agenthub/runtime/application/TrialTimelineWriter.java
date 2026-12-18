@@ -3,6 +3,8 @@ package com.agenthub.runtime.application;
 import com.agenthub.runtime.application.router.MaMainCorrection;
 import com.agenthub.runtime.application.router.NestedRoute;
 import com.agenthub.runtime.application.router.RoundPlanClosing;
+import com.agenthub.runtime.application.router.RouteSegment;
+import com.agenthub.runtime.application.router.RoutedTurn;
 import com.agenthub.runtime.domain.model.AgentChoice;
 import com.agenthub.runtime.domain.model.EventType;
 import com.agenthub.runtime.domain.model.GeneratedFile;
@@ -75,7 +77,7 @@ final class TrialTimelineWriter {
      * 「路由到」行与它们的 reasoning/tool 落库，时间线才能按「方案 → 各子专家」逐块展示，
      * 而不是只留一句「子编排内部：路由到…」。
      */
-    int appendRouterSegments(Long sessionId, int seq, RouterTrialExecutor.RoutedTurn routed,
+    int appendRouterSegments(Long sessionId, int seq, RoutedTurn routed,
                              List<RunEvent> written) {
         /*
          * 入口块：先把「这一步开始」与判定推理落库，再写判定结果。
@@ -90,7 +92,7 @@ final class TrialTimelineWriter {
         if (routed.decisionBlock() != null && !routed.decisionBlock().isBlank()) {
             written.add(writer.append(sessionId, seq++, EventType.ROUTE, routed.decisionBlock(), null, null));
         }
-        List<RouterTrialExecutor.RouteSegment> segments = routed.segments();
+        List<RouteSegment> segments = routed.segments();
         if (segments == null || segments.isEmpty()) {
             if (routed.summary() != null && !routed.summary().isBlank()) {
                 written.add(writer.append(sessionId, seq++, EventType.ROUTE, routed.summary(), null, null));
@@ -100,7 +102,7 @@ final class TrialTimelineWriter {
             seq = appendFiles(sessionId, seq, routed.turn(), written);
             return appendConclusion(sessionId, seq, routed, written);
         }
-        for (RouterTrialExecutor.RouteSegment segment : segments) {
+        for (RouteSegment segment : segments) {
             // 身份行紧挨在该参与者的路由 / 思考之前，与直播 begin 同一顺序
             seq = appendParticipant(sessionId, seq, segment.participant(), written);
             if (segment.routeLine() != null && !segment.routeLine().isBlank()) {
@@ -260,8 +262,8 @@ final class TrialTimelineWriter {
      * @param written   已写事件收集器
      * @return 推进后的下一条序号
      */
-    private int appendNestedConclusion(Long sessionId, int seq, RouterTrialExecutor.RouteSegment segment,
-                                       RouterTrialExecutor.RoutedTurn routed, List<RunEvent> written) {
+    private int appendNestedConclusion(Long sessionId, int seq, RouteSegment segment,
+                                       RoutedTurn routed, List<RunEvent> written) {
         String name = segment.conclusionName();
         if (name == null || name.isBlank()) {
             return seq;
@@ -301,7 +303,7 @@ final class TrialTimelineWriter {
      * @param written   已写事件收集器
      * @return 推进后的下一条序号
      */
-    private int appendConclusion(Long sessionId, int seq, RouterTrialExecutor.RoutedTurn routed,
+    private int appendConclusion(Long sessionId, int seq, RoutedTurn routed,
                                  List<RunEvent> written) {
         if (routed.conclusionName() == null || routed.conclusionName().isBlank()) {
             return seq;
@@ -456,7 +458,7 @@ final class TrialTimelineWriter {
      * @param routed 本轮路由结果
      * @return true 表示调用方还应写 {@code routed.turn()} 的助手正文
      */
-    static boolean owesRoundAssistant(RouterTrialExecutor.RoutedTurn routed) {
+    static boolean owesRoundAssistant(RoutedTurn routed) {
         if (routed == null || routed.turn() == null) {
             return false;
         }
@@ -467,7 +469,7 @@ final class TrialTimelineWriter {
         if (routed.conclusionName() != null && !routed.conclusionName().isBlank()) {
             return true;
         }
-        List<RouterTrialExecutor.RouteSegment> segments = routed.segments();
+        List<RouteSegment> segments = routed.segments();
         return segments == null || segments.isEmpty();
     }
 

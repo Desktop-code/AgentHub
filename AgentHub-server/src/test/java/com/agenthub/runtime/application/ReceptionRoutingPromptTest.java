@@ -9,6 +9,7 @@ import com.agenthub.agent.domain.repository.AgentDefRepository;
 import com.agenthub.agent.domain.repository.AgentRouteRepository;
 import com.agenthub.runtime.application.prompt.SystemPromptAssembler;
 import com.agenthub.runtime.application.router.MaNestedContext;
+import com.agenthub.runtime.application.router.RoutedTurn;
 import com.agenthub.runtime.application.router.SchemePlanCoordinator;
 import com.agenthub.runtime.domain.model.EffectiveLimits;
 import com.agenthub.runtime.domain.model.MaRunSpec;
@@ -149,13 +150,13 @@ class ReceptionRoutingPromptTest {
     void greetingGoesToAssistantAndBusinessGoesToExpert() {
         when(react.judge(any(), any(), anyString(), any()))
                 .thenReturn("[{\"route_key\":\"reception_assistant\",\"sub_query\":\"你好\"}]");
-        RouterTrialExecutor.RoutedTurn greeting = executor.execute(parent(), receptionSpec(),
+        RoutedTurn greeting = executor.execute(parent(), receptionSpec(),
                 "你好", "你好", 7L, 3L, null, null);
         assertEquals(ASSISTANT_ID, greeting.sticky().agentId());
 
         when(react.judge(any(), any(), anyString(), any()))
                 .thenReturn("[{\"route_key\":\"order\",\"sub_query\":\"我的包裹到哪了\"}]");
-        RouterTrialExecutor.RoutedTurn business = executor.execute(parent(), receptionSpec(),
+        RoutedTurn business = executor.execute(parent(), receptionSpec(),
                 "我的包裹到哪了", "我的包裹到哪了", 7L, 4L, null, null);
         assertEquals(ORDER_ID, business.sticky().agentId());
         assertTrue(business.turn().getAssistantText().contains("子答"));

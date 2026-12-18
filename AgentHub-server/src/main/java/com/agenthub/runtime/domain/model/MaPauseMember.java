@@ -75,6 +75,18 @@ public class MaPauseMember {
     private String delivererKey;
     /** 检查列出的未满足条件；补课 / 复检 / 主偏离用 */
     private List<String> unmet = new ArrayList<>();
+    /**
+     * 这一次上场已经给出的结构化闸门结论（PASS / FAIL / NEED_USER）。
+     *
+     * <p>成员一边给出结论、一边询问时，停等会先挂起，闸门动作要等用户答完再决定。
+     * 只选定交付方式时靠这份结论走原有交回，不能把上一步带进来的 {@link #unmet} 当成这一次的结论。
+     * 老快照没有该字段，按「这次没有结构化结论」处理，不为旧会话回填。
+     */
+    private String recordedVerdict;
+    /** 与 {@link #recordedVerdict} 一起落下的原因；老快照为空 */
+    private String recordedReason;
+    /** 这一次 FAIL 列出的未满足条件；与步骤上沿用的 {@link #unmet} 分开 */
+    private List<String> recordedUnmet = new ArrayList<>();
     /** 检查上一轮成文结论；复检对照用；主纠错时亦可夹带上一版产物 */
     private String previousGateText;
     /**

@@ -14,6 +14,7 @@ import com.agenthub.runtime.application.router.MaPauseSignal;
 import com.agenthub.runtime.application.router.MaRoundPlanJournal;
 import com.agenthub.runtime.application.router.Candidate;
 import com.agenthub.runtime.application.router.RoutedIntent;
+import com.agenthub.runtime.application.router.RoutedTurn;
 import com.agenthub.runtime.application.router.SchemePlanCoordinator;
 import com.agenthub.runtime.application.router.SchemePlanRoster;
 import com.agenthub.runtime.application.router.RouterTexts;
@@ -258,7 +259,7 @@ class RouterThenSequenceRouterTrialExecutorTest {
         when(react.execute(any(), anyString(), anyLong(), anyLong(), any())).thenReturn(
                 turn("第一步答案"), turn("第二步答案"));
 
-        RouterTrialExecutor.RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 41L);
+        RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 41L);
 
         // 判路由必调且只调一次：本模板不允许「跳过 JUDGE」
         verify(react, times(1)).judge(any(), any(), any(), any());
@@ -325,7 +326,7 @@ class RouterThenSequenceRouterTrialExecutorTest {
         when(react.execute(any(), anyString(), anyLong(), anyLong(), any())).thenReturn(
                 turn("甲"), turn("乙"));
 
-        RouterTrialExecutor.RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 43L);
+        RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 43L);
 
         verify(react, times(2)).execute(any(), anyString(), anyLong(), anyLong(), any());
         assertTrue(routed.turn().getAssistantText().contains("（已跳过）"),
@@ -348,7 +349,7 @@ class RouterThenSequenceRouterTrialExecutorTest {
                 .thenThrow(new RuntimeException("模型炸了"))
                 .thenReturn(turn("第二步答案"));
 
-        RouterTrialExecutor.RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 44L);
+        RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 44L);
 
         ArgumentCaptor<String> texts = ArgumentCaptor.forClass(String.class);
         verify(react, times(2)).execute(any(), texts.capture(), anyLong(), anyLong(), any());
@@ -643,7 +644,7 @@ class RouterThenSequenceRouterTrialExecutorTest {
         // 直播用 mock 接一格，证明思考既进了本轮暂存、也照常流给页面
         TrialProgress progress = mock(TrialProgress.class);
 
-        RouterTrialExecutor.RoutedTurn routed;
+        RoutedTurn routed;
         MaRoundPlanJournal.begin();
         try {
             routed = executor.execute(null, spec, "做个五子棋", "做个五子棋", 7L, 62L, progress);

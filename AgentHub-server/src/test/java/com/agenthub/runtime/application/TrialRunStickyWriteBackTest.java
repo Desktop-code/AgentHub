@@ -8,6 +8,7 @@ import com.agenthub.agent.domain.model.AgentStatus;
 import com.agenthub.agent.domain.repository.AgentDefRepository;
 import com.agenthub.audit.domain.OperLogWriter;
 import com.agenthub.common.web.OperatorContext;
+import com.agenthub.runtime.application.router.RoutedTurn;
 import com.agenthub.runtime.application.session.SessionTitleGeneratorAppService;
 import com.agenthub.runtime.application.session.StaleRunCloser;
 import com.agenthub.runtime.application.session.TrialMessageIdempotency;
@@ -234,8 +235,8 @@ class TrialRunStickyWriteBackTest {
                 runtime, List.of(), null, 99L);
     }
 
-    private RouterTrialExecutor.RoutedTurn routed(RouteSticky sticky, TrialTurn turn) {
-        return new RouterTrialExecutor.RoutedTurn("路由到…", null, List.of(), List.of(), turn, sticky);
+    private RoutedTurn routed(RouteSticky sticky, TrialTurn turn) {
+        return new RoutedTurn("路由到…", null, List.of(), List.of(), turn, sticky);
     }
 
     private static TrialTurn turn(String answer) {

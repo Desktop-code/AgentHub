@@ -122,7 +122,7 @@ class MainNoteAttributionTest {
         MaMainNote note = new MaMainNote("ma-9-1-game_team-2-add-propose-2", "游戏研发团队",
                 "现有名单补不上缺口，准备补上「文稿起草」。确认后计划升到第 2 版。", "补人判定思考");
 
-        ChildRunner.emitMainNote(wrapped, note);
+        MaMainCorrection.emitMainNote(wrapped, note);
 
         // 外层包装器一次都没有把这段改挂成方案：短句与它的思考都属于这条短句自己
         assertTrue(claimed.isEmpty(), "短句单元内不允许再声明外层归属：" + claimed);
@@ -138,7 +138,7 @@ class MainNoteAttributionTest {
                 "现有名单补不上缺口，准备补上「文稿起草」。确认后计划升到第 2 版。", null);
         AgentChoice confirm = MaDynamicAddTexts.confirmChoice(List.of("文稿起草")).awaiting();
 
-        ChildRunner.emitMainNote(wrapped, note, confirm);
+        MaMainCorrection.emitMainNote(wrapped, note, confirm);
 
         /*
          * 确认卡与短句同一段夹持：卡不能被外层包装器改挂回方案，否则投影按成员访次 / 短句身份
@@ -156,7 +156,7 @@ class MainNoteAttributionTest {
         MaMainNote note = new MaMainNote("ma-9-1-game_team-2-add-propose-2", "游戏研发团队",
                 "现有名单补不上缺口，准备补上「文稿起草」。确认后计划升到第 2 版。", null);
 
-        ChildRunner.emitMainNote(wrapped, note);
+        MaMainCorrection.emitMainNote(wrapped, note);
         // 短句之后的下一次转发恢复外层包装器自己的归属：夹持只覆盖短句这一单元
         wrapped.route("先交给文稿起草");
 

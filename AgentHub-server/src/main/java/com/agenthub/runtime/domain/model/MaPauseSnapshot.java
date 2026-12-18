@@ -140,6 +140,12 @@ public class MaPauseSnapshot {
     private boolean gateCapConsumed;
     /** 到顶卡用过后仍不通过时的收束说明；只用于失败收口，不再生成可点选项 */
     private String gateConclusion;
+    /**
+     * 这次回复只选定了交付方式：续跑不要停等用户本人贴正文，也不要把问句和选项文案拼回去。
+     *
+     * <p>只活在这一次续跑的内存里，不进等待表。下一轮停等是新快照，不会把这个标记带过去。
+     */
+    private transient boolean useRoundDelivery;
 
     /** 防御性归一：null 列表 / 集合 → 空容器。反序列化与装配都走这里。 */
     public MaPauseSnapshot() {

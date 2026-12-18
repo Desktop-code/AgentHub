@@ -18,10 +18,10 @@ import com.agenthub.obs.domain.model.ObsStatus;
 import com.agenthub.obs.domain.model.SpanClose;
 import com.agenthub.obs.domain.model.SpanType;
 import com.agenthub.obs.domain.service.ObsAttrs;
+import com.agenthub.runtime.application.router.RoutedTurn;
 import com.agenthub.runtime.application.session.SessionTitleGeneratorAppService;
 import com.agenthub.runtime.application.session.StaleRunCloser;
 import com.agenthub.runtime.application.session.TrialMessageIdempotency;
-import com.agenthub.runtime.application.session.TrialSessionQueryService;
 import com.agenthub.runtime.application.workflowaccess.WorkflowReplyResumer;
 import com.agenthub.runtime.application.workspace.WorkspaceActiveRunRegistry;
 import com.agenthub.runtime.application.workspace.WorkspaceHandoverService;
@@ -72,9 +72,7 @@ import com.agenthub.runtime.domain.service.UserMessageFiles;
 import com.agenthub.runtime.domain.service.UserMessageImages;
 import com.agenthub.runtime.infra.storage.TrialUserFileStorage;
 import com.agenthub.runtime.infra.storage.TrialUserImageStorage;
-import com.agenthub.runtime.domain.service.TrialTurnOutcome;
 import com.agenthub.runtime.domain.service.TrialProgress;
-import com.agenthub.runtime.domain.service.TrialTexts;
 import com.agenthub.runtime.domain.service.VisionOcrTexts;
 import com.agenthub.runtime.domain.service.WorkbenchChoiceJson;
 import com.agenthub.runtime.domain.service.WorkflowRunJson;
@@ -144,7 +142,8 @@ public class TrialRunAppService {
     private final TrialMemoryCoordinator memory;
     private final TrialLiveBuffer live;
     private final VisionOcrExecutor vision;
-    private final SessionTitleGeneratorAppService titleGenerator;
+    /** 一轮成功 / 失败的轮次、预览、错误与响应；成功路径里再交给标题服务判断要不要起标题 */
+    private final TrialTurnCloser turnCloser;
     /** 方案读源：虚拟根与绑根都按 ma_def 执行；为空时才回落 Agent 旧配置 */
     private final MaTrialSpecLoader maSpecs;
     /** 发消息幂等：同会话 + 同 Idempotency-Key 只真正执行一次 */
@@ -253,7 +252,8 @@ public class TrialRunAppService {
         this.memory = memory;
         this.live = live;
         this.vision = vision;
-        this.titleGenerator = titleGenerator;
+        this.turnCloser = new TrialTurnCloser(sessions, events, writer, operatorContext, operLogWriter,
+                titleGenerator);
         this.maSpecs = maSpecs;
         this.idempotency = idempotency;
         this.reception = reception;
@@ -619,13 +619,17 @@ public class TrialRunAppService {
                 }
             } else if (intent == MaReplyResumer.ReplyIntent.WAIT) {
                 /*
-                 * 这次选择只承诺下一条消息再给材料：把回执留在卡上、等待行保留，
+                 * 用户明确承诺下一条消息再给材料：把回执留在卡上、等待行保留，
                  * 不把选项文案当成内容已经送到，也就不会马上重跑这一位再问一遍。
+                 * 只选定交付方式不走这里。
                  */
                 MessageResp waiting = awaitMaContent(session, state, userText, progress);
                 if (waiting != null) {
                     return waiting;
                 }
+            } else if (intent == MaReplyResumer.ReplyIntent.ROUND) {
+                // 只选定交付方式：续跑按本轮已有交付或已记下的结构化不通过继续，不停等用户贴正文
+                state.setUseRoundDelivery(true);
             }
             // 「让检查重新检查」：先累加缺结论重试次数，续跑后到顶才不会只剩空转按钮
             boolean gateRetry = com.agenthub.runtime.application.router.GateReworkPolicy.isRetryOption(
@@ -712,14 +716,14 @@ public class TrialRunAppService {
             }
             TrialTurn turn = runChoice(session, agent, anchor, written, seq, mirrored);
             obs.finishOk(trace);
-            MessageResp done = succeed(session, turn, written, label);
+            MessageResp done = turnCloser.succeed(session, turn, written, label);
             settled = true;
             return done;
         } catch (TrialFailure ex) {
             logTrialFailure("续作失败", sessionId, ex, ex.getMessage());
             closeRunOnFailure(ex);
             obs.finishError(trace, ex.getMessage(), ex.getFinishReason(), ex.getCause());
-            MessageResp failed = fail(session, written, ex.getMessage(), label);
+            MessageResp failed = turnCloser.fail(session, written, ex.getMessage(), label);
             settled = true;
             return failed;
         } catch (RuntimeException ex) {
@@ -728,7 +732,7 @@ public class TrialRunAppService {
                     sessionId, ex.getClass().getSimpleName(), CauseDigest.of(ex));
             closeRunOnFailure(ex);
             obs.finishError(trace, "运行失败", null, ex);
-            MessageResp failed = fail(session, written, "运行失败", label);
+            MessageResp failed = turnCloser.fail(session, written, "运行失败", label);
             settled = true;
             return failed;
         } finally {
@@ -837,11 +841,11 @@ public class TrialRunAppService {
                     workflowReplies.resumeWithLabel(sessionId, run, userText, session.getUserId(), sink);
             if (resumed.isEmpty()) {
                 // 并发已收口：没有可续运行，也没有用户消息可留；按失败说明收口
-                MessageResp failed = fail(session, written, "这条运行刚刚被取消或被别人继续，请重新提问", userText);
+                MessageResp failed = turnCloser.fail(session, written, "这条运行刚刚被取消或被别人继续，请重新提问", userText);
                 return failed;
             }
             written.addAll(resumed.get().events());
-            MessageResp resp = succeed(session, resumed.get().turn(), written, userText);
+            MessageResp resp = turnCloser.succeed(session, resumed.get().turn(), written, userText);
             return resp;
         } finally {
             // 续跑同步结束：权威数据已是刚落库的事件，快照使命完成（与方案点选同一收尾）
@@ -914,10 +918,10 @@ public class TrialRunAppService {
                  */
                 failureRecorder.persistPartial(sessionId, written);
                 obs.finishError(trace, resumed.get().failure());
-                return fail(session, written, resumed.get().failure(), userText);
+                return turnCloser.fail(session, written, resumed.get().failure(), userText);
             }
             obs.finishOk(trace);
-            return succeed(session, resumed.get().turn(), written, userText);
+            return turnCloser.succeed(session, resumed.get().turn(), written, userText);
         } catch (BizException ex) {
             // 方案被停用 / 被删除：等不到续跑了，trace 也要收成失败再交给外层映射
             obs.finishError(trace, ex.getMessage());
@@ -977,7 +981,7 @@ public class TrialRunAppService {
             }
             written.addAll(waiting.get().events());
             obs.finishOk(trace);
-            return succeed(session, waiting.get().turn(), written, userText);
+            return turnCloser.succeed(session, waiting.get().turn(), written, userText);
         } catch (BizException ex) {
             obs.finishError(trace, ex.getMessage());
             throw ex;
@@ -1019,7 +1023,7 @@ public class TrialRunAppService {
                 return null;
             }
             List<RunEvent> written = new ArrayList<>(stopped.get().events());
-            return succeed(session, stopped.get().turn(), written, userText);
+            return turnCloser.succeed(session, stopped.get().turn(), written, userText);
         } finally {
             flight.finish(sessionId);
         }
@@ -1384,14 +1388,14 @@ public class TrialRunAppService {
             TrialTurn turn = executePendingPlan(agent, pending, session, written, seq, recorder);
             obs.finishOk(trace);
             // 同一轮的续跑：不重复累加 message_count
-            MessageResp done = succeed(session, turn, written, pending.userText(), false);
+            MessageResp done = turnCloser.succeed(session, turn, written, pending.userText(), false);
             settled = true;
             return done;
         } catch (TrialFailure ex) {
             logTrialFailure("批准计划后试跑失败", sessionId, ex, ex.getMessage());
             // 有 cause 时把脱敏摘要提到 trace 级：面板第一行就能看到真正原因
             obs.finishError(trace, ex.getMessage(), ex.getFinishReason(), ex.getCause());
-            MessageResp failed = fail(session, written, ex.getMessage(), pending.userText(), false);
+            MessageResp failed = turnCloser.fail(session, written, ex.getMessage(), pending.userText(), false);
             settled = true;
             return failed;
         } catch (RuntimeException ex) {
@@ -1399,7 +1403,7 @@ public class TrialRunAppService {
             log.warn("批准计划后执行失败 sessionId={} type={} cause={}",
                     sessionId, ex.getClass().getSimpleName(), CauseDigest.of(ex));
             obs.finishError(trace, "试跑失败", null, ex);
-            MessageResp failed = fail(session, written, "试跑失败", pending.userText(), false);
+            MessageResp failed = turnCloser.fail(session, written, "试跑失败", pending.userText(), false);
             settled = true;
             return failed;
         } finally {
@@ -1436,10 +1440,10 @@ public class TrialRunAppService {
         written.add(writer.append(sessionId, seq, EventType.PLAN, "计划已取消",
                 PlanJson.planPayload(rejected), null, null));
         // 同一轮收束：用户轮次已在发问时计过，这里不再累加
-        recordTurn(session, "", "", false);
+        turnCloser.recordTurn(session, "", "", false);
         operLogWriter.write("runtime", "run", "agent_run_session", String.valueOf(sessionId),
                 "试跑会话 " + sessionId + " 计划已取消");
-        MessageResp resp = response(session, "计划已取消", written);
+        MessageResp resp = turnCloser.response(session, "计划已取消", written);
         resp.setStatus(RunStatus.SUCCESS.name());
         return resp;
     }
@@ -1647,7 +1651,7 @@ public class TrialRunAppService {
                             null, null));
                     TrialTurn pendingTurn = new TrialTurn();
                     pendingTurn.setAssistantText(humanPending.get());
-                    MessageResp pending = succeed(session, pendingTurn, written, titleSeed);
+                    MessageResp pending = turnCloser.succeed(session, pendingTurn, written, titleSeed);
                     settled = true;
                     return pending;
                 }
@@ -1790,13 +1794,14 @@ public class TrialRunAppService {
                 if (stopped.isPresent()) {
                     written.addAll(stopped.get().events());
                     obs.finishOk(trace);
-                    MessageResp done = succeed(session, stopped.get().turn(), written, titleSeed);
+                    MessageResp done = turnCloser.succeed(session, stopped.get().turn(), written, titleSeed);
                     settled = true;
                     return done;
                 }
                 /*
-                 * 输入框里原样说出「稍后给内容」同一条选项：与点选同口径，
+                 * 输入框里原样说出「下一条自己给内容」同一条选项：与点选同口径，
                  * 只把回执留在卡上、等待行保留，不把这句话当成内容已经送到再跑一遍。
+                 * 只选定交付方式不走这里，改由续跑按本轮交付或交回修复继续。
                  */
                 if (intent == MaReplyResumer.ReplyIntent.WAIT) {
                     Optional<MaReplyResumer.Resumed> waiting = maReplies.awaitAnswerContent(
@@ -1804,10 +1809,13 @@ public class TrialRunAppService {
                     if (waiting.isPresent()) {
                         written.addAll(waiting.get().events());
                         obs.finishOk(trace);
-                        MessageResp done = succeed(session, waiting.get().turn(), written, titleSeed);
+                        MessageResp done = turnCloser.succeed(session, waiting.get().turn(), written, titleSeed);
                         settled = true;
                         return done;
                     }
+                }
+                if (intent == MaReplyResumer.ReplyIntent.ROUND) {
+                    maState.setUseRoundDelivery(true);
                 }
                 // 语音里答到顶卡同样算用掉这一次机会，后续不再生成第二张
                 markCapConsumed(maState);
@@ -1837,12 +1845,12 @@ public class TrialRunAppService {
                          */
                         seq = failureRecorder.persistPartial(sessionId, written);
                         obs.finishError(trace, resumed.get().failure());
-                        MessageResp failed = fail(session, written, resumed.get().failure(), titleSeed);
+                        MessageResp failed = turnCloser.fail(session, written, resumed.get().failure(), titleSeed);
                         settled = true;
                         return failed;
                     }
                     obs.finishOk(trace);
-                    MessageResp done = succeed(session, resumed.get().turn(), written, titleSeed);
+                    MessageResp done = turnCloser.succeed(session, resumed.get().turn(), written, titleSeed);
                     settled = true;
                     return done;
                 }
@@ -1857,7 +1865,7 @@ public class TrialRunAppService {
                     WorkflowReplyResumer.Resumed result = resumed.get();
                     written.addAll(result.events());
                     obs.finishOk(trace);
-                    MessageResp done = succeed(session, result.turn(), written, titleSeed);
+                    MessageResp done = turnCloser.succeed(session, result.turn(), written, titleSeed);
                     settled = true;
                     return done;
                 }
@@ -1930,7 +1938,7 @@ public class TrialRunAppService {
             TrialTurn turn = run(agent, spec, modelContent, memoryText, visionNote, session, written, seq, mirrored,
                     acceptedFiles);
             obs.finishOk(trace);
-            MessageResp done = succeed(session, turn, written, titleSeed);
+            MessageResp done = turnCloser.succeed(session, turn, written, titleSeed);
             settled = true;
             return done;        } catch (TrialFailure ex) {
             // 用户点停止：终态是「已中断」，不按失败刷一条试跑失败
@@ -1944,7 +1952,7 @@ public class TrialRunAppService {
             // 先关写入闸门：不再接受本运行任何晚到的工具写入 / 上交
             closeRunOnFailure(ex);
             obs.finishError(trace, ex.getMessage(), ex.getFinishReason(), ex.getCause());
-            MessageResp failed = fail(session, written, ex.getMessage(), titleSeed);
+            MessageResp failed = turnCloser.fail(session, written, ex.getMessage(), titleSeed);
             settled = true;
             return failed;
         } catch (RuntimeException ex) {
@@ -1953,7 +1961,7 @@ public class TrialRunAppService {
                     sessionId, ex.getClass().getSimpleName(), CauseDigest.of(ex));
             closeRunOnFailure(ex);
             obs.finishError(trace, "试跑失败", null, ex);
-            MessageResp failed = fail(session, written, "试跑失败", titleSeed);
+            MessageResp failed = turnCloser.fail(session, written, "试跑失败", titleSeed);
             settled = true;
             return failed;
         } finally {
@@ -2078,7 +2086,7 @@ public class TrialRunAppService {
             MaRoundPlanJournal.begin();
             // 与计划帧同一请求槽：首跑收口记在这里，停等 / 失败也要能取走，不能等 finally 清掉才想起来
             RoundPlanClosing.beginRequest();
-            RouterTrialExecutor.RoutedTurn routed;
+            RoutedTurn routed;
             List<RoundPlanClosing.Document> closings = List.of();
             try {
                 routed = router.execute(root, spec, query, modelUser, userId,
@@ -2348,7 +2356,7 @@ public class TrialRunAppService {
      * @param session 当前会话
      * @param routed  本轮路由结果
      */
-    private void applyStickyRoute(RunSession session, RouterTrialExecutor.RoutedTurn routed) {
+    private void applyStickyRoute(RunSession session, RoutedTurn routed) {
         RouteSticky sticky = routed.sticky();
         if (sticky == null || !EntryChannel.isWorkbench(session.getEntryChannel())) {
             return;
@@ -2508,99 +2516,6 @@ public class TrialRunAppService {
     }
 
 
-    private MessageResp succeed(RunSession session, TrialTurn turn, List<RunEvent> written, String userText) {
-        return succeed(session, turn, written, userText, true);
-    }
-
-    /**
-     * @param advance false 表示同一轮的续跑（批准计划），不重复累加轮次
-     */
-    private MessageResp succeed(RunSession session, TrialTurn turn, List<RunEvent> written, String userText,
-                                boolean advance) {
-        // 库里的会话继续 RUNNING。响应 status 只表示这一轮成功，供气泡使用
-        recordTurn(session, userText, "", advance);
-        operLogWriter.write("runtime", "run", "agent_run_session", String.valueOf(session.getId()),
-                "试跑会话 " + session.getId() + " 本轮完成");
-        // 首轮问答都已落库，交给后台按问答内容起个短标题；成功与否都不影响本轮响应。
-        // 禁止在这里用首问截断先写 session_title：一旦有值，异步生成会因「已有标题」永久跳过。
-        maybeGenerateTitle(session, userText, turn);
-        // 待批准：本轮没有助手正文，预览给一句可读说明，不把空串写进左栏。
-        // 可点选项的机器块不能进左栏预览：列表里出现一段 ```agenthub-choice 只会让人以为是乱码
-        String preview = turn.isAssistantSuppressed()
-                ? TrialTexts.preview("已生成计划，等待批准后执行")
-                : TrialTexts.preview(WorkbenchChoiceJson.strip(turn.getAssistantText()));
-        MessageResp resp = response(session, preview, written);
-        resp.setStatus(RunStatus.SUCCESS.name());
-        resp.setPlanPending(turn.isAssistantSuppressed());
-        return resp;
-    }
-
-    /**
-     * 首轮结束后触发异步标题生成（LLM 摘要 ≤10 字写入 session_title）。
-     *
-     * <p>为什么只在 message_count == 1 时触发：标题概括的是会话主题，首轮就定了；
-     * 后续轮次再调模型纯属浪费 token。批准计划那条路径的 advance=false、轮次仍是 1，
-     * 因此首轮「计划待批准 → 批准执行完」也能补上标题。
-     *
-     * <p>为什么这里不判标题是否已存在：判定要在异步线程读最新库值才准，
-     * 由 {@link SessionTitleGeneratorAppService} 自己做；这里只做「是否首轮」这一层最省事的过滤。
-     *
-     * <p>工作台虚拟根会话 {@code agentId} 常为空：优先把本轮粘性专家传给生成器解析 SUMMARY 槽；
-     * 仍为空时生成器走平台 SUMMARY / CHAT 降级，不得因此整段跳过。
-     *
-     * @param session  本轮会话（轮次已累加）
-     * @param userText 用户这一轮原文
-     * @param turn     本轮结果；助手正文为空（待批准）时不触发
-     */
-    private void maybeGenerateTitle(RunSession session, String userText, TrialTurn turn) {
-        if (turn == null || turn.isAssistantSuppressed()) {
-            return;
-        }
-        String answer = turn.getAssistantText();
-        if (answer == null || answer.isBlank()) {
-            return;
-        }
-        if (safeCount(session) != 1) {
-            return;
-        }
-        // 绑根会话用 agentId；工作台虚拟根用本轮粘性专家；都空则交给生成器走平台槽
-        Long modelAgentId = session.getAgentId() != null ? session.getAgentId() : session.getStickyAgentId();
-        try {
-            titleGenerator.asyncGenerateTitle(session.getId(), modelAgentId, userText, answer);
-        } catch (RuntimeException ex) {
-            // 线程池拒绝等提交期异常：标题可以没有，本轮响应必须正常返回
-            log.warn("提交会话标题生成任务失败 sessionId={} type={} cause={}",
-                    session.getId(), ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
-        }
-    }
-
-    private MessageResp fail(RunSession session, List<RunEvent> written, String reason, String userText) {
-        return fail(session, written, reason, userText, true);
-    }
-
-    /**
-     * @param advance false 表示同一轮的续跑（批准计划），不重复累加轮次
-     */
-    private MessageResp fail(RunSession session, List<RunEvent> written, String reason, String userText,
-                             boolean advance) {
-        int seq = events.nextSeq(session.getId());
-        written.add(writer.append(session.getId(), seq, EventType.ERROR, reason, null, null));
-        String summary = TrialTexts.summary(reason);
-        recordTurn(session, userText, summary, advance);
-        operLogWriter.write("runtime", "run", "agent_run_session", String.valueOf(session.getId()),
-                "试跑会话 " + session.getId() + " 本轮失败");
-        MessageResp resp = response(session, "", written);
-        resp.setStatus(RunStatus.FAILED.name());
-        resp.setErrorSummary(summary);
-        return resp;
-    }
-
-    /**
-     * 推进轮次和预览，清掉或写上本轮错误。不把会话收成终态。
-     *
-     * @param advance true 表示这是新的一轮（用户刚发问）；批准/取消同一轮时传 false，
-     *                否则 user 事件那一轮已被计过一次，这里会把轮次算两遍
-     */
     /**
      * 发送前的取消门禁。已经写完的会话即使库里是 CANCELLED 也放行，不回写这一行。
      *
@@ -2616,46 +2531,6 @@ public class TrialRunAppService {
             open = TurnStillOpen.of(events.listClosureMarks(List.of(session.getId())));
         }
         TrialSendGate.assertSendable(session, open);
-    }
-
-    private void recordTurn(RunSession session, String userText, String errorSummary, boolean advance) {
-        TrialTurnOutcome.keepOpen(session);
-        if (advance) {
-            session.setMessageCount(safeCount(session) + 1);
-        }
-        ensureTitle(session, userText);
-        session.setErrorSummary(errorSummary);
-        sessions.updateOutcome(session, operatorContext.requireUserId());
-    }
-
-    private MessageResp response(RunSession session, String preview, List<RunEvent> written) {
-        MessageResp resp = new MessageResp();
-        resp.setSessionId(session.getId());
-        resp.setStatus(session.getStatus());
-        resp.setAssistantPreview(preview);
-        resp.setErrorSummary(session.getErrorSummary());
-        resp.setEvents(written.stream().map(TrialSessionQueryService::toEvent).toList());
-        return resp;
-    }
-
-    /**
-     * 只在还没有预览时用用户原文生成 last_msg_preview。
-     *
-     * <p>严禁在这里写 session_title：首轮开始时系统只落一条副标题预览，
-     * 真正的主标题由 {@link SessionTitleGeneratorAppService} 在本轮结束后异步生成，
-     * 或由用户手动改名产生。若这里顺手写了标题，异步任务会因为「已有值」而永远跳过。
-     *
-     * @param session  会话
-     * @param userText 用户原文
-     */
-    private void ensureTitle(RunSession session, String userText) {
-        if (session.getLastMsgPreview() == null || session.getLastMsgPreview().isBlank()) {
-            session.setLastMsgPreview(TrialTexts.preview(userText));
-        }
-    }
-
-    private int safeCount(RunSession session) {
-        return session.getMessageCount() == null ? 0 : session.getMessageCount();
     }
 
     /**

@@ -17,9 +17,12 @@ import com.agenthub.runtime.application.router.MemberConclusionTexts;
 import com.agenthub.runtime.application.router.MaRoundOutcomeJournal;
 import com.agenthub.runtime.application.router.MaRoundPlanJournal;
 import com.agenthub.runtime.application.router.RoundPlanClosing;
+import com.agenthub.runtime.application.router.RouteSegment;
+import com.agenthub.runtime.application.router.RoutedTurn;
 import com.agenthub.runtime.application.router.RouterThenSequenceTopology;
 import com.agenthub.runtime.application.router.SchemeRoundPlanTracker;
 import com.agenthub.runtime.application.router.MaWaitStopJudge;
+import com.agenthub.runtime.application.router.MaWaitStopTexts;
 import com.agenthub.runtime.application.workflowaccess.WorkflowReplyResumer;
 import com.agenthub.runtime.application.workspace.WorkspaceActiveRunRegistry;
 import com.agenthub.runtime.application.workspace.WorkspaceHandoverService;
@@ -208,8 +211,15 @@ public class MaReplyResumer {
          * 所选只是承诺在下一条消息里提供内容：不重跑这位，继续等用户下一条消息。
          *
          * <p>与 {@link #HOLD} 不同：这不是结束本轮，选项仍然表示继续，只是内容还没到。
+         * 只选定交付方式不是这种承诺，走 {@link #ROUND}。
          */
-        WAIT
+        WAIT,
+        /**
+         * 只选定了交付方式：不暂停等用户贴正文，也不把问句和选项拼回去重跑同一位。
+         *
+         * <p>本轮已有可核对交付就用那份继续检查；检查已记下结构化不通过且没有可核对正文时交回修复。
+         */
+        ROUND
     }
 
     /**
@@ -354,7 +364,7 @@ public class MaReplyResumer {
         Set<String> alreadyWritten = new LinkedHashSet<>(state.getPreWrittenKeys());
         boolean firstWrite = alreadyWritten.isEmpty();
         List<MaPauseMember> turnOnly = new ArrayList<>();
-        List<RouterTrialExecutor.RouteSegment> segments = new ArrayList<>();
+        List<RouteSegment> segments = new ArrayList<>();
         MaPauseMember paused = state.getPausedMember();
         /*
          * done 的前 seedDoneSize 位是上一次停等已经完整写过的人：只留给续跑摘要，不再补事件。
@@ -368,7 +378,7 @@ public class MaReplyResumer {
                 if (alreadyWritten.contains(keyOf(member)) && !isCheckRetryVisit(member)) {
                     turnOnly.add(member);
                 } else {
-                    RouterTrialExecutor.RouteSegment segment = segmentOf(member);
+                    RouteSegment segment = segmentOf(member);
                     if (segment != null) {
                         segments.add(segment);
                     }
@@ -378,7 +388,7 @@ public class MaReplyResumer {
                 if (alreadyWritten.contains(keyOf(paused)) && !isCheckRetryVisit(paused)) {
                     turnOnly.add(paused);
                 } else {
-                    RouterTrialExecutor.RouteSegment segment = segmentOf(paused);
+                    RouteSegment segment = segmentOf(paused);
                     if (segment != null) {
                         segments.add(segment);
                     }
@@ -412,7 +422,7 @@ public class MaReplyResumer {
             }
             // 首次停等补入口身份 / 判定推理 / 决策块；重复停等只补新成员段
             // 嵌套时入口已按上面两行补齐，这里不再重复传 gateway
-            RouterTrialExecutor.RoutedTurn routed = new RouterTrialExecutor.RoutedTurn(
+            RoutedTurn routed = new RoutedTurn(
                     "", firstWrite ? state.getDecisionBlock() : null, segments, List.of(),
                     null, null, firstWrite ? state.getJudgeReasoning() : null, null, null,
                     firstWrite && state.getDepth() == 0 ? state.getGateway() : null);
@@ -476,8 +486,9 @@ public class MaReplyResumer {
      * 规则见 {@link MaWaitStopIntent}；只有规则吃不准时才调用一次方案已绑定模型，
      * 模型不可用 / 失败 / 超时一律按 {@link ReplyIntent#ANSWER} 继续。
      *
-     * <p>模型自己给出的选项还要多判一层（见 {@link ReplyIntent#WAIT}）：用户只是选了
-     * 「下一条再给材料」时，不能把选项文案当成内容已经送到、马上重跑这一位。
+     * <p>模型自己给出的选项还要多判一层：用户明确承诺下一条自己给材料时
+     * （见 {@link ReplyIntent#WAIT}）不能把选项文案当成内容已经送到。
+     * 只选定交付方式（见 {@link ReplyIntent#ROUND}）也不拼回问句重跑，也不停等用户贴正文。
      * 平台自建的决策选项（停 / 重检 / 再补 / 补人 / 纠错）语义固定，仍按原逻辑继续。
      *
      * @param session  当前会话；模型兜底用
@@ -504,7 +515,16 @@ public class MaReplyResumer {
             if (isPlatformDecision(state, choice, option, reply)) {
                 return ReplyIntent.ANSWER;
             }
-            return awaitsNextMessage(session, state, reply) ? ReplyIntent.WAIT : ReplyIntent.ANSWER;
+            MaWaitStopTexts.AnswerArrival arrival = answerArrival(session, state, reply);
+            if (arrival == MaWaitStopTexts.AnswerArrival.ROUND) {
+                return ReplyIntent.ROUND;
+            }
+            // 明确承诺下一条，或判定没有结论：先别把这次选择当成内容已经送到
+            if (arrival == MaWaitStopTexts.AnswerArrival.NEXT_MESSAGE
+                    || arrival == MaWaitStopTexts.AnswerArrival.UNDECIDED) {
+                return ReplyIntent.WAIT;
+            }
+            return ReplyIntent.ANSWER;
         }
         // 3) 只有用户自己打字（含「其它，我自己说」）才进入停用判定
         if (reply.isEmpty()) {
@@ -653,19 +673,19 @@ public class MaReplyResumer {
     }
 
     /**
-     * 用方案已绑定模型判一次：这次选择只是承诺下一条再给内容，还是已经带来所问的内容。
+     * 用方案已绑定模型判一次：内容本身、承诺下一条，还是只选定交付方式。
      *
-     * <p>模型不可用 / 失败 / 超时一律按「已带来内容」降级，保持原有续跑口径，
-     * 不能因为判定失败把用户卡在等待里。
+     * <p>模型不可用、被拦下、超时或抛错时按未判定。未判定不能当成内容已到，
+     * 也不能当成只选定了交付方式。平台自建决策选项不会进到这里。
      *
      * @param session 当前会话
      * @param state   等待快照
      * @param reply   用户这次选择 / 答复原文
-     * @return true 表示要等用户的下一条消息
+     * @return 判定结论；没有判定器时按内容本身，避免无判定器的窄测被卡住
      */
-    private boolean awaitsNextMessage(RunSession session, MaPauseSnapshot state, String reply) {
+    private MaWaitStopTexts.AnswerArrival answerArrival(RunSession session, MaPauseSnapshot state, String reply) {
         if (session == null || state == null || waitStopJudge == null) {
-            return false;
+            return MaWaitStopTexts.AnswerArrival.CONTENT;
         }
         try {
             AgentDef agent = session.getAgentId() == null || agents == null
@@ -677,12 +697,13 @@ public class MaReplyResumer {
             AgentChoice choice = state.getChoice();
             long userId = session.getUserId() == null ? 0L : session.getUserId();
             long sessionId = session.getId() == null ? 0L : session.getId();
-            return waitStopJudge.awaitsNextMessage(agent, spec, userId, sessionId,
+            MaWaitStopTexts.AnswerArrival arrival = waitStopJudge.arrival(agent, spec, userId, sessionId,
                     choice == null ? "" : choice.question(), labelsOf(choice), reply);
+            return arrival == null ? MaWaitStopTexts.AnswerArrival.UNDECIDED : arrival;
         } catch (RuntimeException ex) {
-            // 判定只是分流辅助：任何异常都不能把用户的答复卡死，按已带来内容继续
-            log.info("回答内容判定跳过 sessionId={} reason={}", session.getId(), ex.getMessage());
-            return false;
+            // 判定抛错不能当成内容已到，也不能当成只选定了交付方式
+            log.info("回答内容判定异常，按未判定 sessionId={} reason={}", session.getId(), ex.getMessage());
+            return MaWaitStopTexts.AnswerArrival.UNDECIDED;
         }
     }
 
@@ -841,6 +862,20 @@ public class MaReplyResumer {
             if (outcomes.isEmpty()) {
                 // 没有新回合也要把已经组装好的收口落库，避免直播有卡、刷新没有
                 timeline.appendRoundClosings(sessionId, seq, RoundPlanClosing.drain(), written);
+                if (state.isUseRoundDelivery()) {
+                    /*
+                     * 检查已经通过且后面没有成员：回执已经写下，本轮按正常收束结束。
+                     * 不能返回空，否则调用方会把这次选择当成没续上、再掉进别的路径。
+                     */
+                    TrialTurn turn = new TrialTurn();
+                    if (!endsWithAssistant(written)) {
+                        written.add(writer.append(sessionId, seq, EventType.ASSISTANT, "", null, null));
+                    }
+                    WorkspaceRunJournal.success(resumeScope);
+                    handover = true;
+                    finish = true;
+                    return Optional.of(new Resumed(turn, written));
+                }
                 return Optional.empty();
             }
             // 成员分段走同一条投影：成功轮与失败轮共用，避免两套写入顺序
@@ -1026,7 +1061,7 @@ public class MaReplyResumer {
         if (outcomes == null || outcomes.isEmpty()) {
             return seq;
         }
-        List<RouterTrialExecutor.RouteSegment> allSegments = segmentsOf(outcomes);
+        List<RouteSegment> allSegments = segmentsOf(outcomes);
         if (allSegments.isEmpty()) {
             return seq;
         }
@@ -1047,7 +1082,7 @@ public class MaReplyResumer {
          */
         boolean firstContinuesPaused = continuesPausedMember(state, outcomes.get(0));
         if (checkRetry || handOffToNext(state, outcomes) || !firstContinuesPaused) {
-            RouterTrialExecutor.RoutedTurn routed = new RouterTrialExecutor.RoutedTurn(
+            RoutedTurn routed = new RoutedTurn(
                     "", null, allSegments, List.of(), null, null, null, null, null, null);
             return timeline.appendRouterSegments(sessionId, seq, routed, written);
         }
@@ -1057,11 +1092,11 @@ public class MaReplyResumer {
          * 卡片仍是同一张；回复行已在上方落库，这里不再重复写。
          */
         int next = timeline.appendParticipantTurn(sessionId, seq, first.turn(), written);
-        List<RouterTrialExecutor.RouteSegment> rest = segmentsOf(outcomes.subList(1, outcomes.size()));
+        List<RouteSegment> rest = segmentsOf(outcomes.subList(1, outcomes.size()));
         if (rest.isEmpty()) {
             return next;
         }
-        RouterTrialExecutor.RoutedTurn routed = new RouterTrialExecutor.RoutedTurn(
+        RoutedTurn routed = new RoutedTurn(
                 "", null, rest, List.of(), null, null, null, null, null, null);
         return timeline.appendRouterSegments(sessionId, next, routed, written);
     }
@@ -1318,7 +1353,7 @@ public class MaReplyResumer {
      * @param member 成员
      * @return 分段；没有身份时 null（跳过行不建卡）
      */
-    private static RouterTrialExecutor.RouteSegment segmentOf(MaPauseMember member) {
+    private static RouteSegment segmentOf(MaPauseMember member) {
         if (member == null) {
             return null;
         }
@@ -1326,7 +1361,7 @@ public class MaReplyResumer {
         if (participant == null) {
             return null;
         }
-        return new RouterTrialExecutor.RouteSegment(member.getRouteLine(), member.getTurn(), member.getError(),
+        return new RouteSegment(member.getRouteLine(), member.getTurn(), member.getError(),
                 member.getChildren(), member.getReasoning(), member.getWorkflow(),
                 member.getConclusionName(), member.getConclusionReasoning(), participant,
                 // 停等时补写已跑完成员：判定短句与思考一起写回，否则刷新 / 回放整段消失
@@ -1343,7 +1378,7 @@ public class MaReplyResumer {
      * @param outcome 子结果
      * @return 分段；身份不可识别时 null
      */
-    private static RouterTrialExecutor.RouteSegment segmentOf(ChildOutcome outcome) {
+    private static RouteSegment segmentOf(ChildOutcome outcome) {
         if (outcome == null) {
             return null;
         }
@@ -1352,7 +1387,7 @@ public class MaReplyResumer {
             return null;
         }
         String line = outcome.intent().routeLine();
-        return new RouterTrialExecutor.RouteSegment(line, outcome.turn(), outcome.error(), outcome.children(),
+        return new RouteSegment(line, outcome.turn(), outcome.error(), outcome.children(),
                 outcome.reasoning(), outcome.workflow(), outcome.conclusionName(),
                 outcome.conclusionReasoning(), participant,
                 /*
@@ -1369,13 +1404,13 @@ public class MaReplyResumer {
      * @param outcomes 成员结果；可空
      * @return 分段列表；不会为 null
      */
-    private static List<RouterTrialExecutor.RouteSegment> segmentsOf(List<ChildOutcome> outcomes) {
+    private static List<RouteSegment> segmentsOf(List<ChildOutcome> outcomes) {
         if (outcomes == null || outcomes.isEmpty()) {
             return List.of();
         }
-        List<RouterTrialExecutor.RouteSegment> segments = new ArrayList<>();
+        List<RouteSegment> segments = new ArrayList<>();
         for (ChildOutcome outcome : outcomes) {
-            RouterTrialExecutor.RouteSegment segment = segmentOf(outcome);
+            RouteSegment segment = segmentOf(outcome);
             if (segment != null) {
                 segments.add(segment);
             }

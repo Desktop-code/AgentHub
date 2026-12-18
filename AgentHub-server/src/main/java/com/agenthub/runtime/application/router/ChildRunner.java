@@ -763,7 +763,8 @@ public class ChildRunner {
                                 sessionId, deadlineNanos, progress, trace, childParent,
                                 List.of(barrierIntent), runtime, pauseScope, new ArrayList<>(prior), null,
                                 leafChoice, gatePolicy, spec, null, false, List.copyOf(all), true, intents,
-                                nextPlanMemberLabel(members, barrier.key()), barrierBusyKeys(inFlight, missing));
+                                nextPlanMemberLabel(members, barrier.key()), barrierBusyKeys(inFlight, missing),
+                                false);
                         finishedOutcomes = barrierScope == null
                                 ? runBarrier.get()
                                 : WorkspaceScopeContext.call(barrierScope, runBarrier);
@@ -1082,7 +1083,7 @@ public class ChildRunner {
                         MaMainCorrectionTexts.alignedLine(nextLabel), verdict.thinking());
                 outcome = outcome.withMainNote(note);
                 visits.set(visits.size() - 1, outcome);
-                emitMainNote(progress, note);
+                MaMainCorrection.emitMainNote(progress, note);
                 return visits;
             }
             /*
@@ -1095,7 +1096,7 @@ public class ChildRunner {
                     verdict.thinking(), verdict.reason());
             outcome = outcome.withMainNote(note);
             visits.set(visits.size() - 1, outcome);
-            emitMainNote(progress, note);
+            MaMainCorrection.emitMainNote(progress, note);
             if (roundPlan.beginMainCorrection(member.key()) == null) {
                 throw new TrialFailure("主及时纠错要交回成员，但计划里找不到该成员");
             }
@@ -1579,9 +1580,30 @@ public class ChildRunner {
                                                String firstModelTextOverride, boolean leafChoice,
                                                GateReworkPolicy gatePolicy, MaRunSpec spec,
                                                List<MaPauseMember> stepSources, boolean resumePassFirst) {
+        return runFixedSequence(parent, modelUser, userText, userId, sessionId, deadlineNanos, progress,
+                trace, childParent, intents, runtime, pauseScope, seedPrior, firstModelTextOverride, leafChoice,
+                gatePolicy, spec, stepSources, resumePassFirst, false);
+    }
+
+    /**
+     * 串行执行（续跑可要求第一位改用「本轮已有交付」输入，不再套问句和选项）。
+     *
+     * @param roundDeliveryInput true 表示第一位用调用方给的输入，复检步也不再改回问句拼接
+     * @return 每位成员的结果，按实际执行顺序
+     */
+    public List<ChildOutcome> runFixedSequence(AgentDef parent, String modelUser, String userText, long userId,
+                                               long sessionId, long deadlineNanos, TrialProgress progress,
+                                               ObsTraceScope trace, Long childParent, List<RoutedIntent> intents,
+                                               AgentRuntimeConfig runtime, MaPauseScope pauseScope,
+                                               List<FixedSequenceContext.PriorStep> seedPrior,
+                                               String firstModelTextOverride, boolean leafChoice,
+                                               GateReworkPolicy gatePolicy, MaRunSpec spec,
+                                               List<MaPauseMember> stepSources, boolean resumePassFirst,
+                                               boolean roundDeliveryInput) {
         return runFixedSequenceInternal(parent, modelUser, userText, userId, sessionId, deadlineNanos, progress,
                 trace, childParent, intents, runtime, pauseScope, seedPrior, firstModelTextOverride, leafChoice,
-                gatePolicy, spec, stepSources, resumePassFirst, null, false, null, null, null);
+                gatePolicy, spec, stepSources, resumePassFirst, null, false, null, null, null,
+                roundDeliveryInput);
     }
 
     /**
@@ -1611,7 +1633,7 @@ public class ChildRunner {
                                                         List<MaPauseMember> stepSources, boolean resumePassFirst,
                                                         List<ChildOutcome> seedOutcomes, boolean forceHandoff,
                                                         List<RoutedIntent> pauseRoster, String handoffNextLabel,
-                                                        Set<String> reworkBusyKeys) {
+                                                        Set<String> reworkBusyKeys, boolean roundDeliveryInput) {
         List<SequenceStep> queue = buildResumeQueue(intents, stepSources, resumePassFirst);
         List<ChildOutcome> outcomes = new ArrayList<>();
         // 分段执行时把历史结果带进来：闸门回修要按成员键找到上一版交付物；
@@ -1677,7 +1699,7 @@ public class ChildRunner {
                 // 多步串行的输入固定为「本步子问 + 前面专家的成文结论」，不看上下文策略开关，
                 // 也不把工具 JSON / 父历史灌进去；并行不走本方法。单步交回既有解析。
                 String stepModelText = stepModelTextOf(step, userText, prior, outcomes, gatePolicy,
-                        handoffMulti, firstModelTextOverride, index);
+                        handoffMulti, firstModelTextOverride, index, roundDeliveryInput);
                 boolean isolate;
                 if (step.isRework()) {
                     // 补课 / 复检只给结构化缺口与上一轮产出，不允许再吃父历史
@@ -1797,9 +1819,8 @@ public class ChildRunner {
                  * 不会走到这里，行为与现网一致。
                  */
                 boolean pausedAtMember = pauseScope != null && leafChoice && capturedChoice() != null;
-                if (!pausedAtMember && gateResult != null && gateResult.displayLine().length() > 0
-                        && outcome.turn() != null) {
-                    // 检查的展示句由验收结果加原因生成，不另存一篇散文
+                if (gateResult != null && gateResult.displayLine().length() > 0 && outcome.turn() != null) {
+                    // 这次的展示句写在这次的终稿上。询问同时发生时也要留下，不能等停等把结论丢掉
                     outcome.turn().setMemberConclusion(gateResult.displayLine());
                 }
                 GateReworkPolicy.Decision gateDecision = null;
@@ -1955,24 +1976,30 @@ public class ChildRunner {
                         // 思考挂在短交接下面：直播与回放都先出这条短句，再出判定思考
                         outcome = outcome.withMainNote(mainNote);
                         outcomes.set(outcomes.size() - 1, outcome);
-                        emitMainNote(progress, mainNote);
+                        MaMainCorrection.emitMainNote(progress, mainNote);
                     }
                 }
                 if (planBound && !pausedAtMember && !step.stepKey().isEmpty()) {
                     roundPlan.afterStepAt(step.stepKey(), outcome);
                 }
                 if (pausedAtMember) {
+                    MaPauseSignal signal;
                     if (planBound) {
                         // 剩余队列按 SequenceStep 原样进快照，续跑才能重建补课 / 复检 / 主纠错
                         List<SequenceStep> remainingSteps = index + 1 < queue.size()
                                 ? new ArrayList<>(queue.subList(index + 1, queue.size()))
                                 : List.of();
-                        throw buildPlanPauseSnapshot(pauseScope, roundPlan, gatePolicy,
+                        signal = buildPlanPauseSnapshot(pauseScope, roundPlan, gatePolicy,
                                 pauseRoster != null ? pauseRoster : intents, step,
                                 remainingSteps, outcome, capturedChoice(), outcomes, sessionId, null,
                                 dynamicAddTrigger, dynamicAddReason);
+                    } else {
+                        signal = buildPauseSnapshot(pauseScope, intentsOf(queue), index, outcomes,
+                                capturedChoice(), sessionId);
                     }
-                    throw buildPauseSnapshot(pauseScope, intentsOf(queue), index, outcomes, capturedChoice(), sessionId);
+                    // 询问和结构化结论同时存在：结论留在这次的成员上，答完交付方式后才能交回或继续检查
+                    stampRecordedGate(signal, gateStep, gateResult);
+                    throw signal;
                 }
                 // 只交接成文结论：展示名不含 route_key；失败步只有一句短说明，不带异常原文和工具 JSON；
                 // 产物路径随结论一起交给下一手，工具原始日志 / 思考过程不进交接上下文
@@ -2284,6 +2311,30 @@ public class ChildRunner {
     }
 
     /**
+     * 把这一次已经给出的结构化闸门结论记在停等成员上。
+     *
+     * <p>成员同时询问时，闸门动作先不执行。结论必须留下，用户只选定交付方式后
+     * 才能按这份结论交回，而不是把上一步带来的缺口当成这次的不通过。
+     * 没有结构化结论时不写，老快照也就不会被回填。
+     *
+     * @param signal     即将抛出的停等；可空
+     * @param gateStep   这一步是不是闸门
+     * @param gateResult 这次采到的结论；没有时为空
+     */
+    private static void stampRecordedGate(MaPauseSignal signal, boolean gateStep, MaGateResult gateResult) {
+        if (!gateStep || signal == null || signal.state() == null || gateResult == null || !gateResult.usable()) {
+            return;
+        }
+        MaPauseMember paused = signal.state().getPausedMember();
+        if (paused == null) {
+            return;
+        }
+        paused.setRecordedVerdict(gateResult.verdict());
+        paused.setRecordedReason(gateResult.reason());
+        paused.setRecordedUnmet(new ArrayList<>(gateResult.unmet()));
+    }
+
+    /**
      * 把当前 SequenceStep 的类型与输入写进停等成员，续跑才能重建补课 / 复检 / 主纠错。
      *
      * @param member 停等成员
@@ -2311,12 +2362,19 @@ public class ChildRunner {
      * @param multiHandoff true 表示按「本步问题 + 前置结论」拼输入；false 表示普通单步，沿用既有父历史解析
      * @param firstModelTextOverride 续跑第一位覆盖
      * @param index                 队列下标
+     * @param roundDeliveryInput    true 表示第一位必须用覆盖输入：只选定了交付方式，不能再套问句
      * @return 模型输入；普通单步返回 null（沿用既有父历史解析）
      */
     private static String stepModelTextOf(SequenceStep step, String userText,
                                           List<FixedSequenceContext.PriorStep> prior,
                                           List<ChildOutcome> outcomes, GateReworkPolicy gatePolicy,
-                                          boolean multiHandoff, String firstModelTextOverride, int index) {
+                                          boolean multiHandoff, String firstModelTextOverride, int index,
+                                          boolean roundDeliveryInput) {
+        if (roundDeliveryInput && index == 0 && firstModelTextOverride != null
+                && !firstModelTextOverride.isBlank()) {
+            // 复检步原本会忽略覆盖、改走问句拼接。只选定交付方式时必须用已有交付，避免再问一遍
+            return firstModelTextOverride;
+        }
         if (step.kind() == SequenceKind.REWORK) {
             ChildOutcome before = latestOutcome(outcomes, step.stepKey());
             RoutedIntent gate = gatePolicy == null ? null : gatePolicy.intentOf(step.gateKey());
@@ -2392,94 +2450,6 @@ public class ChildRunner {
         if (scope == null || !leafChoice || capturedChoice() == null) {
             throw new TrialFailure("主及时纠错需要用户确认，但当前运行不允许停等");
         }
-    }
-
-    /**
-     * 直播侧落一条方案主短交接：身份 + 短句 + 判定思考。
-     *
-     * <p>顺序与回放一致（身份 → 短句 → 思考）：前端才能把这思考挂在这条短句下面。
-     * 每条交接用独立参与者 id，前一条的思考不会被后一条接走。
-     *
-     * @param progress 增量出口；可空
-     * @param note     短交接记录；可空
-     */
-    static void emitMainNote(TrialProgress progress, MaMainNote note) {
-        if (progress == null || note == null || note.line().isBlank()) {
-            return;
-        }
-        ParticipantView who = MaMainCorrection.noteParticipant(note);
-        /*
-         * 留一条可检索的短句出站记录：手测「开关开着却只看到机械交接」时，
-         * 先看这条日志能不能证明判定短句真的发给了直播出口，再决定查前端投影还是查判定。
-         * 只写身份、短句与思考长度，不写思考正文。
-         */
-        log.info("主及时纠错短句出站 participant={} kind={} line={} reasonChars={} reasoningChars={}",
-                who.id(), who.kind(), note.line(),
-                note.reason() == null ? 0 : note.reason().length(),
-                note.reasoning() == null ? 0 : note.reasoning().length());
-        /*
-         * 这一单元自带身份，不许被外层参与者包装器改挂。
-         *
-         * <p>短句常常是从外层方案的包装器里发出来的：包装器会在每次转发前先声明「这段是方案的」，
-         * 短句帧因此被改挂回方案，随后紧跟的确认卡也继承方案身份。投影按「成员访次 / 短句身份」
-         * 认人，两边都对不上就会把卡丢掉——现象正是「直播里名单出来了，名单下面没有确认卡，
-         * 刷新回放却有」。这里把「身份 → 短句 → 判定思考 → 终态」整段夹住，
-         * 期间任何包装器只转发、不改挂，直播与落库读到的都是这条短句自己的身份。
-         */
-        NestedAttribution.pin(() -> {
-            progress.beginParticipant(who);
-            progress.attributeParticipant(who.id());
-            // 严重偏离时把判定依据接在短句后面同一路下发：前端按同一段正文渲染在短句下方
-            progress.route(note.displayLine());
-            if (note.reasoning() != null) {
-                // 判定思考是整段收完的，不该按流式跟滚铺开；与汇总结论的思考同一出口
-                progress.reasoningPinned(note.reasoning());
-            }
-            progress.endParticipant(who, "done", null);
-        });
-    }
-
-    /**
-     * 直播侧落一条方案主短交接，并在同一身份下挂它的停等选项。
-     *
-     * <p>为什么选项要跟短句一起发：动态补人的确认卡问的是「要不要补这位」，
-     * 它不是任何成员访次，只能挂在「准备补谁 + 这一版名单」那条短句下面。
-     * 两张帧必须在同一个身份单元里写出：短句发完就解开会话身份的话，
-     * 紧接着的选项会被外层包装器改挂回方案，投影认不出这条短句，卡就被丢掉
-     * （直播没有、刷新却有）。这里把选项并进同一段夹持，直播与刷新回放读同一份位置。
-     *
-     * @param progress 增量出口；可空
-     * @param note     短交接记录；可空
-     * @param choice   紧跟短句的停等选项；空表示只发短句
-     */
-    static void emitMainNote(TrialProgress progress, MaMainNote note, AgentChoice choice) {
-        if (choice == null) {
-            emitMainNote(progress, note);
-            return;
-        }
-        if (progress == null || note == null || note.line().isBlank()) {
-            return;
-        }
-        ParticipantView who = MaMainCorrection.noteParticipant(note);
-        log.info("主及时纠错短句出站 participant={} kind={} line={} reasonChars={} reasoningChars={} choice=1",
-                who.id(), who.kind(), note.line(),
-                note.reason() == null ? 0 : note.reason().length(),
-                note.reasoning() == null ? 0 : note.reasoning().length());
-        // 与两参版本同一段夹持：身份 → 短句 → 思考 → 终态 → 选项，全程只转发不改挂
-        NestedAttribution.pin(() -> {
-            progress.beginParticipant(who);
-            progress.attributeParticipant(who.id());
-            progress.route(note.displayLine());
-            if (note.reasoning() != null) {
-                progress.reasoningPinned(note.reasoning());
-            }
-            progress.endParticipant(who, "done", null);
-            /*
-             * 选项排在终态之后：投影按帧顺序读时，「短句 → 名单 → 卡」与刷新回放完全一致，
-             * 不会因为卡先到、短句后到而在直播里短暂画到别处。
-             */
-            progress.choice(choice);
-        });
     }
 
     /**

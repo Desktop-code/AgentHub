@@ -7,6 +7,7 @@ import com.agenthub.agent.domain.model.AgentStatus;
 import com.agenthub.agent.domain.repository.AgentDefRepository;
 import com.agenthub.agent.domain.repository.AgentRouteRepository;
 import com.agenthub.runtime.application.prompt.SystemPromptAssembler;
+import com.agenthub.runtime.application.router.RoutedTurn;
 import com.agenthub.runtime.domain.model.EffectiveLimits;
 import com.agenthub.runtime.domain.model.TrialPlan;
 import com.agenthub.runtime.domain.model.TrialTurn;
@@ -120,7 +121,7 @@ class AllowOrchestratedRoutingTest {
         addChild(parent, "blocked", 11L, 0);
         when(react.execute(any(), anyString(), anyLong(), anyLong(), any())).thenReturn(turn("允许的子答"));
 
-        RouterTrialExecutor.RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 32L);
+        RoutedTurn routed = executor.execute(parent, "用户原问", 7L, 32L);
 
         // 只执行允许的那一个；被关的不能假扇出
         verify(react, times(1)).execute(any(), anyString(), anyLong(), anyLong(), any());

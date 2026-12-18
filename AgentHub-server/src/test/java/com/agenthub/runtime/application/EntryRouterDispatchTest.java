@@ -9,6 +9,7 @@ import com.agenthub.agent.domain.repository.AgentDefRepository;
 import com.agenthub.agent.domain.repository.AgentRouteRepository;
 import com.agenthub.runtime.application.prompt.SystemPromptAssembler;
 import com.agenthub.runtime.application.router.Candidate;
+import com.agenthub.runtime.application.router.RoutedTurn;
 import com.agenthub.runtime.application.router.RouterTexts;
 import com.agenthub.runtime.application.router.SchemePlanCoordinator;
 import com.agenthub.runtime.domain.model.EffectiveLimits;
@@ -142,7 +143,7 @@ class EntryRouterDispatchTest {
      */
     @Test
     void namedSchemeIsNotStolenByKnowledgeExpert() {
-        RouterTrialExecutor.RoutedTurn turn = executor.execute(parent(), entry(), NAMED, NAMED, 7L, 1L, null, null);
+        RoutedTurn turn = executor.execute(parent(), entry(), NAMED, NAMED, 7L, 1L, null, null);
 
         assertTrue(turn.summary().contains("企业综合台"), turn.summary());
         assertFalse(turn.summary().contains("知识问答"), turn.summary());
@@ -157,7 +158,7 @@ class EntryRouterDispatchTest {
     /** 没点名，但制度与报告两项都在：同样交给综合台，不留下模型选中的知识问答。 */
     @Test
     void twoDeliverablesGoToSchemeEvenIfModelPicksOneExpert() {
-        RouterTrialExecutor.RoutedTurn turn = executor.execute(parent(), entry(), MULTI, MULTI, 7L, 2L, null, null);
+        RoutedTurn turn = executor.execute(parent(), entry(), MULTI, MULTI, 7L, 2L, null, null);
 
         assertTrue(turn.summary().contains("企业综合台"), turn.summary());
         assertFalse(turn.summary().contains("知识问答"), turn.summary());
@@ -166,7 +167,7 @@ class EntryRouterDispatchTest {
     /** 只问制度：不塞进综合台，模型选中的知识问答可以留下。 */
     @Test
     void singlePolicyQuestionCanStayWithExpert() {
-        RouterTrialExecutor.RoutedTurn turn = executor.execute(parent(), entry(), SINGLE, SINGLE, 7L, 3L, null, null);
+        RoutedTurn turn = executor.execute(parent(), entry(), SINGLE, SINGLE, 7L, 3L, null, null);
 
         assertTrue(turn.summary().contains("知识问答"), turn.summary());
         assertFalse(turn.summary().contains("企业综合台"), turn.summary());
@@ -175,7 +176,7 @@ class EntryRouterDispatchTest {
     /** 闲聊仍走接待助手；入口提示词里写着点名方案的规则，但不因此改派。 */
     @Test
     void greetingStaysWithAssistant() {
-        RouterTrialExecutor.RoutedTurn turn = executor.execute(parent(), entry(), "你好", "你好", 7L, 4L, null, null);
+        RoutedTurn turn = executor.execute(parent(), entry(), "你好", "你好", 7L, 4L, null, null);
 
         assertTrue(turn.summary().contains("接待助手"), turn.summary());
         String prompt = String.join("\n", captureJudge().prompts);
@@ -190,7 +191,7 @@ class EntryRouterDispatchTest {
                 runtime("ROUTER_PARALLEL"), List.of(agentRow(KNOWLEDGE_ID, "knowledge", 1)),
                 null, 99L, false);
 
-        RouterTrialExecutor.RoutedTurn turn = executor.execute(parent(), ordinary, NAMED, NAMED, 7L, 5L, null, null);
+        RoutedTurn turn = executor.execute(parent(), ordinary, NAMED, NAMED, 7L, 5L, null, null);
 
         // 名单由方案主给出：普通方案不再按入口点名纠偏，也不再调判路由
         assertTrue(turn.summary().contains("知识问答"), turn.summary());

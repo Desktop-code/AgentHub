@@ -1,6 +1,8 @@
 package com.agenthub.runtime.application;
 
 import com.agenthub.runtime.application.router.NestedRoute;
+import com.agenthub.runtime.application.router.RouteSegment;
+import com.agenthub.runtime.application.router.RoutedTurn;
 import com.agenthub.runtime.domain.model.EventType;
 import com.agenthub.runtime.domain.model.RunEvent;
 import com.agenthub.runtime.domain.model.TrialTurn;
@@ -43,11 +45,11 @@ class TrialTimelineWriterNestedConclusionTest {
      */
     @Test
     void nestedConclusionIsWrittenAfterSchemeChildren() {
-        RouterTrialExecutor.RouteSegment scheme = new RouterTrialExecutor.RouteSegment(
+        RouteSegment scheme = new RouteSegment(
                 "路由到 企业综合台（enterprise），依据：用户点名了该方案", turn("方案总答"), null,
                 List.of(new NestedRoute("路由到 制度知识专家（policy），依据：查制度", turn("制度要点"), null)),
                 "先分给制度知识专家", null, "企业综合台", "把两位子专家的结论合成一段总述");
-        RouterTrialExecutor.RoutedTurn routed = new RouterTrialExecutor.RoutedTurn(
+        RoutedTurn routed = new RoutedTurn(
                 "多意图路由×2", "已拆成 2 个问题", List.of(scheme), List.of(), turn("拼接终答"), null);
 
         List<RunEvent> written = new ArrayList<>();
@@ -77,13 +79,13 @@ class TrialTimelineWriterNestedConclusionTest {
      */
     @Test
     void summaryBodyPrecedesTheNextQuestion() {
-        RouterTrialExecutor.RouteSegment scheme = new RouterTrialExecutor.RouteSegment(
+        RouteSegment scheme = new RouteSegment(
                 "路由到 综合台（scheme），依据：整理制度", turn("汇总正文：年假规则与报告已就绪"), null,
                 List.of(new NestedRoute("路由到 制度知识专家（policy），依据：查制度", turn("制度要点"), null)),
                 null, null, "综合台", "收成一段");
-        RouterTrialExecutor.RouteSegment flow = new RouterTrialExecutor.RouteSegment(
+        RouteSegment flow = new RouteSegment(
                 "路由到 制度要点与报告（wf）", turn("工作流已跑完"), null);
-        RouterTrialExecutor.RoutedTurn routed = new RouterTrialExecutor.RoutedTurn(
+        RoutedTurn routed = new RoutedTurn(
                 "已拆成 2 个问题", "已拆成 2 个问题", List.of(scheme, flow), List.of(),
                 turn("### 综合台\n汇总正文：年假规则与报告已就绪"), null);
 
@@ -103,11 +105,11 @@ class TrialTimelineWriterNestedConclusionTest {
      */
     @Test
     void nestedConclusionGivesWayToOuterConclusion() {
-        RouterTrialExecutor.RouteSegment scheme = new RouterTrialExecutor.RouteSegment(
+        RouteSegment scheme = new RouteSegment(
                 "路由到 企业综合台（enterprise），依据：用户点名了该方案", turn("方案总答"), null,
                 List.of(new NestedRoute("路由到 制度知识专家（policy），依据：查制度", turn("制度要点"), null)),
                 null, null, "企业综合台", "内层汇总推理");
-        RouterTrialExecutor.RoutedTurn routed = new RouterTrialExecutor.RoutedTurn(
+        RoutedTurn routed = new RoutedTurn(
                 "路由到 企业综合台", null, List.of(scheme), List.of(), turn("终答"), null)
                 .withNotes(null, "企业综合台", "外层汇总推理");
 
@@ -123,11 +125,11 @@ class TrialTimelineWriterNestedConclusionTest {
      */
     @Test
     void nestedConclusionStaysWhenOuterHasAnotherName() {
-        RouterTrialExecutor.RouteSegment scheme = new RouterTrialExecutor.RouteSegment(
+        RouteSegment scheme = new RouteSegment(
                 "路由到 企业综合台（enterprise），依据：用户点名了该方案", turn("方案总答"), null,
                 List.of(new NestedRoute("路由到 制度知识专家（policy），依据：查制度", turn("制度要点"), null)),
                 null, null, "企业综合台", "内层汇总推理");
-        RouterTrialExecutor.RoutedTurn routed = new RouterTrialExecutor.RoutedTurn(
+        RoutedTurn routed = new RoutedTurn(
                 "已判定 2 个意图", null, List.of(scheme), List.of(), turn("入口汇总"), null)
                 .withNotes(null, "默认接待", "入口汇总推理");
 
@@ -143,11 +145,11 @@ class TrialTimelineWriterNestedConclusionTest {
      */
     @Test
     void noConclusionMarkWhenSchemeDidNotReallySummarize() {
-        RouterTrialExecutor.RouteSegment scheme = new RouterTrialExecutor.RouteSegment(
+        RouteSegment scheme = new RouteSegment(
                 "路由到 企业综合台（enterprise），依据：用户点名了该方案", turn("拼接终答"), null,
                 List.of(new NestedRoute("路由到 制度知识专家（policy），依据：查制度", turn("制度要点"), null)),
                 null, null, null, null);
-        RouterTrialExecutor.RoutedTurn routed = new RouterTrialExecutor.RoutedTurn(
+        RoutedTurn routed = new RoutedTurn(
                 "路由到 企业综合台", null, List.of(scheme), List.of(), turn("拼接终答"), null);
 
         List<RunEvent> written = new ArrayList<>();
@@ -163,11 +165,11 @@ class TrialTimelineWriterNestedConclusionTest {
     @Test
     void roundCloseoutFollowsSchemeCardsAndIsNotTheConcatDraft() {
         String closeout = "文件车间\n目录清单已列出。\n\n数据车间\n汇总表已写出。";
-        RouterTrialExecutor.RouteSegment file = new RouterTrialExecutor.RouteSegment(
+        RouteSegment file = new RouteSegment(
                 "路由到 文件车间（ws_file）", turn("### 清单专家\n目录清单表已列出全部文件。"), null);
-        RouterTrialExecutor.RouteSegment data = new RouterTrialExecutor.RouteSegment(
+        RouteSegment data = new RouteSegment(
                 "路由到 数据车间（ws_data）", turn("### 汇总专家\n数据汇总很长。"), null);
-        RouterTrialExecutor.RoutedTurn routed = new RouterTrialExecutor.RoutedTurn(
+        RoutedTurn routed = new RoutedTurn(
                 "已拆成 2 个问题", "已拆成 2 个问题", List.of(file, data), List.of(), turn(closeout), null)
                 .withNotes(null, "企业综合台", null);
 

@@ -13,12 +13,15 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 import java.util.Optional;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.nullable;
+import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -109,6 +112,73 @@ class MaWaitStopJudgeTest {
         when(react.evaluateWaitStop(any(MeterScope.class), anyString(), anyString(), any(EffectiveLimits.class)))
                 .thenThrow(new IllegalStateException("boom"));
         assertFalse(judge.shouldStop(null, null, 7L, 51L, "要不要加音效？", List.of("加音效"), "嗯"));
+    }
+
+    /** 内容到达判定必须带上平台前缀，否则守卫会把裸提示直接拦下。 */
+    @Test
+    void answerReadyCallCarriesPlatformPrefix() {
+        when(router.resolveRouterModel(nullable(AgentDef.class), nullable(MaRunSpec.class)))
+                .thenReturn(Optional.of(3L));
+        when(react.systemPromptWithPrefix(anyString()))
+                .thenAnswer(invocation -> "【平台前缀】\n" + invocation.getArgument(0));
+        when(react.evaluateAnswerReady(any(MeterScope.class), anyString(), anyString(), any(EffectiveLimits.class)))
+                .thenReturn("{\"decision\":\"NEXT_MESSAGE\"}");
+
+        assertTrue(judge.awaitsNextMessage(null, null, 7L, 51L, "材料怎么给我？",
+                List.of("下一条再给", "现在就定"), "下一条再给"));
+
+        verify(react).systemPromptWithPrefix(argThat(body -> body.contains("NEXT_MESSAGE") && body.contains("CONTENT")));
+        verify(react).evaluateAnswerReady(any(MeterScope.class), startsWith("【平台前缀】"),
+                anyString(), any(EffectiveLimits.class));
+    }
+
+    /** 模型明确说内容已经在这次选择里：可以继续，不等下一条。 */
+    @Test
+    void answerReadyContentDoesNotWait() {
+        when(router.resolveRouterModel(nullable(AgentDef.class), nullable(MaRunSpec.class)))
+                .thenReturn(Optional.of(3L));
+        when(react.systemPromptWithPrefix(anyString())).thenAnswer(invocation -> invocation.getArgument(0));
+        when(react.evaluateAnswerReady(any(MeterScope.class), anyString(), anyString(), any(EffectiveLimits.class)))
+                .thenReturn("{\"decision\":\"CONTENT\"}");
+
+        assertFalse(judge.awaitsNextMessage(null, null, 7L, 51L, "用哪种做法？",
+                List.of("方案甲", "方案乙"), "方案甲"));
+    }
+
+    /** 只选定交付方式不是等用户下一条，也不是内容已经在这次选择里。 */
+    @Test
+    void answerReadyRoundDoesNotWaitForTheUserToPaste() {
+        when(router.resolveRouterModel(nullable(AgentDef.class), nullable(MaRunSpec.class)))
+                .thenReturn(Optional.of(3L));
+        when(react.systemPromptWithPrefix(anyString())).thenAnswer(invocation -> invocation.getArgument(0));
+        when(react.evaluateAnswerReady(any(MeterScope.class), anyString(), anyString(), any(EffectiveLimits.class)))
+                .thenReturn("{\"decision\":\"ROUND\"}");
+
+        assertEquals(MaWaitStopTexts.AnswerArrival.ROUND,
+                judge.arrival(null, null, 7L, 51L, "材料怎么给我？", List.of("贴进正文"), "贴进正文"));
+        assertFalse(judge.awaitsNextMessage(null, null, 7L, 51L, "材料怎么给我？",
+                List.of("贴进正文"), "贴进正文"));
+    }
+
+    /** 没绑定模型、出站失败、输出不成契约：都按内容未到等待，不能当成已经带来内容。 */
+    @Test
+    void answerReadyFailureWaitsInsteadOfAssumingContentArrived() {
+        when(router.resolveRouterModel(nullable(AgentDef.class), nullable(MaRunSpec.class)))
+                .thenReturn(Optional.empty());
+        assertTrue(judge.awaitsNextMessage(null, null, 7L, 51L, "材料怎么给我？", List.of("稍后给"), "稍后给"));
+        verify(react, never()).evaluateAnswerReady(any(MeterScope.class), anyString(), anyString(),
+                any(EffectiveLimits.class));
+
+        when(router.resolveRouterModel(nullable(AgentDef.class), nullable(MaRunSpec.class)))
+                .thenReturn(Optional.of(3L));
+        when(react.systemPromptWithPrefix(anyString())).thenAnswer(invocation -> invocation.getArgument(0));
+        when(react.evaluateAnswerReady(any(MeterScope.class), anyString(), anyString(), any(EffectiveLimits.class)))
+                .thenThrow(new TrialFailure("系统提示词未带平台前缀"));
+        assertTrue(judge.awaitsNextMessage(null, null, 7L, 51L, "材料怎么给我？", List.of("稍后给"), "稍后给"));
+
+        when(react.evaluateAnswerReady(any(MeterScope.class), anyString(), anyString(), any(EffectiveLimits.class)))
+                .thenReturn("看情况吧");
+        assertTrue(judge.awaitsNextMessage(null, null, 7L, 51L, "材料怎么给我？", List.of("稍后给"), "稍后给"));
     }
 
     /** 空回复不判定、不发出站。 */
