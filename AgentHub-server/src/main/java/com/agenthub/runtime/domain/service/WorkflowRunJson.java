@@ -223,8 +223,9 @@ public final class WorkflowRunJson {
      * 又会在多节点 / 长代码时把整份 JSON 顶过截断线。刷新回放由服务端按 {@code runId}
      * 现算（同一套节点取文口径），因此这里只要留下卡片骨架与指针。
      *
-     * <p>返回值保证是合法 JSON 且不超过 {@link #STORAGE_LIMIT}：超限时依次丢过程步、
-     * 压正文、最后只留卡头，绝不返回半截字符串。
+     * <p>返回值保证是合法 JSON 且不超过 {@link #STORAGE_LIMIT}：超限时依次压正文、
+     * 收过程、最后才丢节点表。过程步是节点里「思考与工具执行过程」的唯一落库来源，
+     * 不能因为骨架刚好比上限多几十个字就整卡剥掉。绝不返回半截字符串。
      *
      * @param view 执行卡片视图；可空
      * @return 紧凑 JSON；视图为空时为空串
@@ -359,9 +360,11 @@ public final class WorkflowRunJson {
     /**
      * 逐档压缩到给定上限以内。
      *
-     * <p>顺序是有意为之：<b>先丢过程、再压正文、最后丢节点表</b>。
-     * 过程是可选细节；正文是用户已经看过的字（尽量保留）；节点状态是卡片的结构，
-     * 只有在前两者都压到极限仍超限时才放弃（此时读侧仍能按 runId 补回节点）。
+     * <p>顺序是有意为之：<b>先压正文、再收过程、最后丢节点表</b>。
+     * 卡级正文刷新后仍可按节点产出补回一部分，节点里的思考步却只活在这份骨架里；
+     * 先剥过程会让「跑完还能看见的思考」在落库这一拍整卡消失。
+     * 节点状态是卡片的结构，只有正文和过程都收到极限仍超限时才放弃
+     * （此时读侧仍能按 runId 补回节点）。
      *
      * @param body  卡片 JSON（原地修改）
      * @param limit 字符上限
@@ -372,23 +375,43 @@ public final class WorkflowRunJson {
         if (text.isEmpty() || text.length() <= limit) {
             return text;
         }
-        // 1) 过程整块丢掉：节点状态 / 正文 / 选项仍在
-        if (stripAllSteps(body)) {
-            text = write(body);
-            if (text.length() <= limit) {
-                return text;
-            }
-        }
-        // 2) 正文逐档压缩
+        /*
+         * 1) 先压卡级正文。节点正文不进骨架，刷新后按 run 现算；
+         * 卡级 answer 收短不会让节点里的思考折叠一起消失。
+         */
         String answer = body.path("answer").asText("");
         for (int cap : ANSWER_FALLBACKS) {
+            if (answer.length() <= cap) {
+                continue;
+            }
             body.put("answer", clipRaw(answer, cap));
             text = write(body);
             if (text.length() <= limit) {
                 return text;
             }
         }
-        // 3) 极端兜底：只留卡头，节点表整个不要（读侧仍按 runId 现算）
+        // 2) 过程再收一档：每条截短，给思考步腾位置
+        if (shrinkStepContents(body, 160)) {
+            text = write(body);
+            if (text.length() <= limit) {
+                return text;
+            }
+        }
+        // 3) 工具步让位：折叠只认非空 REASONING，先保住思考
+        if (keepReasoningSteps(body)) {
+            text = write(body);
+            if (text.length() <= limit) {
+                return text;
+            }
+        }
+        // 4) 仍超限才整卡丢掉过程：此时骨架已经压到正文下限
+        if (stripAllSteps(body)) {
+            text = write(body);
+            if (text.length() <= limit) {
+                return text;
+            }
+        }
+        // 5) 极端兜底：只留卡头，节点表整个不要（读侧仍按 runId 现算）
         body.remove("nodes");
         body.remove("choice");
         body.remove("limits");
@@ -396,8 +419,91 @@ public final class WorkflowRunJson {
         if (text.length() <= limit) {
             return text;
         }
-        // 4) 理论不可达（卡头只有几个短字段）：留空表示不可安全落库
+        // 6) 理论不可达（卡头只有几个短字段）：留空表示不可安全落库
         return "";
+    }
+
+    /**
+     * 把各节点过程步再截短一档。已经短于上限的不动。
+     *
+     * @param body 卡片 JSON（原地修改）
+     * @param max  单条过程的字符上限
+     * @return 是否真的截过
+     */
+    private static boolean shrinkStepContents(ObjectNode body, int max) {
+        boolean changed = false;
+        JsonNode nodes = body.get("nodes");
+        if (!(nodes instanceof ArrayNode list) || max <= 0) {
+            return false;
+        }
+        for (JsonNode item : list) {
+            if (!(item instanceof ObjectNode node)) {
+                continue;
+            }
+            JsonNode steps = node.get("steps");
+            if (!(steps instanceof ArrayNode stepList)) {
+                continue;
+            }
+            for (JsonNode step : stepList) {
+                if (!(step instanceof ObjectNode one)) {
+                    continue;
+                }
+                String content = one.path("content").asText("");
+                if (content.length() > max) {
+                    one.put("content", clipRaw(content, max));
+                    changed = true;
+                }
+            }
+        }
+        return changed;
+    }
+
+    /**
+     * 超限时丢掉工具步，只留非空思考步。
+     *
+     * <p>前端画节点里的「思考与工具执行过程」只看 REASONING 正文；
+     * 工具胶囊可以在刷新后缺席，思考折叠不能整卡消失。
+     *
+     * @param body 卡片 JSON（原地修改）
+     * @return 是否真的删过工具步或空思考
+     */
+    private static boolean keepReasoningSteps(ObjectNode body) {
+        boolean changed = false;
+        JsonNode nodes = body.get("nodes");
+        if (!(nodes instanceof ArrayNode list)) {
+            return false;
+        }
+        for (JsonNode item : list) {
+            if (!(item instanceof ObjectNode node)) {
+                continue;
+            }
+            JsonNode steps = node.get("steps");
+            if (!(steps instanceof ArrayNode stepList) || stepList.isEmpty()) {
+                continue;
+            }
+            ArrayNode kept = JSON.createArrayNode();
+            for (JsonNode step : stepList) {
+                if (!(step instanceof ObjectNode one)) {
+                    continue;
+                }
+                String type = one.path("type").asText("").trim().toUpperCase();
+                String content = one.path("content").asText("");
+                if ("REASONING".equals(type) && !content.isBlank()) {
+                    kept.add(one);
+                } else {
+                    changed = true;
+                }
+            }
+            if (kept.isEmpty()) {
+                if (node.has("steps")) {
+                    node.remove("steps");
+                    changed = true;
+                }
+            } else if (kept.size() != stepList.size()) {
+                node.set("steps", kept);
+            }
+        }
+        return changed;
     }
 
     /** 一次清掉所有节点的过程步；返回是否真的删过。 */

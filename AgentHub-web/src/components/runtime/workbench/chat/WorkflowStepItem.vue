@@ -33,8 +33,9 @@
       />
       <!--
         节点内分三层，各占各的显示范围：
-        1) 过程（思考）单独一块折叠区——运行中且尚未出现工具步时自动展开，
-           思考这一拍结束（工具出现）或节点结束后自动收起，用户点过就以点击为准；
+        1) 过程（思考）单独一块折叠区——直播里思考还在输出时保持展开，
+           工具开始调用不因此收起；正文、报错或产物出现后自动收起。
+           刷新时工具已经在节点上、以及节点结束 / 回放，默认收起。用户点过就以点击为准；
         2) 工具胶囊放在折叠外，折叠里只留思考正文；
         3) 正文单独进四行窗口，超出才出「展开全文」。
       -->
@@ -146,8 +147,14 @@ import {
 import {
   BOX_MAX_LINES,
   answerClampOf,
-  bodyExpandAction
+  bodyExpandAction,
+  toolsAlreadyThereOnFirstSight
 } from '@/components/runtime/workbench/workbenchContentBox'
+import {
+  wfNodeHasTool,
+  wfNodeThinkOpenByDefault,
+  wfNodeThinkResultShown
+} from '@/components/runtime/workbench/chat/workflowNodeThinkFold'
 import { workflowNodeToolLabel } from '@/components/runtime/workbench/workbenchWorkflowNode'
 import { presentToolDetail, toolFaceName } from '@/components/runtime/workbench/workbenchToolPill'
 
@@ -259,14 +266,40 @@ const markdownHtml = computed(() =>
   )
 )
 
-/** 这个节点是否已经出现工具步 */
-const hasToolStep = computed(() => {
-  const steps = Array.isArray(props.node.steps) ? props.node.steps : []
-  return steps.some((step) => step.type === 'TOOL')
-})
+/** 打开这个节点时，工具是不是已经在上面。只记第一次，直播后到的工具不能改成「当时就有」 */
+const toolFirstSight = new Map<string, boolean>()
 
-/** 未操作时的默认态：三拍口径——节点仍在跑、且还没出现工具步才展开思考 */
-const thinkOpenByDefault = computed(() => running.value && !hasToolStep.value)
+/** 这个节点是否已经出现工具（图上 TOOL 节点，或 AGENT 节点过程里的 TOOL 步） */
+const hasTool = computed(() => wfNodeHasTool(props.node))
+
+/**
+ * 打开这个节点的那一刻，工具是不是已经在上面。
+ *
+ * <p>只记第一次。直播里工具是后出现的，这里保持 false，思考不因此收起。
+ * 刷新第一次投影就已经有工具，这里为 true。
+ *
+ * @return true 表示应按刷新口径，有工具就收起思考
+ */
+function toolsAlreadyThere(): boolean {
+  return toolsAlreadyThereOnFirstSight(toolFirstSight, nodeKey.value, hasTool.value)
+}
+
+/**
+ * 未操作时的默认态。
+ *
+ * <p>直播：思考还在写时展开，工具开始或返回都不收，正文 / 报错 / 产物出现后再收。
+ * 刷新：打开时工具已经在，保持收起。节点结束或回放一律收起。
+ * 工具胶囊不读这个结果，避免思考展开时把「正在调用」藏掉。
+ */
+const thinkOpenByDefault = computed(() =>
+  wfNodeThinkOpenByDefault(
+    running.value,
+    props.turn.status === 'streaming',
+    hasTool.value,
+    wfNodeThinkResultShown(props.node),
+    toolsAlreadyThere()
+  )
+)
 
 /** 过程区当前是否展开：用户点过就以点击为准 */
 const thinkOpen = computed(() =>

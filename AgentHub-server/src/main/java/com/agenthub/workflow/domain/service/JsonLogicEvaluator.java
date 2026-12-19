@@ -17,7 +17,8 @@ import java.util.List;
  * JSONLogic 安全子集求值器。所属域：workflow 的 domain。
  * <p>为什么不用 SpEL / 脚本引擎：租户可编辑的表达式一旦能反射或加载类就是 RCE 面。
  * 这里只实现白名单算子，未知算子直接报中文错误，宁可不支持也不放行。
- * <p>支持算子：{@code var missing in == != === !== > >= < <= and or ! !! cat + - * / % min max merge if}。
+ * <p>支持算子：{@code var missing in wordIn == != === !== > >= < <= and or ! !! cat + - * / % min max merge if}。
+ * {@code in} 对文本仍是子串包含；{@code wordIn} 对文本按整词判断，并忽略文件名和路径里的片段。
  * <p>复杂度防护：递归深度上限 {@link #MAX_DEPTH}，超限抛 {@link IllegalArgumentException}。
  * <p>线程安全：无状态静态方法；内部 {@link ObjectMapper} 只用其节点工厂/转换，线程安全。
  */
@@ -130,6 +131,10 @@ public final class JsonLogicEvaluator {
                 return BooleanNode.valueOf(truthy(value(args, 0, data, depth)));
             case "in":
                 return BooleanNode.valueOf(in(value(args, 0, data, depth), value(args, 1, data, depth)));
+            case "wordIn":
+                // 整词判断走独立算子，共用 in 继续保持原来的子串包含
+                return BooleanNode.valueOf(JsonLogicWordMatch.contains(
+                        value(args, 0, data, depth), value(args, 1, data, depth)));
             case "cat":
                 return TextNode.valueOf(cat(args, data, depth));
             case "+":

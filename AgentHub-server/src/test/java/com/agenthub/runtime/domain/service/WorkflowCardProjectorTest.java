@@ -77,6 +77,59 @@ class WorkflowCardProjectorTest {
         assertEquals("WAITING_REPLY", view.status());
     }
 
+    /**
+     * 节点真正产出过思考时，运行中和收口后的卡片都要把 REASONING 挂在该节点上。
+     * 前端只在节点有非空推理正文时才画「思考与工具执行过程」。
+     */
+    @Test
+    void liveReasoningStaysOnRunningAndFinishedNode() {
+        RecordingProgress progress = new RecordingProgress();
+        WorkflowCardProjector projector = new WorkflowCardProjector("小游戏研发", "mini_game_dev",
+                progress, JSON);
+        WorkflowNode design = node("n2", "play_design", "玩法设计", "AGENT");
+        projector.runStarted(List.of(node("n1", "start", "开始", "START"), design,
+                node("n3", "end", "结束", "END")), List.of(pending("n1"), pending("n2"), pending("n3")));
+        projector.nodeChanged(design, row("n2", "RUNNING", null));
+        projector.reasoning("play_design", "先把目标和验收标准写清楚");
+        // 思考增量会降频推送；再报一次运行中，保证这一拍快照带上刚写下的过程
+        projector.nodeChanged(design, row("n2", "RUNNING", null));
+
+        WorkflowRunView running = progress.last();
+        WorkflowRunView.Node live = running.nodes().get(0);
+        assertEquals("RUNNING", live.status());
+        assertEquals(1, live.steps().size());
+        assertEquals("REASONING", live.steps().get(0).type());
+        assertTrue(live.steps().get(0).content().contains("验收标准"), live.steps().get(0).content());
+
+        projector.nodeChanged(design, row("n2", "SUCCESS", "{\"text\":\"规则已定稿\"}"));
+        WorkflowRun run = new WorkflowRun();
+        run.setId(30L);
+        run.setStatus("PAUSED_HUMAN");
+        WorkflowRunView finished = projector.finish(run, "等待人工处理");
+        WorkflowRunView.Node done = finished.nodes().stream()
+                .filter(item -> "play_design".equals(item.code()))
+                .findFirst()
+                .orElseThrow();
+        assertEquals("SUCCESS", done.status());
+        assertEquals(1, done.steps().size(), "收口后节点里的思考不能丢");
+        assertTrue(done.steps().get(0).content().contains("验收标准"));
+    }
+
+    /** 节点没有产生过思考时，投影不补空的过程步，前端也就不会画出空折叠。 */
+    @Test
+    void nodeWithoutReasoningKeepsEmptySteps() {
+        RecordingProgress progress = new RecordingProgress();
+        WorkflowCardProjector projector = new WorkflowCardProjector("小游戏研发", "mini_game_dev",
+                progress, JSON);
+        WorkflowNode design = node("n2", "play_design", "玩法设计", "AGENT");
+        projector.runStarted(List.of(node("n1", "start", "开始", "START"), design),
+                List.of(pending("n1"), pending("n2")));
+        projector.nodeChanged(design, row("n2", "SUCCESS", "{\"text\":\"规则已定稿\"}"));
+
+        WorkflowRunView.Node done = progress.last().nodes().get(0);
+        assertTrue(done.steps().isEmpty(), "没思考过的节点不能凭空多出过程步");
+    }
+
     /** 续跑：上一轮已成功的节点不再重复追加，新完成的节点接在上一轮正文后面。 */
     @Test
     void resumeAppendsAfterPreviousAnswerWithoutRepeating() {
