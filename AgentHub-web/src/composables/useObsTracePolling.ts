@@ -46,8 +46,8 @@ export interface ObsTracePollingOptions {
   /** 结束后补拍延迟，默认 900ms */
   settleMs?: number
   /**
-   * 页签是否在前台。缺省视为一直在前台（试跑抽屉 / MA 运行页不传）。
-   * 工作台 KeepAlive 失活时为 false：只停表，不清空已有 span。
+   * 页签是否在前台。缺省视为一直在前台（试跑抽屉不传）。
+   * 工作台 / 多智能体运行页 KeepAlive 失活时为 false：只停表，不清空已有 span。
    */
   pageActive?: Ref<boolean>
 }

@@ -26,12 +26,19 @@ const TRACE_PAGE_SIZE = 50
 /**
  * 按会话轮询全部轮次 trace 与步骤。
  *
- * @param sessionId 试跑会话主键；草稿 / 非 Router 传 null
- * @param active    本轮是否还在跑（sending / resuming），决定是否开轮询
- * @param enabled   是否启用本数据源（仅 MA 三栏页为 true）
+ * @param sessionId  试跑会话主键；草稿 / 非 Router 传 null
+ * @param active     本轮是否还在跑（sending / resuming），决定是否开轮询
+ * @param enabled    是否启用本数据源（仅 MA 三栏页为 true）
+ * @param pageActive 页签是否在前台。MA 运行页 KeepAlive 失活时传 false，只停轮询、不清 span。
+ *                   缺省表示一直在前台。
  * @return traces 按时间升序的逐轮追踪；error / loading 供右栏提示，reload 供手动重拉
  */
-export function useMaTurnTraces(sessionId: Ref<number | null>, active: Ref<boolean>, enabled: Ref<boolean>) {
+export function useMaTurnTraces(
+  sessionId: Ref<number | null>,
+  active: Ref<boolean>,
+  enabled: Ref<boolean>,
+  pageActive?: Ref<boolean>
+) {
   const user = useUserStore()
   /** 两个权限都查同一条 trace 的步骤；缺一个就整块不渲染，避免半截空壳 */
   const canView = computed(() => user.hasPerm('obs:trace:list') && user.hasPerm('obs:span:list'))
@@ -177,7 +184,8 @@ export function useMaTurnTraces(sessionId: Ref<number | null>, active: Ref<boole
     active,
     usable,
     load,
-    clear: reset
+    clear: reset,
+    pageActive
   })
 
   return {

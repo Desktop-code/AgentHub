@@ -21,7 +21,12 @@
         <span>{{ detached ? '连接已断开，等待本轮结束' : phaseLabel(liveTurn.phase) }}</span>
         <!-- 断线时不再显示「已等待」，避免让人以为还在收增量 -->
         <!-- 秒表下沉为叶子组件：只有这行文字每秒更新，对话树不跟着整棵重渲 -->
-        <ElapsedSeconds v-if="!detached" class="wait" :start-time="liveTurn.startTime" />
+        <ElapsedSeconds
+          v-if="!detached"
+          class="wait"
+          :start-time="liveTurn.startTime"
+          :page-active="pageActive"
+        />
         <span v-else class="wait">结束后自动补齐</span>
       </div>
 
@@ -103,27 +108,27 @@
         <div v-else-if="row.flow && !row.entrySegment" class="speak-row is-assistant">
           <div
             class="msg-avatar is-assistant"
-            :style="assistantAvatarStyle(row.turn)"
-            :title="assistantDisplayName(row.turn)"
+            :style="row.display!.avatarStyle"
+            :title="row.display!.displayName"
           >
             <img
-              v-if="assistantLook(row.turn).iconSrc"
-              :src="assistantLook(row.turn).iconSrc"
-              :class="{ 'is-custom': assistantLook(row.turn).custom }"
+              v-if="row.display!.look.iconSrc"
+              :src="row.display!.look.iconSrc"
+              :class="{ 'is-custom': row.display!.look.custom }"
               alt=""
             />
             <AgentLookArt
-              v-else-if="assistantLook(row.turn).art"
-              :art="assistantLook(row.turn).art!"
-              :color="assistantLook(row.turn).initialColor"
+              v-else-if="row.display!.look.art"
+              :art="row.display!.look.art!"
+              :color="row.display!.look.initialColor"
             />
-            <span v-else>{{ assistantLook(row.turn).initial }}</span>
+            <span v-else>{{ row.display!.look.initial }}</span>
           </div>
         <article class="card">
           <!-- 工作台常驻路由行：入口 → 方案 → 专家，数据来自本轮参与者投影，不另算判定 -->
-          <div v-if="isWorkbench && routeChainOf(row.turn).names.length" class="wb-route-chain">
-            <span class="wb-route-chain-label">{{ routeChainOf(row.turn).label }}</span>
-            <template v-for="(name, routeIndex) in routeChainOf(row.turn).names" :key="'route-' + routeIndex">
+          <div v-if="isWorkbench && row.display!.routeChain.names.length" class="wb-route-chain">
+            <span class="wb-route-chain-label">{{ row.display!.routeChain.label }}</span>
+            <template v-for="(name, routeIndex) in row.display!.routeChain.names" :key="'route-' + routeIndex">
               <span v-if="routeIndex > 0" class="wb-route-chain-arrow" aria-hidden="true">→</span>
               <span class="wb-route-chain-node" :class="{ 'is-entry': routeIndex === 0 }">{{ name }}</span>
             </template>
@@ -237,7 +242,7 @@
 
           <!-- 4. 终答。永远排在计划卡与步骤之后，不允许插队 -->
           <!-- 工作台：名称随终答气泡出现一次，且置于气泡外上方，不当作卡片头 -->
-          <div v-if="isWorkbench && row.flow.answer" class="msg-name">{{ assistantDisplayName(row.turn) }}</div>
+          <div v-if="isWorkbench && row.flow.answer" class="msg-name">{{ row.display!.displayName }}</div>
           <div v-if="row.flow.answer" class="answer-block">
             <!-- 工作台：不展示「最终回答」标题与朗读调试图标，终端用户只看正文气泡 -->
             <div v-if="!isWorkbench && row.turn.status !== 'streaming'" class="answer-head">
@@ -301,29 +306,29 @@
           <!-- 工作台有聊天块时，行首大 avatar 让位：身份改挂在每一块自己的头像 + 名称上，
                否则 36px 头像会贴在块列表左侧，看起来像「外包作答 Agent」 -->
           <div
-            v-if="!(isWorkbench && hasParticipantFeed(row.turn))"
+            v-if="!(isWorkbench && row.display!.hasFeed)"
             class="msg-avatar is-assistant"
-            :style="assistantAvatarStyle(row.turn)"
-            :title="assistantDisplayName(row.turn)"
+            :style="row.display!.avatarStyle"
+            :title="row.display!.displayName"
           >
             <img
-              v-if="assistantLook(row.turn).iconSrc"
-              :src="assistantLook(row.turn).iconSrc"
-              :class="{ 'is-custom': assistantLook(row.turn).custom }"
+              v-if="row.display!.look.iconSrc"
+              :src="row.display!.look.iconSrc"
+              :class="{ 'is-custom': row.display!.look.custom }"
               alt=""
             />
             <AgentLookArt
-              v-else-if="assistantLook(row.turn).art"
-              :art="assistantLook(row.turn).art!"
-              :color="assistantLook(row.turn).initialColor"
+              v-else-if="row.display!.look.art"
+              :art="row.display!.look.art!"
+              :color="row.display!.look.initialColor"
             />
-            <span v-else>{{ assistantLook(row.turn).initial }}</span>
+            <span v-else>{{ row.display!.look.initial }}</span>
           </div>
         <article class="card">
           <!-- 工作台常驻路由行：入口 → 方案 → 专家，数据来自本轮参与者投影，不另算判定 -->
-          <div v-if="isWorkbench && routeChainOf(row.turn).names.length" class="wb-route-chain">
-            <span class="wb-route-chain-label">{{ routeChainOf(row.turn).label }}</span>
-            <template v-for="(name, routeIndex) in routeChainOf(row.turn).names" :key="'route-' + routeIndex">
+          <div v-if="isWorkbench && row.display!.routeChain.names.length" class="wb-route-chain">
+            <span class="wb-route-chain-label">{{ row.display!.routeChain.label }}</span>
+            <template v-for="(name, routeIndex) in row.display!.routeChain.names" :key="'route-' + routeIndex">
               <span v-if="routeIndex > 0" class="wb-route-chain-arrow" aria-hidden="true">→</span>
               <span class="wb-route-chain-node" :class="{ 'is-entry': routeIndex === 0 }">{{ name }}</span>
             </template>
@@ -346,8 +351,8 @@
             左侧头像 + 名称 + 一块内容框（气泡）。本步结果写在内容框里，不做框外提示行。
             思考默认折叠在名称与内容框之间；全场「查看思考与路由轨迹」不放消息流，执行明细在右上角。
           -->
-          <div v-if="isWorkbench && participantFeedOf(row.turn).length" class="wb-actors">
-            <WorkbenchActorTree :cards="participantFeedOf(row.turn)">
+          <div v-if="isWorkbench && row.display!.feed.length" class="wb-actors">
+            <WorkbenchActorTree :cards="row.display!.feed">
               <template #default="{ card }">
                 <!--
                   单卡渲染整体下沉到 WorkbenchActorCard：壳层只负责投影、hold 与整会话可点规则。
@@ -358,7 +363,7 @@
                   :turn="row.turn"
                   :card="card"
                   :workbench="isWorkbench"
-                  :hold="actorHoldOf(row.turn, card)"
+                  :hold="actorHoldOf(row.display!.feed, card)"
                   :choice-enabled="choiceClickable(row.turn)"
                   :can-config-model="canConfigModel"
                   :can-config-reception="canConfigReception"
@@ -374,7 +379,7 @@
           </div>
 
           <!-- 调试皮肤：多路由按子 Agent 分块的原始时间线。工作台消息流不再放全场轨迹 -->
-          <div v-if="!isWorkbench && hasProcess(row.turn)" class="think-block">
+          <div v-if="!isWorkbench && row.display!.hasProcess" class="think-block">
             <button
               type="button"
               class="think-toggle"
@@ -390,10 +395,10 @@
             <div
               v-show="isOpen(row.turn, THINK_KEY, thinkDefaultOpen)"
               class="think-panel"
-              :class="{ 'lanes-multi': lanesOf(row.turn).length > 1 }"
+              :class="{ 'lanes-multi': row.display!.lanes.length > 1 }"
             >
               <section
-                v-for="(lane, laneIndex) in lanesOf(row.turn)"
+                v-for="(lane, laneIndex) in row.display!.lanes"
                 :key="laneIndex"
                 class="think-lane"
                 :class="'lane-' + lane.kind"
@@ -454,7 +459,7 @@
               title="图片文字"
               :items="visionItems(block.text)"
             />
-            <template v-else-if="block.kind === 'assistant' && showLooseAssistant(isWorkbench, participantFeedHasActor(row.turn)) && index === finalAnswerIndex(row.turn.blocks)">
+            <template v-else-if="block.kind === 'assistant' && showLooseAssistant(isWorkbench, row.display!.hasActor) && index === finalAnswerIndex(row.turn.blocks)">
               <!-- 工作台不走这条：正文只出现在参与者卡里。调试皮肤在还没有参与者卡时仍显示原文 -->
               <!-- 终答标题只在这一轮结束后出现。进行中的最后一段先出正文，不提前挂「最终回答」 -->
               <div class="answer-block">
@@ -483,7 +488,7 @@
             </template>
             <p v-else-if="block.kind === 'system'" class="note">{{ block.text }}</p>
             <p
-              v-else-if="block.kind === 'error' && !participantFeedHasActor(row.turn)"
+              v-else-if="block.kind === 'error' && !row.display!.hasActor"
               :class="isWorkbench ? 'wb-soft-error' : 'error'"
             >
               {{ displayErrorText(block.text) }}
@@ -500,12 +505,12 @@
             </p>
             <!-- 产物卡片：工作台分块时跟在对应专家气泡里，这里只留给非工作台 -->
             <FileCard
-              v-else-if="block.kind === 'file' && block.file && !participantFeedHasActor(row.turn)"
+              v-else-if="block.kind === 'file' && block.file && !row.display!.hasActor"
               :file="block.file"
               :renames="renamesOfTurn(row.turn.key)"
             />
           </template>
-          <p v-if="showThinking(row.turn)" class="thinking">
+          <p v-if="showThinking(row)" class="thinking">
             {{ row.turn.planPending ? '计划待批准' : '思考中…' }}
           </p>
         </article>
@@ -607,11 +612,18 @@ import {
   isPlanFlow,
   lanesForDebugSkin,
   processLanes,
+  type ProcessLane,
   splitPreprocessItems,
   stepStateText,
   turnSections
 } from '@/components/runtime/trialMessages'
 import { buildChatRows, type ChatRow } from '@/components/runtime/chatRowModel'
+import {
+  ChatRowDisplayCache,
+  chatRowDisplaySignature,
+  type ChatRowDisplay,
+  type WorkbenchRouteChain
+} from '@/components/runtime/chatRowDisplay'
 import type { MaRoundConversation } from '@/components/runtime/ma/maRoundConversation'
 import { withEntryGateInsights } from '@/components/runtime/ma/maEntrySegment'
 import MaRoundTurn from '@/components/runtime/ma/MaRoundTurn.vue'
@@ -727,9 +739,8 @@ const props = defineProps<{
    */
   skin?: 'default' | 'workbench'
   /**
-   * 页签是否在前台。工作台 KeepAlive 失活时为 false，停 400ms 思考时钟。
-   * 缺省视为在前台：试跑抽屉不传，行为与改前一致。
-   * 只停表，不改轮次、不收起思考面板。
+   * 页签是否在前台。工作台 KeepAlive 失活、运行抽屉关闭时为 false，停思考时钟和「已等待」秒表。
+   * 缺省视为在前台。只停表，不改轮次、不收起思考面板。
    */
   pageActive?: boolean
   /** 工作台思考摘要用的线路展示名；勿写死「接待助手」 */
@@ -907,8 +918,6 @@ const actorIdentity = createActorIdentity({
 const { lookOf, descriptionOf } = actorIdentity
 /** 行首 AI 头像形象 */
 const assistantLook = actorIdentity.assistantLook
-/** 行首 AI 头像内联样式 */
-const assistantAvatarStyle = actorIdentity.avatarStyle
 /** 工作台 AI 名称行文案 */
 const assistantDisplayName = actorIdentity.displayName
 
@@ -994,7 +1003,7 @@ function entryConversationOf(row: ChatRow): MaRoundConversation {
       messages: []
     }
   }
-  const card = withEntryGateInsights(segment.card, participantFeedOf(row.turn))
+  const card = withEntryGateInsights(segment.card, row.display?.feed || [])
   return {
     planId: segment.key,
     mainName: segment.title,
@@ -1220,32 +1229,70 @@ const speakSignature = computed(() =>
 watch(speakSignature, flushAutoSpeak)
 
 /**
- * 候选池浅签名：形象与目标类型都来自候选池，池子一变缓存必须失效。
+ * 候选池浅签名：形象、简介与方案内子候选都来自候选池，池子一变缓存必须失效。
+ *
+ * <p>头像解析会读子候选形象；只记顶层「有没有形象」时，子专家形象后到会继续用旧头像。
  */
 const candidateSignature = computed(() =>
   (props.routeCandidates || [])
-    .map((item) => `${item.agentName || ''}|${item.targetType || ''}|${item.avatarConfig ? 1 : 0}`)
+    .map((item) => {
+      const avatar = item.avatarConfig
+      const self = `${item.routeKey || ''}|${item.agentName || ''}|${item.targetType || ''}|${item.agentId ?? ''}`
+        + `|${avatar ? `${avatar.type || ''}:${avatar.icon || ''}:${avatar.color || ''}:${avatar.url || ''}` : '0'}`
+        + `|${item.intentDesc || ''}`
+      const children = (item.children || [])
+        .map((child) => {
+          const childAvatar = child.avatarConfig
+          return `${child.agentName || ''}|${child.targetType || ''}|`
+            + `${childAvatar ? `${childAvatar.type || ''}:${childAvatar.icon || ''}:${childAvatar.color || ''}:${childAvatar.url || ''}` : '0'}`
+        })
+        .join(';')
+      return `${self}|${children}`
+    })
     .join(',')
+)
+
+/**
+ * 头像解析相关前缀：候选、选定线路、当前 Agent、线路提示、皮肤。
+ * 这些一变，行首形象和参与者兜底名都可能变，已结算行也不能继续用旧签名。
+ */
+const lookSignature = computed(() =>
+  [
+    candidateSignature.value,
+    props.selectedRoute?.routeKey || '',
+    props.selectedRoute?.agentName || '',
+    props.agentId ?? '',
+    (props.routeHint || '').trim(),
+    props.skin || 'default'
+  ].join('|')
 )
 
 /**
  * 每轮消息流投影的「签名 + 缓存」闸。所属域：runtime（前端展示）。
  *
- * <p>签名与缓存都收在 {@link ParticipantFeedCache} 里：模板每轮至少要问三次「有没有分块」，
- * 没有闸就会按「轮 × 块」反复重扫。签名覆盖身份 / begin / 工作流状态，
- * 因此「原位补身份」这类不改变块数量与文字长度的变化也会让缓存失效。
+ * <p>签名与缓存都收在 {@link ParticipantFeedCache} 里：没有闸就会按「轮 × 块」反复重扫。
+ * 签名覆盖身份 / begin / 工作流状态 / 计划与选项，因此「原位补身份」这类
+ * 不改变块数量与文字长度的变化也会让缓存失效。
  */
 const feedCache = new ParticipantFeedCache()
+/** 每行展示结果缓存：签名未变的历史行不再重投影头像 / 路由 / 泳道 / 参与者 */
+const rowDisplayCache = new ChatRowDisplayCache()
 
-/** 每帧算一遍每轮签名；投影按签名命中缓存（见 {@link ParticipantFeedCache}） */
+/** 每帧算一遍每轮签名；已结算且前缀未变的行直接复用上次签名，不再重扫块 */
 const feedSignatures = computed(() =>
-  feedCache.signatures(props.turns, (props.entryName || '').trim(), candidateSignature.value)
+  feedCache.signatures(
+    props.turns,
+    (props.entryName || '').trim(),
+    lookSignature.value,
+    chatRowDisplaySignature
+  )
 )
 
 watch(
   () => props.turns,
   () => {
     feedCache.clear()
+    rowDisplayCache.clear()
     // 参与者卡自己的四行实测 / 思考节拍缓存随卡片实例走，这里只清投影
   }
 )
@@ -1386,14 +1433,6 @@ function participantFeedOf(turn: ChatTurn): ParticipantCard[] {
       return []
     }
   })
-}
-
-/** 一轮可展示的路由链：入口 + 方案 + 专家，名字全部来自已有投影，不另算判定 */
-interface WorkbenchRouteChain {
-  /** 有入口卡时写「入口」，续作轮没有入口时写「交给」 */
-  label: '入口' | '交给'
-  /** 依次是入口、方案（可能多层）、真正执行的专家；数据不足时为空 */
-  names: string[]
 }
 
 /**
@@ -1603,8 +1642,8 @@ async function loadToolFaceTitles() {
  * @param card 参与者卡片
  * @return true 表示先按四行展示
  */
-function actorHoldOf(turn: ChatTurn, card: ParticipantCard): boolean {
-  return !schemeChildrenSettled(participantFeedOf(turn), card)
+function actorHoldOf(feed: ParticipantCard[], card: ParticipantCard): boolean {
+  return !schemeChildrenSettled(feed, card)
 }
 
 /**
@@ -1819,13 +1858,58 @@ const foldOverride = reactive<Record<string, boolean>>({})
 const resultOpen = reactive<Record<string, boolean>>({})
 
 /**
- * 渲染行：每条对话配上它的计划分段视图 / 方案对话投影。
+ * 把一行助手消息收成模板只读的展示结果。
+ *
+ * <p>投影规则仍走原来的 {@link assistantLook} / {@link routeChainOf} /
+ * {@link lanesOf} / {@link participantFeedOf}，这里只算一次并打包，不另起一套口径。
+ *
+ * @param turn 本轮助手消息
+ * @return 该行展示结果
+ */
+function buildRowDisplay(turn: ChatTurn): ChatRowDisplay {
+  const lanes = lanesOf(turn)
+  const feed = participantFeedOf(turn)
+  const look = assistantLook(turn)
+  return {
+    look,
+    avatarStyle: { background: look.color, color: look.initialColor },
+    displayName: assistantDisplayName(turn),
+    routeChain: routeChainOf(turn),
+    lanes,
+    feed,
+    hasFeed: hasParticipantFeed(turn),
+    hasActor: participantFeedHasActor(turn),
+    hasProcess: lanes.length > 0
+  }
+}
+
+/**
+ * 渲染行：每条对话配上它的计划分段视图 / 方案对话投影，以及按行缓存的展示结果。
  *
  * <p>判定收在 {@link buildChatRows} 这条纯函数里（同一份逻辑有单测）。
  * 用户轮无条件出行；助手轮的入口段 / 方案段 / 单 Agent P&E / 原有多路由各自独立判定，
  * 入口段只看网关身份与分发行，方案段只认方案队长名单 / 方案身份 / 带 planId 的步骤。
+ *
+ * <p>展示结果按 {@code turn.key} + 签名缓存：只有这一行会影响展示的内容变了才重算。
+ * 流式增量通常只改最后一轮，已结束且签名未变的行直接复用上一份头像 / 路由 / 泳道 / 参与者。
  */
-const rows = computed<ChatRow[]>(() => buildChatRows(props.turns))
+const rows = computed<ChatRow[]>(() => {
+  const extracted = buildChatRows(props.turns)
+  const signatures = feedSignatures.value
+  const liveKeys = new Set<string>()
+  const next = extracted.map((row) => {
+    liveKeys.add(row.turn.key)
+    if (row.turn.role !== 'assistant') {
+      return row
+    }
+    const signature = signatures.get(row.turn.key) || ''
+    // 签名未变：复用该行上一份展示结果，模板不再重跑投影
+    const display = rowDisplayCache.project(row.turn.key, signature, () => buildRowDisplay(row.turn))
+    return { ...row, display }
+  })
+  rowDisplayCache.retain(liveKeys)
+  return next
+})
 
 /** 当前流式中的助手轮；用于顶部粘性状态条。结束后为 null。 */
 const liveTurn = computed(() => {
@@ -1969,15 +2053,11 @@ const NO_ATTACHMENTS: UserAttachmentView[] = []
  *
  * @param item 助手轮
  */
-function lanesOf(item: ChatTurn) {
+function lanesOf(item: ChatTurn): ProcessLane[] {
   if (isWorkbench.value) {
     return processLanes(item.blocks)
   }
   return lanesForDebugSkin(foldInterimAnswers(item.blocks))
-}
-
-function hasProcess(item: ChatTurn) {
-  return lanesOf(item).length > 0
 }
 
 function hasAnswer(item: ChatTurn) {
@@ -1996,7 +2076,8 @@ function hasOutput(item: ChatTurn) {
 }
 
 /** 非计划流程：还没有任何过程/终答/产物时才显示占位。 */
-function showThinking(item: ChatTurn) {
+function showThinking(row: ChatRow) {
+  const item = row.turn
   if (isWorkbench.value) {
     /*
      * 工作台不再有「思考中…」文字占位：
@@ -2005,7 +2086,7 @@ function showThinking(item: ChatTurn) {
      */
     return false
   }
-  return item.status === 'streaming' && !hasProcess(item) && !hasOutput(item)
+  return item.status === 'streaming' && !row.display?.hasProcess && !hasOutput(item)
 }
 
 /**

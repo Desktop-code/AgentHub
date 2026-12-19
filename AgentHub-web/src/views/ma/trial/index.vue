@@ -47,6 +47,7 @@
         :agent-id="agentId || undefined"
         :ma-id="maId || undefined"
         :run-mode="shownRunMode"
+        :page-active="pageActive"
       />
     </div>
   </div>
@@ -71,8 +72,12 @@ defineOptions({ name: 'MaTrial' })
  * - 绑根只接受 run_mode=ROUTER 的 Agent；虚拟根只接受方案；
  * - 无试跑权限、缺少标识同样回列表，不显示半截空壳；
  * - 不做第二套引擎、不落新表、不改 MA 模板逻辑。
+ *
+ * <p>KeepAlive 的失活钩子只派给缓存根（本组件，name=MaTrial）。
+ * 子树收不到 onDeactivated，所以这里记下前台状态再传下去，对齐工作台的 pageActive：
+ * 切走只停表，不关页签、不清对话、不断直播连接。
  */
-import { computed, ref, watch } from 'vue'
+import { computed, onActivated, onDeactivated, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import type { AgentDetail } from '@/types/agent'
@@ -102,6 +107,19 @@ const loading = ref(false)
 const pageError = ref('')
 const agent = ref<AgentDetail>()
 const maDef = ref<MaDefDetail>()
+
+/** 本页是否在前台。初始为 true；失活置 false，再次进入置 true。 */
+const pageActive = ref(true)
+
+/** 切到其它菜单：缓存不卸载，通知子树停 trace 轮询、续订和秒表。 */
+onDeactivated(() => {
+  pageActive.value = false
+})
+
+/** 切回本页：子树按「本轮是否还没结束」决定要不要补拉并恢复轮询。 */
+onActivated(() => {
+  pageActive.value = true
+})
 
 /**
  * 路径上的 Agent 主键。非法值按 0 处理：交给 load 统一走「回列表」，

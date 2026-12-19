@@ -45,10 +45,18 @@ import type { MaRunCard } from '@/components/runtime/ma/maRunView'
 import { formatDuration } from '@/components/runtime/ma/maRunView'
 import PreprocessResultBox from '@/components/runtime/PreprocessResultBox.vue'
 
-const props = defineProps<{
-  /** 卡片数据；状态变化由父层原地替换对象 */
-  card: MaRunCard
-}>()
+const props = withDefaults(
+  defineProps<{
+    /** 卡片数据；状态变化由父层原地替换对象 */
+    card: MaRunCard
+    /**
+     * 页签是否在前台。失活只停秒表，不改卡片数据和已累计耗时。
+     * 缺省视为在前台。
+     */
+    pageActive?: boolean
+  }>(),
+  { pageActive: true }
+)
 
 /**
  * 运行中耗时的本地基准：父层每次重建卡片都会带来新的 durationMs，
@@ -62,11 +70,12 @@ const baseAt = ref(Date.now())
 const tick = ref(Date.now())
 let tickTimer: number | undefined
 
-/** 启动本卡秒表；重复调用不叠加定时器 */
+/** 启动本卡秒表；重复调用不叠加定时器。开表时立刻对齐当前时刻，切回后耗时不落后一拍。 */
 function startTick() {
   if (tickTimer !== undefined) {
     return
   }
+  tick.value = Date.now()
   tickTimer = window.setInterval(() => {
     tick.value = Date.now()
   }, 1000)
@@ -87,13 +96,30 @@ watch(
     baseDuration.value = card.durationMs
     baseAt.value = Date.now()
     tick.value = baseAt.value
-    if (card.status === 'running') {
+    if (card.status === 'running' && props.pageActive !== false) {
       startTick()
     } else {
       stopTick()
     }
   },
   { immediate: true }
+)
+
+/*
+ * 失活只停表，不重置基准：切回后按离开前的锚点继续累加，耗时能接上当前进度。
+ * 不使用 immediate：挂载时由上面的卡片 watch 决定是否开表。
+ */
+watch(
+  () => props.pageActive,
+  (active) => {
+    if (active !== false && props.card.status === 'running') {
+      startTick()
+      return
+    }
+    if (active === false) {
+      stopTick()
+    }
+  }
 )
 
 onBeforeUnmount(stopTick)

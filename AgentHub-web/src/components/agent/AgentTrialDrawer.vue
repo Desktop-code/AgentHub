@@ -24,12 +24,17 @@
         </el-tag>
       </div>
     </template>
+    <!--
+      首次打开后保持面板挂载：关闭抽屉只把 page-active 置 false，不销毁对话、历史和运行态。
+      换 Agent 仍靠 key 重挂，避免把上一个 Agent 的会话留在面板里。
+    -->
     <TrialPanel
-      v-if="modelValue"
+      v-if="panelKept"
       :key="agentId || 'none'"
       variant="drawer"
       :agent-id="agentId"
       :run-mode="shownMode"
+      :page-active="modelValue"
     />
   </el-drawer>
 </template>
@@ -40,6 +45,9 @@
  * 列表和详情共用。点遮罩或右上角关闭，点抽屉内部不关闭。对话仍走 TrialPanel，不新开路由。
  * 标题只显示 Agent 名称，运行模式标签跟在名称后面。
  * 宽度对齐主从详情区左缘（侧栏 240 + 主区内边距 28 + 左轨 280 + 间距 16）。
+ *
+ * <p>挂载：抽屉本身仍由壳层首次打开后才异步挂上。内层面板在第一次可见后常驻，
+ * 关闭只隐藏并通知停表，不再随 `modelValue` 卸载。换 Agent 按当前 `agentId` 重挂。
  */
 import { computed, ref, watch } from 'vue'
 import { getAgent } from '@/api/agent'
@@ -60,6 +68,22 @@ const emit = defineEmits<{
 
 const fetchedName = ref('')
 const fetchedMode = ref('')
+/**
+ * 内层面板是否已经挂过。第一次打开后保持 true，关闭抽屉不再拆掉 TrialPanel。
+ * 首开前保持 false，避免抽屉以关闭态挂上时提前拉起整棵对话树。
+ */
+const panelKept = ref(false)
+
+watch(
+  () => props.modelValue,
+  (open) => {
+    // 只在真正打开时挂面板；之后关闭不再回退，二次打开直接复用已有实例
+    if (open) {
+      panelKept.value = true
+    }
+  },
+  { immediate: true }
+)
 
 const shownName = computed(() => props.agentName || fetchedName.value)
 const shownMode = computed(() => props.runMode || fetchedMode.value)

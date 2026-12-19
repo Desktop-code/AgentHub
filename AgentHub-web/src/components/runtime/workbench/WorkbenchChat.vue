@@ -407,6 +407,10 @@ const conflictResolving = ref(false)
 const conflictReceipts = ref<WorkspaceConflictReceipts>({})
 /** 冲突列表请求令牌：切会话 / 连点刷新时，旧响应不得回写到新会话 */
 let conflictToken = 0
+/** 当前是否还有助手轮在流式输出；失活中断 SSE 时这一位仍可能为 true，用来区分「本轮结束」 */
+const turnStreaming = computed(() =>
+  turns.value.some((turn) => turn.role === 'assistant' && turn.status === 'streaming')
+)
 
 /**
  * 当前会话是否已经有可查工作区的真实主键。
@@ -432,9 +436,13 @@ function canLoadWorkspaceConflicts(id: number | undefined): id is number {
 async function loadWorkspaceConflicts() {
   const token = ++conflictToken
   const id = session.value?.id
-  if (!canLoadWorkspaceConflicts(id) || !pageActive.value) {
+  if (!canLoadWorkspaceConflicts(id)) {
     conflictGroups.value = []
     conflictRenames.value = []
+    return
+  }
+  // 失活只停请求，不清离开前已经展示的冲突组和改名映射
+  if (!pageActive.value) {
     return
   }
   // 两组辅助信息分开静默取：改名映射失败不能把已经在显示的另一组一起清掉
@@ -542,17 +550,20 @@ async function applyWorkspaceKeepBoth(
   }
 }
 
-// 会话切换、首屏历史加载完、本轮结束或页签回到前台时刷新；冲突只在收口后才能出现
+// 会话切换、首屏历史加载完或本轮结束时刷新；冲突只在收口后才能出现。
+// 页签切回本身不重拉：同一会话保留离开前的冲突组和改名映射。
+// 失活会把 sending 置回 false，但流式轮次还在，不能把这次当成「本轮结束」。
 watch(
-  [() => session.value?.id, () => threadLoading.value, () => sending.value, pageActive],
+  [() => session.value?.id, () => threadLoading.value, () => sending.value, turnStreaming],
   ([currentId], [previousId]) => {
-    // 换了会话：上一会话的回执、改名映射与按轮快照不能落到新会话
+    // 换了会话：上一会话的冲突组、回执、改名映射与按轮快照不能落到新会话
     if (currentId !== previousId) {
+      conflictGroups.value = []
       conflictReceipts.value = {}
       conflictRenames.value = []
       conflictRoundRenames.value = {}
     }
-    if (!threadLoading.value && !sending.value) {
+    if (!threadLoading.value && !sending.value && !turnStreaming.value) {
       void loadWorkspaceConflicts()
     }
   },

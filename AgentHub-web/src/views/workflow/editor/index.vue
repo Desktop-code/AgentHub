@@ -118,6 +118,10 @@
           @node-click="onNodeClick"
           @edge-click="onEdgeClick"
           @pane-click="onPaneClick"
+          @node-drag-start="onNodeDragStart"
+          @node-drag-stop="onNodeDragStop"
+          @selection-drag-start="onNodeDragStart"
+          @selection-drag-stop="onNodeDragStop"
           @move-end="onCanvasMoveEnd"
           @nodes-initialized="onNodesInitialized"
           @error="onVueFlowError"
@@ -799,6 +803,7 @@ import {
   validateWorkflow,
   validateWorkflowGraph
 } from '@/api/workflow'
+import { markWorkflowListStale } from '@/composables/workflowListRefresh'
 import { useUserStore } from '@/stores/user'
 import { parseAssigneeRule } from '@/utils/workflowAssignee'
 import { sameMapping, singleBackSourcePrefill } from '@/utils/workflowMapping'
@@ -993,6 +998,15 @@ const draftUpdateTime = ref('')
 /** 最近一次「载入或保存」的图签名，用于脏检查 */
 const baseline = ref('')
 const validatedSignature = ref('')
+/**
+ * 当前画布签名缓存。拖拽过程中不跟着节点坐标重算；
+ * 拖完、改完配置、保存或校验前再生成完整签名。
+ */
+const cachedSignature = ref('')
+/** 节点或框选拖拽进行中：脏检查只读缓存，避免每帧序列化全图 */
+const canvasDragging = ref(false)
+/** 配置改动后的签名刷新帧；同一帧内多次改动只序列化一次 */
+let signatureFrame = 0
 
 const saving = ref(false)
 const validating = ref(false)
@@ -1095,8 +1109,8 @@ const focusMode = ref(false)
 const zoomPercent = computed(() => Math.round((viewport.value?.zoom ?? 1) * 100))
 
 /**
- * 复位悬浮面板为「刚进入页面」的默认视野：节点库打开，属性框 / 校验结果框等选中或校验再浮出。
- * <p>本页被 KeepAlive 缓存，面板开合是纯 UI 状态、不该跨路由残留。
+ * 复位悬浮面板为「刚进入页面」的默认开合：节点库打开，属性框 / 校验结果框等选中或校验再浮出。
+ * <p>只在首次挂载调用。KeepAlive 切回同一条工作流时保留离开前的开合，不走这里。
  */
 function resetPanelLayout() {
   paletteOpen.value = true
@@ -1775,11 +1789,80 @@ const edgeLabelInput = computed({
   set: (value: string) => setEdgeLabel(value)
 })
 
-/** 当前画布签名（不含 viewport，避免平移也判脏） */
-const currentSignature = computed(() => graphSignature(buildGraph()))
+/**
+ * 当前画布签名（不含 viewport，避免平移也判脏）。
+ * 只读缓存，不在 computed 里组装整图，避免拖拽时每帧重算。
+ */
+const currentSignature = computed(() => cachedSignature.value)
 
 /** 相对最近一次载入/保存是否有改动 */
 const dirty = computed(() => currentSignature.value !== baseline.value)
+
+/**
+ * 立刻按当前画布生成完整签名并写入缓存。
+ * 保存、校验、离开确认、切回核对未保存改动时调用。
+ *
+ * @return 当前完整签名
+ */
+function flushGraphSignature(): string {
+  if (signatureFrame) {
+    cancelAnimationFrame(signatureFrame)
+    signatureFrame = 0
+  }
+  const signature = graphSignature(buildGraph())
+  cachedSignature.value = signature
+  return signature
+}
+
+/**
+ * 配置或结构变化后，把完整签名推迟到下一帧再算。
+ * 拖拽进行中直接跳过，等松手再算一次。
+ */
+function scheduleGraphSignature() {
+  if (canvasDragging.value) {
+    return
+  }
+  if (signatureFrame) {
+    return
+  }
+  signatureFrame = requestAnimationFrame(() => {
+    signatureFrame = 0
+    if (!canvasDragging.value) {
+      flushGraphSignature()
+    }
+  })
+}
+
+/** 开始拖节点或框选：后续指针移动不再为脏检查序列化全图 */
+function onNodeDragStart() {
+  canvasDragging.value = true
+}
+
+/** 拖拽结束：按落点后的坐标重算一次签名，未保存判断恢复完整口径 */
+function onNodeDragStop() {
+  canvasDragging.value = false
+  flushGraphSignature()
+}
+
+/*
+ * 右侧配置、增删节点/连线、运行时限变化后，再按完整签名做脏检查。
+ * 不监听节点坐标：拖拽中的 pointermove 不能把整图重新序列化。
+ * 选中节点/边的 data 深监听覆盖右侧表单；展示用名称变化最多多重算一次，签名本身不含这些字段。
+ */
+watch(
+  [
+    () => vf.nodes.value.length,
+    () => vf.edges.value.length,
+    runMinutesText,
+    nodeMinutesText,
+    () => selectedNode.value?.data,
+    () => selectedEdge.value?.data
+  ],
+  () => {
+    scheduleGraphSignature()
+  },
+  { deep: true }
+)
 
 /**
  * 落库前的 config 兜底：入参映射不写空键。
@@ -2064,6 +2147,19 @@ let centering = false
 let placeQueued = false
 /** 用户拖动或缩放过后，不再自动把节点拽回中部 */
 let userMovedCanvas = false
+/**
+ * KeepAlive 切回同一条期间为 true：nodes-initialized 只写回离开前视野，不再 fitView。
+ * 切到另一条或首次载入时清掉，恢复默认适配。
+ */
+let holdViewportOnResume = false
+/** 切走前记下的平移和缩放；切回或草稿重载后写回 */
+let parkedViewport: { x: number; y: number; zoom: number } | null = null
+/** 切走前的选中；切回时节点或连线还在才恢复 */
+let parkedSelection: SelectedElement | null = null
+/** 已经成功铺上画布的工作流 id；0 表示尚未载入成功，切回时要重新加载 */
+let loadedWorkflowId = 0
+/** 切回核对草稿的代次；再次切走或切到另一条时作废上一拍 */
+let resumeCheckSeq = 0
 
 /**
  * 用户拖动画布或改了缩放。自动居中只服务默认视野；
@@ -2079,10 +2175,16 @@ function onCanvasMoveEnd() {
 /**
  * 节点量完尺寸后补一次居中。载入时若先适配过，这里用真实节点盒再放一次。
  * <p>调试跟随中让位：按当前目标重新对准，不能被载入期的 fitView 抢走缩放。
+ * <p>KeepAlive 切回时画布会再走一遍初始化：此时写回离开前的视野，不能再 fitView。
  */
 function onNodesInitialized() {
   if (followFollowing.value) {
     repositionFollow()
+    return
+  }
+  // 切回同一条：节点重新量尺寸后仍停在离开前的平移和缩放
+  if (holdViewportOnResume) {
+    void restoreParkedViewport()
     return
   }
   if (userMovedCanvas) {
@@ -2120,6 +2222,130 @@ async function placeNodesInView() {
 }
 
 /**
+ * 读取当前画布视野。KeepAlive 摘挂前后都用这一份，避免 VueFlow 重挂后丢平移缩放。
+ *
+ * @return 当前 x / y / zoom
+ */
+function snapshotViewport() {
+  const current = getViewport()
+  return { x: current.x, y: current.y, zoom: current.zoom }
+}
+
+/**
+ * 把离开前的视野写回画布。
+ * <p>等容器重新有真实高度再写，避免按 0 高把节点钉在错误位置。
+ * 写回期间把 move-end 标成程序化，避免被当成用户拖过。
+ */
+async function restoreParkedViewport() {
+  if (!parkedViewport) {
+    return
+  }
+  centering = true
+  try {
+    await nextTick()
+    const host = canvasHost.value
+    for (let i = 0; i < 10; i += 1) {
+      if (host && host.clientHeight > 160) {
+        break
+      }
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+    }
+    await setViewport(parkedViewport, { duration: 0 })
+  } finally {
+    await nextTick()
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+    centering = false
+  }
+}
+
+/**
+ * 恢复离开前的选中。节点或连线已被新草稿拿掉时清空，避免属性框指向不存在的元素。
+ */
+function restoreParkedSelection() {
+  const sel = parkedSelection
+  if (!sel) {
+    selected.value = null
+    return
+  }
+  const exists =
+    sel.kind === 'node'
+      ? vf.nodes.value.some((node) => node.id === sel.id)
+      : vf.edges.value.some((edge) => edge.id === sel.id)
+  selected.value = exists ? { ...sel } : null
+}
+
+/**
+ * 用现有草稿接口核对 updateTime，判断切回时草稿是否已被别处改过。
+ * <p>不新增后端接口。核对失败时视为未变化，保留当前画布，避免切回闪加载。
+ *
+ * @param id 当前工作流定义 id
+ * @return 远端 updateTime 与本地不一致时为 true
+ */
+async function isDraftStale(id: number): Promise<boolean> {
+  try {
+    const { data } = await getWorkflowDraft(id, true)
+    const remote = data.data?.updateTime || ''
+    return remote !== (draftUpdateTime.value || '')
+  } catch {
+    return false
+  }
+}
+
+/**
+ * KeepAlive 切回编辑页。
+ * <p>同一条且草稿未变：保留画布、面板和视野，不亮加载。
+ * 草稿变了且没有未保存改动：重载图，但仍写回离开前视野。
+ * 换成另一条：按首次进入的方式加载并适配视野。
+ */
+async function resumeEditorAfterActivate() {
+  const seq = ++resumeCheckSeq
+  holdViewportOnResume = true
+  // 切回后节点可能再次 initialized；先挡住默认 fitView，再写回离开前视野
+  userMovedCanvas = true
+  restoreParkedSelection()
+  await restoreParkedViewport()
+  if (seq !== resumeCheckSeq) {
+    return
+  }
+  const id = workflowId.value
+  if (!id || !onWorkflowEditorRoute()) {
+    holdViewportOnResume = false
+    return
+  }
+  // 离开期间路由已经换成另一条：按现在的方式重新加载并适配视野
+  if (id !== loadedWorkflowId) {
+    holdViewportOnResume = false
+    await loadAll()
+    return
+  }
+  try {
+    // 有未保存改动：绝不能重载覆盖；面板和视野已经按离开前恢复
+    flushGraphSignature()
+    if (dirty.value) {
+      return
+    }
+    const stale = await isDraftStale(id)
+    if (seq !== resumeCheckSeq) {
+      return
+    }
+    // 核对期间用户又改了画布：同样不能覆盖
+    flushGraphSignature()
+    if (dirty.value) {
+      return
+    }
+    if (!stale) {
+      return
+    }
+    await loadAll({ preserveViewport: true })
+  } finally {
+    // 视野已经写回；之后用户再拖动画布，不能被离开前的 parked 视野拽回去
+    if (seq === resumeCheckSeq) {
+      holdViewportOnResume = false
+    }
+  }
+}
+
+/**
  * 专注模式改变画布高度。
  * <p>跟随进行中：按当前目标重新对准（保持用户缩放），不走 fitView；
  * 未跟随时保持原来的默认视野行为，用户还没拖过才重新放到中部。
@@ -2138,19 +2364,34 @@ watch(focusMode, () => {
 /**
  * 读取定义与草稿并铺到画布。
  *
+ * @param options.preserveViewport 为 true 时铺图后写回离开前的视野和选中，不调用 fitView
  * @return 无
  */
-async function loadAll() {
+async function loadAll(options?: { preserveViewport?: boolean }) {
   const id = workflowId.value
   if (!id) {
     loadError.value = '缺少工作流 id，请从列表进入'
     return
   }
+  const preserveViewport = options?.preserveViewport === true
+  // 重载前先记下视野和选中：paintGraph 会清掉选中，默认载入还会 fitView
+  const viewportToKeep = preserveViewport ? snapshotViewport() : null
+  const selectionToKeep = preserveViewport && selected.value ? { ...selected.value } : null
+  const propsOpenToKeep = preserveViewport ? propsOpen.value : false
   loading.value = true
   loadError.value = ''
   canvasError.value = ''
-  // 重新载入视为新的默认视野，允许再次把节点放到可视区域中部
-  userMovedCanvas = false
+  if (preserveViewport) {
+    // 切回后的重载仍算用户离开前的视野，禁止载入期再把节点拉回中部
+    userMovedCanvas = true
+    holdViewportOnResume = true
+    parkedViewport = viewportToKeep
+    parkedSelection = selectionToKeep
+  } else {
+    // 重新载入视为新的默认视野，允许再次把节点放到可视区域中部
+    userMovedCanvas = false
+    holdViewportOnResume = false
+  }
   try {
     const [defResp, draftResp] = await Promise.all([getWorkflowDef(id), getWorkflowDraft(id)])
     def.value = defResp.data.data
@@ -2158,10 +2399,19 @@ async function loadAll() {
     platformMaxMinutes.value = draftResp.data.data.platformMaxMinutes || 60
     platformMaxLoopIterations.value = draftResp.data.data.platformMaxLoopIterations || 20
     paintGraph(graph, draftResp.data.data.updateTime || '')
+    loadedWorkflowId = id
     await nextTick()
-    // 不回放旧 viewport：按当前画布高度把节点放到可视区域中部
-    await placeNodesInView()
+    if (preserveViewport) {
+      // 草稿已换成新图，视野和选中仍按离开前恢复；属性框开合也不跟着重置
+      propsOpen.value = propsOpenToKeep
+      restoreParkedSelection()
+      await restoreParkedViewport()
+    } else {
+      // 不回放旧 viewport：按当前画布高度把节点放到可视区域中部
+      await placeNodesInView()
+    }
   } catch {
+    loadedWorkflowId = 0
     loadError.value = '工作流加载失败：请确认存在、属于当前租户且草稿完好'
   } finally {
     loading.value = false
@@ -2259,10 +2509,15 @@ async function onSaveDraft(silent = false): Promise<boolean> {
   }
   saving.value = true
   try {
+    flushGraphSignature()
     const graph = buildGraph()
     const { data } = await saveWorkflowDraft(id, graph, draftUpdateTime.value || undefined)
     draftUpdateTime.value = data.data.updateTime || ''
-    baseline.value = graphSignature(graph)
+    const signature = graphSignature(graph)
+    baseline.value = signature
+    cachedSignature.value = signature
+    // 列表展示更新时间；回到列表时不能停在保存前
+    markWorkflowListStale()
     if (!silent) {
       ElMessage.success('草稿已保存')
     }
@@ -2304,7 +2559,9 @@ function paintGraph(graph: WorkflowGraph, updateTime: string) {
   validatedSignature.value = ''
   // 换了一份图（载入草稿 / 切换版本 / 重新加载）后旧校验结果不再对应，收起结果框
   validationOpen.value = false
-  baseline.value = graphSignature(buildGraph())
+  const signature = graphSignature(buildGraph())
+  baseline.value = signature
+  cachedSignature.value = signature
 }
 
 /**
@@ -2354,6 +2611,7 @@ async function runDraftValidation(): Promise<WorkflowValidateResp | null> {
   if (!id) {
     return null
   }
+  flushGraphSignature()
   if (canEdit.value && dirty.value) {
     const saved = await onSaveDraft(true)
     if (!saved) {
@@ -2418,6 +2676,7 @@ async function prepareDebugStart(): Promise<boolean> {
   }
   // 静默预检通过：收起可能还开着的校验结果框，别让它盖住正在跑的调试框
   validationOpen.value = false
+  flushGraphSignature()
   if (!dirty.value) {
     return true
   }
@@ -2444,6 +2703,8 @@ function onReleaseActivated(result: WorkflowReleaseActivateResult) {
       defaultVersion: result.version
     }
   }
+  // 列表展示当前发布版本，切回后要换成刚激活的版本号
+  markWorkflowListStale()
   void placeNodesInView()
 }
 
@@ -2504,6 +2765,8 @@ async function onPublish() {
     validatedSignature.value = ''
     // 发布成功后旧草稿的校验结果不再有展示意义，一并收起
     validationOpen.value = false
+    // 列表状态和版本号已变，回到列表时必须重拉
+    markWorkflowListStale()
     await loadDef()
   } catch {
     // 发布校验未通过时后端已返回中文原因
@@ -2529,7 +2792,7 @@ function applyValidation(result: WorkflowValidateResp, options: { openPanel?: bo
   })
   issues.value = list
   lastResult.value = { errors: result.errors.length, warns: result.warns.length }
-  validatedSignature.value = currentSignature.value
+  validatedSignature.value = flushGraphSignature()
   // 属性框已开时不清 propsOpen：只是临时让位，关掉校验框后原属性框自动回来
   const shouldOpen = options.openPanel === undefined ? list.length > 0 : options.openPanel
   if (shouldOpen) {
@@ -3014,6 +3277,7 @@ function deleteSelected() {
 
 /** 重新加载最新草稿；有未保存修改时先确认（用于 409 冲突后恢复） */
 async function reloadDraft() {
+  flushGraphSignature()
   if (dirty.value) {
     try {
       await ElMessageBox.confirm('重新加载会丢弃当前未保存修改，确定继续？', '重新加载草稿', {
@@ -3031,6 +3295,7 @@ async function reloadDraft() {
 
 /** 返回列表；有未保存修改时先确认 */
 async function goList() {
+  flushGraphSignature()
   if (dirty.value) {
     try {
       await ElMessageBox.confirm('当前草稿有未保存修改，确定返回列表？', '提示', {
@@ -3063,6 +3328,14 @@ watch(workflowId, (next, prev) => {
   if (!onWorkflowEditorRoute()) {
     return
   }
+  // KeepAlive 失活期间路由参数会先变；切回交给 onActivated，避免把回到同一条当成重新载入
+  if (!pageActive.value) {
+    return
+  }
+  // 已经铺着这条：从其它菜单切回同一条时不要再拉定义和草稿
+  if (next === loadedWorkflowId) {
+    return
+  }
   void loadAll()
 })
 
@@ -3076,11 +3349,26 @@ onMounted(async () => {
 /** 组件真正销毁（关页签）时摘掉全局监听并复位壳层，防止侧栏永久隐藏 */
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onFocusKeydown)
+  if (signatureFrame) {
+    cancelAnimationFrame(signatureFrame)
+    signatureFrame = 0
+  }
   exitFocusMode()
 })
 
 /** KeepAlive 切走时退出专注：壳层布局是全局的，不能跟着缓存页一起走 */
 onDeactivated(() => {
+  // 先记下视野和选中：切回时画布可能重新 initialized，不能靠 fitView 找回
+  try {
+    parkedViewport = snapshotViewport()
+  } catch {
+    parkedViewport = null
+  }
+  parkedSelection = selected.value ? { ...selected.value } : null
+  // 切走前把签名补齐，避免拖完立刻切页时未保存判断还停在拖拽前
+  canvasDragging.value = false
+  flushGraphSignature()
+  resumeCheckSeq += 1
   // 调试框是子组件、收不到 deactivated：由本页把失活状态传下去，调试框据此停轮询与秒表
   pageActive.value = false
   if (focusMode.value) {
@@ -3090,8 +3378,8 @@ onDeactivated(() => {
 
 /**
  * KeepAlive 页签切回时：
- * 未改动则静默刷新（拿最新 updateTime，避免拿旧时间撞 409）；
- * 已有未保存改动则保留画布，不覆盖用户输入。
+ * 同一条工作流保留面板、画布和视野；草稿变了且没有未保存改动才重载。
+ * 换成另一条仍按现在的方式加载。
  */
 let activatedOnce = false
 onActivated(() => {
@@ -3100,11 +3388,7 @@ onActivated(() => {
     activatedOnce = true
     return
   }
-  // 页签切回等同「重新进入页面」：悬浮面板开合是纯 UI 状态，复位为默认视野
-  resetPanelLayout()
-  if (workflowId.value && !dirty.value) {
-    void loadAll()
-  }
+  void resumeEditorAfterActivate()
 })
 </script>
 

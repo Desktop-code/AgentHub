@@ -25,7 +25,7 @@ import type { RouterTraceView } from '@/types/runtime'
  * @param sessionId  试跑会话主键；临时草稿 / 非 Router 传 null，传 null 时自动清空
  * @param active     本轮是否还在跑（sending / resuming），决定是否开轮询
  * @param pageActive 页签是否在前台。工作台 KeepAlive 失活时传 false，只停轮询、不清 span。
- *                   缺省表示一直在前台（试跑抽屉不传）。
+ *                   缺省表示一直在前台（试跑抽屉不传）。多智能体运行页走 useMaTurnTraces。
  * @return view 为 null 表示无权限，调用方据此整卡不渲染；reload 供「刷新」按钮手动重拉
  */
 export function useRouterLane(

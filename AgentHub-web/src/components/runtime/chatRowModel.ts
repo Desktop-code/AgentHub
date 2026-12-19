@@ -19,6 +19,7 @@ import type { MaRoundConversation } from './ma/maRoundConversation.ts'
 import { buildMaRoundConversation } from './ma/maRoundConversation.ts'
 import type { MaEntrySegment } from './ma/maEntrySegment.ts'
 import { buildMaEntrySegment } from './ma/maEntrySegment.ts'
+import type { ChatRowDisplay } from './chatRowDisplay.ts'
 
 /** 一行对话的渲染依据：各段独立存在，模板按顺序组合 */
 export interface ChatRow {
@@ -30,6 +31,11 @@ export interface ChatRow {
   schemeRound?: MaRoundConversation
   /** 从智能网关发出时的独立入口分发段；方案自入口 / 续作轮 / 直进方案为空 */
   entrySegment?: MaEntrySegment
+  /**
+   * 本行展示结果（头像 / 路由链 / 泳道 / 参与者）。
+   * 由对话页按签名缓存后挂上；{@link buildChatRows} 本身不投影这些字段。
+   */
+  display?: ChatRowDisplay
 }
 
 /**
