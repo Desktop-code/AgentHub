@@ -309,6 +309,11 @@ public class WorkflowCardRebuilder {
              * 刷新后子图内部（以及父图）的文件行就整块消失——与「刷新丢卡」同一类问题。
              */
             carryNodeFiles(skeleton, body);
+            /*
+             * 思考 / 工具步同样只活在落库骨架里：persisted 按库现算铺不出过程。
+             * 不搬回来的话，有子图的最后一张卡刷新后节点里的「思考与工具执行过程」整块消失。
+             */
+            carryNodeSteps(skeleton, body);
             return body;
         } catch (RuntimeException ex) {
             log.warn("工作流卡片按子图重建失败 runId={} type={}",
@@ -326,7 +331,7 @@ public class WorkflowCardRebuilder {
      *
      * <p>匹配口径：节点编码 + 轮次（第 1 轮骨架不写 {@code attempt} 键，按 1 归一）。
      * 重建后的节点若已经自带同名文件行则不覆盖；同名文件合并时只保留一份，
-     * 重复执行不会堆出多行。只补文件，不动状态、正文与过程步——重建的其余口径保持不变。
+     * 重复执行不会堆出多行。只补文件，不动状态、正文；过程步由 {@link #carryNodeSteps} 另搬。
      *
      * <p><b>子图被拍平时不吞文件</b>：正常情况子图内部节点都在重建结果里，文件就挂回原节点；
      * 但按库还原子图范围失败时，重建结果只剩父图节点，内部节点整块不见了。
@@ -390,6 +395,105 @@ public class WorkflowCardRebuilder {
                 mergeFiles(target, list);
             }
         }
+    }
+
+    /**
+     * 把原骨架上的节点过程步搬进重建后的卡片。
+     *
+     * <p>为什么必须单独搬：{@code WorkflowCardProjector#persisted} 按库现算，
+     * 只能算出状态 / 正文 / 回复，算不出思考和工具（{@code workflow_node_run} 没有这份过程）。
+     * 重建前的骨架是直播收口那一份，节点上的 {@code steps} 就是「这个节点想过什么、调过什么」的唯一记录。
+     *
+     * <p>匹配口径与文件行相同：节点编码 + 轮次。重建后的节点若已经自带过程步则不覆盖。
+     * 骨架没有过程步时一个新键都不加，避免给从未思考过的节点补一块空折叠。
+     *
+     * <p>子图被拍平时，内部节点的思考改挂到看得见的那层父图 SUBGRAPH 节点上，
+     * 与文件行同一条回落，避免过程跟着内部节点一起消失。
+     *
+     * @param skeleton 原骨架（刚被重建的那一份，含节点 steps）
+     * @param body     重建后的卡片（原地补 steps）
+     */
+    static void carryNodeSteps(ObjectNode skeleton, ObjectNode body) {
+        if (skeleton == null || body == null) {
+            return;
+        }
+        JsonNode stored = skeleton.get("nodes");
+        JsonNode rebuilt = body.get("nodes");
+        if (!(stored instanceof ArrayNode from) || !(rebuilt instanceof ArrayNode to)) {
+            return;
+        }
+        Map<String, ObjectNode> storedByKey = new LinkedHashMap<>();
+        Map<String, ObjectNode> storedByCode = new LinkedHashMap<>();
+        boolean hasSteps = false;
+        for (JsonNode item : from) {
+            if (!(item instanceof ObjectNode node)) {
+                continue;
+            }
+            storedByKey.putIfAbsent(nodeKeyOf(node), node);
+            String code = node.path("code").asText("").trim();
+            if (!code.isEmpty()) {
+                storedByCode.putIfAbsent(code, node);
+            }
+            hasSteps = hasSteps || listsSteps(node);
+        }
+        if (!hasSteps) {
+            return;
+        }
+        Map<String, ObjectNode> rebuiltByKey = new LinkedHashMap<>();
+        Map<String, List<ObjectNode>> rebuiltByCode = new LinkedHashMap<>();
+        for (JsonNode item : to) {
+            if (!(item instanceof ObjectNode node)) {
+                continue;
+            }
+            rebuiltByKey.putIfAbsent(nodeKeyOf(node), node);
+            String code = node.path("code").asText("").trim();
+            if (!code.isEmpty()) {
+                rebuiltByCode.computeIfAbsent(code, ignored -> new ArrayList<>()).add(node);
+            }
+        }
+        for (Map.Entry<String, ObjectNode> entry : storedByKey.entrySet()) {
+            ObjectNode source = entry.getValue();
+            JsonNode steps = source.get("steps");
+            if (!(steps instanceof ArrayNode list) || list.isEmpty()) {
+                continue;
+            }
+            ObjectNode target = rebuiltByKey.get(entry.getKey());
+            if (target == null) {
+                target = visibleFrameOf(source, storedByCode, rebuiltByCode);
+            }
+            if (target != null) {
+                mergeSteps(target, list);
+            }
+        }
+    }
+
+    /**
+     * 合并过程步：目标已经有步骤时保持原样，骨架只补给还没有过程的节点。
+     *
+     * <p>为什么不拼接：重建结果若自己带了步骤，以它为准；再拼一份会让同一段思考出现两次。
+     *
+     * @param target 目标节点（原地修改）
+     * @param source 骨架上的过程步
+     */
+    private static void mergeSteps(ObjectNode target, ArrayNode source) {
+        if (listsSteps(target)) {
+            return;
+        }
+        ArrayNode copied = target.arrayNode();
+        for (JsonNode step : source) {
+            if (step instanceof ObjectNode one) {
+                copied.add(one.deepCopy());
+            }
+        }
+        if (!copied.isEmpty()) {
+            target.set("steps", copied);
+        }
+    }
+
+    /** 节点上是否有非空过程步。 */
+    private static boolean listsSteps(ObjectNode node) {
+        JsonNode steps = node.get("steps");
+        return steps instanceof ArrayNode list && !list.isEmpty();
     }
 
     /**

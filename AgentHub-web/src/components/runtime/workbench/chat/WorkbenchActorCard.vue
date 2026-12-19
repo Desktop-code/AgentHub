@@ -237,7 +237,7 @@ import type {
 } from '@/components/runtime/workbench/workbenchParticipantFeed'
 import { orderPreprocessItems } from '@/components/runtime/trialMessages'
 import { WORKFLOW_ROLE_LABEL } from '@/components/runtime/workbench/workbenchThinkTimeline'
-import { WORKFLOW_AVATAR_COLOR, isWorkflowAvatarCard } from '@/components/runtime/workbench/workbenchAvatar'
+import { WORKFLOW_AVATAR_COLOR, isWorkflowAvatarCard, workflowCardHidesOuterThink } from '@/components/runtime/workbench/workbenchAvatar'
 import {
   aggregateToolPills,
   presentToolDetail,
@@ -1046,8 +1046,12 @@ function actorHasBubble(): boolean {
  * @return true 表示画出折叠行
  */
 function showThoughtToggle(): boolean {
-  // 工作流卡的思考已经挂在各节点内部：卡外不再出一个空思考折叠行
-  if (props.card.workflow) {
+  /*
+   * 工作流卡的思考已经挂在各节点内部：卡外不再出一块思考折叠。
+   * 快照还没装上时占位块只有「工作流 WF」角标，也要藏掉，否则标题下面会先闪空行。
+   * 智能网关没有这对角标 / 快照，仍走下面原来的判定。
+   */
+  if (workflowCardHidesOuterThink(props.card)) {
     return false
   }
   return showsThoughtToggle(

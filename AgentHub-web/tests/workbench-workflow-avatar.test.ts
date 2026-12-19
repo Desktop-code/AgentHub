@@ -3,14 +3,16 @@
  *
  * 覆盖用户拍板的两条：
  * 1) 工作流卡（执行卡片 / 占位块）一律走固定齿轮头像，不按名称或形象决定；
- * 2) 入口、方案、专家、方案结论文档都不走齿轮——它们的头像保持原样。
+ * 2) 入口、方案、专家、方案结论文档都不走齿轮——它们的头像保持原样；
+ * 3) 工作流卡（含快照未到的占位）不画卡级思考折叠，网关不走这条。
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { WORKFLOW_ROLE_LABEL } from '../src/components/runtime/workbench/workbenchThinkTimeline.ts'
 import {
   WORKFLOW_AVATAR_COLOR,
-  isWorkflowAvatarCard
+  isWorkflowAvatarCard,
+  workflowCardHidesOuterThink
 } from '../src/components/runtime/workbench/workbenchAvatar.ts'
 
 test('工作流执行卡片：头像走固定齿轮（不读 lookOf）', () => {
@@ -40,4 +42,19 @@ test('入口 / 方案 / 专家 / 方案结论：都不走齿轮头像', () => {
 
 test('齿轮线稿色固定为近黑（与名称文字同色系，不用形象色）', () => {
   assert.equal(WORKFLOW_AVATAR_COLOR, '#1f2430')
+})
+
+test('工作流卡（含快照未到的占位）不画卡级思考折叠', () => {
+  assert.equal(
+    workflowCardHidesOuterThink({
+      workflow: { name: '小游戏研发', code: 'mini_game_dev', status: 'RUNNING', answer: '', nodes: [] }
+    }),
+    true
+  )
+  assert.equal(workflowCardHidesOuterThink({ roleLabel: WORKFLOW_ROLE_LABEL }), true)
+})
+
+test('智能网关自己的思考折叠不按工作流口径藏掉', () => {
+  assert.equal(workflowCardHidesOuterThink({ roleLabel: '对话入口' }), false)
+  assert.equal(workflowCardHidesOuterThink({}), false)
 })

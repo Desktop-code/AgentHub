@@ -32,3 +32,20 @@ export function isWorkflowAvatarCard(card: {
 }): boolean {
   return !!card.workflow || card.roleLabel === WORKFLOW_ROLE_LABEL
 }
+
+/**
+ * 工作流卡不画卡自己的「思考与工具执行过程」。
+ *
+ * <p>思考已经收在各节点内部。快照还没装上时，占位块只有「工作流 WF」角标、还没有
+ * {@code workflow} 字段，若只判断快照，标题下面会先闪出一块空的卡级思考折叠。
+ * 智能网关、方案、专家不走这条，它们自己的思考折叠保持原样。
+ *
+ * @param card 参与者卡片（只需快照与角色位）
+ * @return true 表示这一块不要画卡级思考折叠
+ */
+export function workflowCardHidesOuterThink(card: {
+  workflow?: unknown
+  roleLabel?: string
+}): boolean {
+  return isWorkflowAvatarCard(card)
+}

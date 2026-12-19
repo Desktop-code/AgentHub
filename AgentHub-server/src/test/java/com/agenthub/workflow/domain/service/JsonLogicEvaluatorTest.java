@@ -47,6 +47,49 @@ class JsonLogicEvaluatorTest {
                 json.readTree("{\"in\":[{\"var\":\"input.status\"},[\"PAID\",\"SHIPPED\"]]}"), data)).isTrue();
         assertThat(JsonLogicEvaluator.test(
                 json.readTree("{\"in\":[\"ZZ\",{\"var\":\"input.status\"}]}"), data)).isFalse();
+        // 共用 in 仍是子串包含：文件名里的片段也会命中，这条口径不能改
+        JsonNode fileQuery = context("{\"query\":\"把 guess-number.html 加上音效\"}");
+        assertThat(JsonLogicEvaluator.test(
+                json.readTree("{\"in\":[\"html\",{\"var\":\"input.query\"}]}"), fileQuery)).isTrue();
+        JsonNode verdict = context("{\"verdict\":\"走查完成。最后一行：结论：通过\"}");
+        assertThat(JsonLogicEvaluator.test(
+                json.readTree("{\"in\":[\"结论：通过\",{\"var\":\"input.verdict\"}]}"), verdict)).isTrue();
+    }
+
+    @Test
+    @DisplayName("wordIn 按整词判断，文件名和路径里的片段不算命中")
+    void wordInIgnoresFilenameFragments() throws Exception {
+        JsonNode fileQuery = context("{\"query\":\"把 guess-number.html 加上音效\"}");
+        assertThat(JsonLogicEvaluator.test(
+                json.readTree("{\"wordIn\":[\"html\",{\"var\":\"input.query\"}]}"), fileQuery)).isFalse();
+        assertThat(JsonLogicEvaluator.test(
+                json.readTree("{\"wordIn\":[\"HTML\",{\"var\":\"input.query\"}]}"), fileQuery)).isFalse();
+
+        JsonNode pathQuery = context("{\"query\":\"打开 /workspace/game.java 看看\"}");
+        assertThat(JsonLogicEvaluator.test(
+                json.readTree("{\"wordIn\":[\"java\",{\"var\":\"input.query\"}]}"), pathQuery)).isFalse();
+        assertThat(JsonLogicEvaluator.test(
+                json.readTree("{\"wordIn\":[\"Java\",{\"var\":\"input.query\"}]}"), pathQuery)).isFalse();
+
+        JsonNode spoken = context("{\"query\":\"用 HTML 做一个猜数字\"}");
+        assertThat(JsonLogicEvaluator.test(
+                json.readTree("{\"wordIn\":[\"HTML\",{\"var\":\"input.query\"}]}"), spoken)).isTrue();
+
+        JsonNode adjacent = context("{\"query\":\"用HTML实现\"}");
+        assertThat(JsonLogicEvaluator.test(
+                json.readTree("{\"wordIn\":[\"HTML\",{\"var\":\"input.query\"}]}"), adjacent)).isTrue();
+
+        JsonNode combo = context("{\"query\":\"用 HTML/CSS/JavaScript 单页来做\"}");
+        assertThat(JsonLogicEvaluator.test(
+                json.readTree("{\"wordIn\":[\"HTML\",{\"var\":\"input.query\"}]}"), combo)).isTrue();
+        assertThat(JsonLogicEvaluator.test(
+                json.readTree("{\"wordIn\":[\"JavaScript\",{\"var\":\"input.query\"}]}"), combo)).isTrue();
+
+        JsonNode javascript = context("{\"query\":\"用 JavaScript 做\"}");
+        assertThat(JsonLogicEvaluator.test(
+                json.readTree("{\"wordIn\":[\"Java\",{\"var\":\"input.query\"}]}"), javascript)).isFalse();
+        assertThat(JsonLogicEvaluator.test(
+                json.readTree("{\"wordIn\":[\"JavaScript\",{\"var\":\"input.query\"}]}"), javascript)).isTrue();
     }
 
     @Test
