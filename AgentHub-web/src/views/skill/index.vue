@@ -194,7 +194,12 @@
                 :disabled="flipBusy"
               />
             </div>
-            <div v-loading="listLoading && viewMode === 'master'" class="rail-list">
+            <div
+              ref="railListRef"
+              v-loading="listLoading && viewMode === 'master'"
+              class="rail-list"
+              @scroll.passive="onRailScroll"
+            >
               <!-- 左栏失败且无数据：错误块 + 重试；有旧数据时保留列表，错误在顶部条 -->
               <LoadError
                 v-if="!listLoading && listError && !railRows.length"
@@ -209,28 +214,33 @@
               >
                 <el-button v-if="railKeyword.trim()" @click="railKeyword = ''">清除筛选</el-button>
               </el-empty>
-              <button
-                v-for="row in railRows"
-                :key="row.id"
-                type="button"
-                class="rail-card"
-                :class="{
-                  'is-current': row.id === activeId,
-                  'is-flying': flyingId === row.id
-                }"
-                :data-browse-id="row.id"
-                :disabled="flipBusy"
-                :aria-current="row.id === activeId ? 'true' : undefined"
-                @click="openDetail(row)"
-              >
-                <span class="rail-name" :title="row.name">{{ row.name }}</span>
-                <span class="rail-code" :title="row.title">{{ row.title }}</span>
-                <span class="rail-badges">
-                  <el-tag size="small" effect="plain" :class="row.status === 1 ? 'badge-on' : 'badge-off'">
-                    {{ row.status === 1 ? '启用' : '停用' }}
-                  </el-tag>
-                </span>
-              </button>
+              <!-- 只渲染可视窗口内的行；搜索仍过滤已加载的全量 railSource -->
+              <div v-else class="rail-window" :style="{ height: `${railWindow.total}px` }">
+                <div class="rail-window-track" :style="{ transform: `translateY(${railWindow.offset}px)` }">
+                  <button
+                    v-for="row in railVisibleRows"
+                    :key="row.id"
+                    type="button"
+                    class="rail-card"
+                    :class="{
+                      'is-current': row.id === activeId,
+                      'is-flying': flyingId === row.id
+                    }"
+                    :data-browse-id="row.id"
+                    :disabled="flipBusy"
+                    :aria-current="row.id === activeId ? 'true' : undefined"
+                    @click="openDetail(row)"
+                  >
+                    <span class="rail-name" :title="row.name">{{ row.name }}</span>
+                    <span class="rail-code" :title="row.title">{{ row.title }}</span>
+                    <span class="rail-badges">
+                      <el-tag size="small" effect="plain" :class="row.status === 1 ? 'badge-on' : 'badge-off'">
+                        {{ row.status === 1 ? '启用' : '停用' }}
+                      </el-tag>
+                    </span>
+                  </button>
+                </div>
+              </div>
             </div>
           </aside>
 
@@ -555,7 +565,7 @@ defineOptions({ name: 'SkillManage' })
  * 详情拆成「基本信息」（名称/标题/触发词/备注）与「版本内容」（简介/正文/版本操作）两块，
  * 各自独立的保存、取消与脏标记；启停开关即时提交，不计入任何一块的脏态。
  */
-import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { Plus, RefreshRight, Search } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
@@ -586,6 +596,7 @@ import ViewModeToggle from '@/components/browse/ViewModeToggle.vue'
 import { useBrowseFlip } from '@/composables/useBrowseFlip'
 import type { FlipCardSnap } from '@/composables/viewFlip'
 import { CARD_HEIGHT_NORMAL, lastPage, useGridPageSize } from '@/composables/gridPageSize'
+import { computeVirtualWindow, scrollTopForIndex } from '@/composables/virtualWindow'
 import { confirmDiscardUnsaved } from '@/utils/unsavedConfirm'
 import { requestErrorText } from '@/utils/requestError'
 import { formatDateTime } from '@/utils/datetime'
@@ -625,6 +636,8 @@ const removingId = ref(0)
 const rows = ref<SkillCard[]>([])
 /** 主从左栏全量（进主从后拉）；飞卡前可用网格页占位。 */
 const railSource = ref<SkillCard[]>([])
+/** 左栏是否已经拉过全量；落地时若仍有效就不再整表重拉 */
+const railCatalogReady = ref(false)
 const total = ref(0)
 const form = ref<SkillDetail | null>(null)
 /** 当前 Skill 的版本列表（不含正文），版本号倒序 */
@@ -742,13 +755,20 @@ const {
     if (!railSource.value.length) {
       railSource.value = rows.value.slice()
     }
+    if (railSource.value.every((item) => item.id !== row.id)) {
+      railSource.value = [row, ...railSource.value]
+    }
     void loadDetail(row.id)
   },
+  /** 去程落点：虚拟窗口里目标行可能还没挂上，先滚进可视区再量坐标 */
+  resolveRailTarget: (row) => revealRailCard(row.id),
   /**
-   * 落地后：飞卡走了动画才延迟 240ms 补全左栏（等落地帧结束）；
-   * 无动画直切时立即补全（与原实现一致）。
+   * 落地后：左栏尚未拉齐全量时才补拉；已经有全量且中途没有漏修补的变更时保持现有行。
    */
   landed: (_row, _prepared, meta) => {
+    if (railCatalogReady.value) {
+      return
+    }
     if (meta.animated) {
       window.setTimeout(() => {
         void loadAll(true)
@@ -786,6 +806,191 @@ const {
     remeasureGridSize()
   }
 })
+
+/** 左栏滚动容器 */
+const railListRef = ref<HTMLElement | null>(null)
+/** 左栏滚动位置（rAF 合批） */
+const railScrollTop = ref(0)
+/** 左栏可视高度 */
+const railViewport = ref(0)
+/** 单行占位估值：名称 + 标题 + 标签 + 间距；首帧后实测覆盖 */
+const RAIL_ROW_ESTIMATE = 103
+const railRowSize = ref(RAIL_ROW_ESTIMATE)
+/** 与 browse-workspace `.rail-list` / `.rail-window-track` 的间距一致 */
+const RAIL_GAP = 10
+/** 滚动合批句柄 */
+let railScrollFrame = 0
+/** 左栏尺寸观察器 */
+let railResizeObserver: ResizeObserver | null = null
+
+/** 当前渲染窗口；搜索后的 railRows 仍是过滤后的全量命中，只是不全挂 DOM */
+const railWindow = computed(() =>
+  computeVirtualWindow({
+    scrollTop: railScrollTop.value,
+    viewport: railViewport.value,
+    rowSize: railRowSize.value,
+    gap: RAIL_GAP,
+    count: railRows.value.length
+  })
+)
+
+/** 只渲染窗口内的行 */
+const railVisibleRows = computed(() => railRows.value.slice(railWindow.value.start, railWindow.value.end))
+
+/** 左栏滚动：合批到下一帧 */
+function onRailScroll(): void {
+  if (railScrollFrame) {
+    return
+  }
+  railScrollFrame = requestAnimationFrame(() => {
+    railScrollFrame = 0
+    railScrollTop.value = railListRef.value?.scrollTop ?? 0
+  })
+}
+
+/** 同步左栏视口与实测行高 */
+function syncRailMetrics(): void {
+  const list = railListRef.value
+  if (!list) {
+    return
+  }
+  const viewport = list.clientHeight
+  if (viewport > 0 && viewport !== railViewport.value) {
+    railViewport.value = viewport
+  }
+  const card = list.querySelector<HTMLElement>('.rail-card')
+  if (card) {
+    const height = card.offsetHeight
+    if (height > 0 && Math.abs(height + RAIL_GAP - railRowSize.value) > 1) {
+      railRowSize.value = height + RAIL_GAP
+    }
+  }
+  railScrollTop.value = list.scrollTop
+}
+
+/**
+ * 把左栏滚到指定下标，让虚拟窗口挂上该行。
+ *
+ * @param index 目标行在 railRows 中的下标
+ */
+function scrollRailToIndex(index: number): void {
+  const list = railListRef.value
+  if (!list || index < 0) {
+    return
+  }
+  list.scrollTop = scrollTopForIndex(index, {
+    viewport: list.clientHeight,
+    rowSize: railRowSize.value,
+    gap: RAIL_GAP,
+    count: railRows.value.length
+  })
+  railScrollTop.value = list.scrollTop
+}
+
+/** 绑定左栏尺寸观察 */
+function observeRailResize(): void {
+  railResizeObserver?.disconnect()
+  railResizeObserver = null
+  const list = railListRef.value
+  if (!list || typeof ResizeObserver === 'undefined') {
+    syncRailMetrics()
+    return
+  }
+  railResizeObserver = new ResizeObserver(() => {
+    syncRailMetrics()
+  })
+  railResizeObserver.observe(list)
+  syncRailMetrics()
+}
+
+/**
+ * 飞卡或切条目前，先让目标行进入渲染窗口。
+ *
+ * @param id Skill id
+ * @return 左栏卡片节点；找不到为 null
+ */
+async function revealRailCard(id: number): Promise<HTMLElement | null> {
+  syncRailMetrics()
+  if (!findRowEl(id, 'rail')) {
+    const index = railRows.value.findIndex((row) => row.id === id)
+    if (index >= 0) {
+      scrollRailToIndex(index)
+      await nextTick()
+    }
+  }
+  return findRowEl(id, 'rail')
+}
+
+watch(viewMode, (mode) => {
+  if (mode !== 'master') {
+    return
+  }
+  void nextTick(() => {
+    observeRailResize()
+    syncRailMetrics()
+  })
+})
+
+watch(railKeyword, () => {
+  if (railListRef.value) {
+    railListRef.value.scrollTop = 0
+  }
+  railScrollTop.value = 0
+  void nextTick(() => syncRailMetrics())
+})
+
+/**
+ * 用最新卡片字段就地改网格和左栏已加载行，避免写后再把全部分页拉一遍。
+ *
+ * @param id    Skill id
+ * @param patch 要覆盖的卡片字段
+ */
+function patchCatalogRow(id: number, patch: Partial<SkillCard>) {
+  const apply = (list: SkillCard[]) => {
+    const index = list.findIndex((item) => item.id === id)
+    if (index >= 0) {
+      list[index] = { ...list[index], ...patch }
+    }
+  }
+  apply(rows.value)
+  apply(railSource.value)
+  rows.value = rows.value.slice()
+  railSource.value = railSource.value.slice()
+}
+
+/**
+ * 从已加载列表拿掉一行。
+ *
+ * @param id Skill id
+ */
+function removeCatalogRow(id: number) {
+  rows.value = rows.value.filter((item) => item.id !== id)
+  railSource.value = railSource.value.filter((item) => item.id !== id)
+  if (total.value > 0) {
+    total.value -= 1
+  }
+}
+
+/**
+ * 把当前详情同步回已加载卡片。版本操作后 hasDraft / 生效号也可能变。
+ */
+function syncActiveCardFromEditor() {
+  if (!form.value) {
+    return
+  }
+  patchCatalogRow(form.value.id, {
+    name: form.value.name,
+    title: form.value.title,
+    status: form.value.status,
+    triggerKeywords: form.value.triggerKeywords,
+    remark: form.value.remark,
+    description: form.value.description,
+    version: form.value.version,
+    activeVersionNo: form.value.activeVersionNo,
+    hasDraft: versionRows.value.some((row) => row.publishStatus === 0),
+    updateTime: form.value.updateTime
+  })
+}
 
 const canEdit = computed(() => user.hasPerm('skill:edit'))
 
@@ -1055,6 +1260,7 @@ async function loadAll(silent = false) {
     } while (all.length < totalCount && current <= RAIL_MAX_PAGES)
     railSource.value = all
     total.value = totalCount
+    railCatalogReady.value = true
   } catch (e) {
     listError.value = 'Skill 列表加载失败'
     listErrorReason.value = requestErrorText(e)
@@ -1359,13 +1565,12 @@ function onVersionCommand(command: VersionCommand, row: SkillVersionRow) {
   }
 }
 
-/** 列表变更后按当前视图刷新网格或左栏。 */
+/** 列表变更后就地更新已加载行；网格若当前页缺这条再补当前页，不重拉左栏全部分页。 */
 function onCatalogChanged() {
-  if (viewMode.value === 'master') {
-    void loadAll(true)
-    return
+  syncActiveCardFromEditor()
+  if (viewMode.value !== 'master') {
+    void loadRows()
   }
-  void loadRows()
 }
 
 /** 主从内切 Skill：只改选中并拉详情，无飞卡。切走前若有未保存草稿先确认。 */
@@ -1399,6 +1604,7 @@ async function removeCard(row: SkillCard) {
   try {
     await deleteSkill(row.id)
     ElMessage.success('已删除')
+    removeCatalogRow(row.id)
     await loadRows()
   } finally {
     removingId.value = 0
@@ -1419,9 +1625,22 @@ async function saveCreate(payload: Record<string, unknown>, done: () => void) {
     if (id) {
       activeId.value = id
       viewMode.value = 'master'
-      railSource.value = rows.value.slice()
+      const created = data.data
+      if (created) {
+        const card: SkillCard = { ...created }
+        if (railSource.value.every((item) => item.id !== id)) {
+          railSource.value = [card, ...railSource.value]
+        }
+        if (rows.value.every((item) => item.id !== id)) {
+          rows.value = [card, ...rows.value]
+        }
+        total.value += 1
+      }
       void loadDetail(id)
-      void loadAll(true)
+      // 左栏还没拉齐全量时补一次，保证搜索仍覆盖原来能搜到的项
+      if (!railCatalogReady.value) {
+        void loadAll(true)
+      }
       return
     }
     query.current = 1
@@ -1502,10 +1721,33 @@ async function commitStatus(status: number) {
 }
 
 onMounted(loadRows)
+
+onBeforeUnmount(() => {
+  if (railScrollFrame) {
+    cancelAnimationFrame(railScrollFrame)
+    railScrollFrame = 0
+  }
+  railResizeObserver?.disconnect()
+  railResizeObserver = null
+})
 </script>
 
 <style scoped>
 /* 壳层靠 browse-workspace；左栏走公共样式，本页仅详情表单与底栏 */
+
+/* 虚拟列表占位：高度等于过滤后的全部行，滚动条长度与全量左栏一致 */
+.rail-window {
+  flex: none;
+  position: relative;
+  width: 100%;
+}
+
+.rail-window-track {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+}
 
 .block-alert {
   margin: 12px 16px 0;

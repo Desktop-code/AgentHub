@@ -59,6 +59,11 @@ export function turnFeedSignature(turn: ChatTurn, entry: string, candidates: str
       + `:${block.closed || ''}`
       // kind / depth 会在 begin 原位补上，正文长度不变。漏进签名就会继续用旧卡片
       + `:${block.participantKind || ''}:${typeof block.participantDepth === 'number' ? block.participantDepth : ''}`
+      /*
+       * 展示名、工具状态、结论都可以在正文长度不变时原位补上。
+       * 漏进签名会让消息流缓存继续返回旧卡片，行展示缓存也会跟着停住。
+       */
+      + `:${block.participantName || ''}:${block.toolState || ''}:${(block.conclusion || '').length}`
     /*
      * 工作流卡片是**状态快照**：正文长度不变但节点状态在推进；运行中正文还会按节点增量变长。
      * 两者都不进签名时，页面会停在第一拍、或看不到新到的文字。
@@ -66,6 +71,23 @@ export function turnFeedSignature(turn: ChatTurn, entry: string, candidates: str
     if (block.preprocess) {
       // 抽字从「进行中」到「已回传」时正文长度可能不变，状态必须进签名，否则回放停在旧卡片
       signature += `|pp:${block.preprocess.status}:${(block.preprocess.text || '').length}`
+    }
+    if (block.plan) {
+      const cursor = block.plan.cursor
+      const states = block.plan.stepStates || {}
+      const stateKeys = Object.keys(states).sort()
+      // 计划进度是原位改写：成员状态变了，块数和 JSON 正文长度都可能不变
+      signature += `|plan:${block.plan.planId || ''}:${block.plan.state || ''}`
+        + `:${cursor ? `${cursor.stepIndex}:${cursor.currentKey}:${cursor.round}:${cursor.state}` : ''}`
+        + `:${stateKeys.map((key) => `${key}=${states[key]}`).join(',')}`
+    }
+    if (block.step) {
+      signature += `|step:${block.step.seq}:${block.step.state}:${(block.step.text || '').length}`
+    }
+    if (block.choice) {
+      signature += `|ch:${block.choice.waiting === true ? 1 : 0}`
+        + `:${(block.choice.options || []).map((option) => option.id).join(',')}`
+        + `:${(block.choice.reply || '').length}`
     }
     if (block.workflow) {
       signature += `|wf:${block.workflow.name}:${block.workflow.status}:`
@@ -147,9 +169,15 @@ export class ParticipantFeedCache {
    * @param turns      本轮全部消息
    * @param entry      入口展示名
    * @param candidates 候选池签名
+   * @param sign       单轮签名函数；对话页传入行展示签名，缺省仍用消息流签名
    * @return 轮 key → 签名
    */
-  signatures(turns: ChatTurn[], entry: string, candidates: string): Map<string, string> {
+  signatures(
+    turns: ChatTurn[],
+    entry: string,
+    candidates: string,
+    sign: (turn: ChatTurn, entry: string, candidates: string) => string = turnFeedSignature
+  ): Map<string, string> {
     const signatures = new Map<string, string>()
     const prefix = `${entry}|${candidates}`
     if (prefix !== this.prefix) {
@@ -172,7 +200,7 @@ export class ParticipantFeedCache {
           continue
         }
       }
-      const signature = turnFeedSignature(turn, entry, candidates)
+      const signature = sign(turn, entry, candidates)
       signatures.set(turn.key, signature)
       if (turn.status !== 'streaming') {
         this.settled.set(settledKey, signature)

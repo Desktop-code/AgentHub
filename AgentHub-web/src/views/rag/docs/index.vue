@@ -249,7 +249,12 @@
                 <span class="compare-title">切片</span>
                 <span class="compare-sub">点一片可在左侧定位原文</span>
               </header>
-              <div ref="chunkListRef" v-loading="chunkLoading" class="compare-body chunk-list">
+              <div
+                ref="chunkListRef"
+                v-loading="chunkLoading"
+                class="compare-body chunk-list"
+                @scroll.passive="onChunkListScroll"
+              >
                 <div v-if="!chunks.length" class="compare-empty">
                   <p class="compare-empty-text">{{ emptyChunkText }}</p>
                   <el-button
@@ -261,37 +266,42 @@
                     查看失败原因后重试
                   </el-button>
                 </div>
-                <article
-                  v-for="chunk in chunks"
-                  :key="chunk.id"
-                  :data-chunk-id="chunk.id"
-                  :class="['chunk-card', { 'is-active': activeChunkId === chunk.id }]"
-                  @click="focusChunk(chunk)"
-                >
-                  <header class="chunk-head">
-                    <div class="chunk-head-left">
-                      <span class="chunk-title">切片 #{{ (chunk.chunkIndex ?? 0) + 1 }}</span>
-                      <el-tag size="small" effect="plain" :class="['strategy-tag', strategyClass(chunk.strategy)]">
-                        {{ chunk.strategyLabel || '未记录' }}
-                      </el-tag>
-                      <span class="chunk-token">Token: {{ chunk.tokenEst ?? 0 }}</span>
-                    </div>
-                    <el-button
-                      v-if="user.hasPerm('rag:doc:rechunk')"
-                      link
-                      type="primary"
-                      size="small"
-                      @click.stop="openEditChunk(chunk)"
+                <!-- 只挂当前窗口内的切片；长正文默认截成预览，完整内容仍在编辑框里 -->
+                <div v-else class="chunk-window" :style="{ height: `${chunkWindow.total}px` }">
+                  <div class="chunk-window-track" :style="{ transform: `translateY(${chunkWindow.offset}px)` }">
+                    <article
+                      v-for="chunk in visibleChunks"
+                      :key="chunk.id"
+                      :data-chunk-id="chunk.id"
+                      :class="['chunk-card', { 'is-active': activeChunkId === chunk.id }]"
+                      @click="focusChunk(chunk)"
                     >
-                      编辑
-                    </el-button>
-                  </header>
-                  <div class="chunk-path" :title="chunk.sectionPath || ''">
-                    章节：{{ chunk.sectionPath || '—' }}
-                    <span v-if="chunk.partIndex"> · 第 {{ chunk.partIndex }} 段</span>
+                      <header class="chunk-head">
+                        <div class="chunk-head-left">
+                          <span class="chunk-title">切片 #{{ (chunk.chunkIndex ?? 0) + 1 }}</span>
+                          <el-tag size="small" effect="plain" :class="['strategy-tag', strategyClass(chunk.strategy)]">
+                            {{ chunk.strategyLabel || '未记录' }}
+                          </el-tag>
+                          <span class="chunk-token">Token: {{ chunk.tokenEst ?? 0 }}</span>
+                        </div>
+                        <el-button
+                          v-if="user.hasPerm('rag:doc:rechunk')"
+                          link
+                          type="primary"
+                          size="small"
+                          @click.stop="openEditChunk(chunk)"
+                        >
+                          编辑
+                        </el-button>
+                      </header>
+                      <div class="chunk-path" :title="chunk.sectionPath || ''">
+                        章节：{{ chunk.sectionPath || '—' }}
+                        <span v-if="chunk.partIndex"> · 第 {{ chunk.partIndex }} 段</span>
+                      </div>
+                      <pre class="chunk-body">{{ chunkListBody(chunk) }}</pre>
+                    </article>
                   </div>
-                  <pre class="chunk-body">{{ chunk.content }}</pre>
-                </article>
+                </div>
               </div>
             </section>
           </div>
@@ -447,7 +457,10 @@ import {
   uploadDocument
 } from '@/api/rag'
 import TablePager from '@/components/TablePager.vue'
+import { computeVirtualWindow, scrollTopForIndex } from '@/composables/virtualWindow'
+import { createLazyParseIndex, type LazyParseIndex } from '@/composables/ragParseIndex'
 import { useListIndexColumn } from '@/composables/listIndex'
+import { consumeRagDocsDirty, hasIngestingDocs, markRagDocsDirty } from '@/composables/ragDocsRefresh'
 import { useUserStore } from '@/stores/user'
 import {
   DOC_STATUS_LABEL,
@@ -543,6 +556,16 @@ const parseScrollRef = ref<HTMLElement | null>(null)
 const chunkListRef = ref<HTMLElement | null>(null)
 /** 当前联动选中的切片 id；为空表示未选中 */
 const activeChunkId = ref<number | null>(null)
+/** 切片列表滚动位置（rAF 合批） */
+const chunkScrollTop = ref(0)
+/** 切片列表可视高度 */
+const chunkViewport = ref(0)
+/** 单张切片卡片占位（卡片高度 + 间距）；估值在常量声明后的窗口计算里也会用到 */
+const chunkRowSize = ref(148)
+/** 滚动合批句柄 */
+let chunkScrollFrame = 0
+/** 切片列表尺寸观察器 */
+let chunkResizeObserver: ResizeObserver | null = null
 
 /** 重切弹窗状态；preview 为空表示仍在参数步骤 */
 const rechunk = reactive({
@@ -714,37 +737,175 @@ interface LocatedSpan extends ChunkRange {
   normEnd: number
 }
 
-/** 解析文本的归一化视图：折叠空白 + 去掉行首 Markdown 记号，并保留回原文本的下标 */
-interface NormalizedParse {
-  /** 原解析文本 */
-  raw: string
-  /** 归一化文本 */
-  text: string
-  /** map[k] = 归一化第 k 个字符在原文本中的下标；末位是原文本长度 */
-  map: number[]
-}
-
 /** 行首 Markdown 记号：标题井号、无序列表符号、有序列表序号（与后端 ChunkPresentation 同口径） */
 const LINE_MARKER = /^[ \t]*(?:#{1,6}[ \t]+|[-*+][ \t]+|\d+[.、)][ \t]+)/
+
+/** 列表里长正文默认只铺这么多字，避免一次把整段切片正文挂进页面 */
+const CHUNK_BODY_PREVIEW = 240
+/** 切片卡片间距，与 `.chunk-list` / `.chunk-window-track` 的 gap 一致 */
+const CHUNK_GAP = 10
+/** 切片卡片高度估值：头 + 章节 + 预览正文；首帧后按实测覆盖 */
+const CHUNK_ROW_ESTIMATE = 148
 
 /** 超长再切给标题追加的 (i/n) 后缀 */
 const PART_SUFFIX = /\s*\(\d+\/\d+\)\s*$/
 
-/** 解析文本归一化视图：只随解析文本变化重算，切片定位与旧偏移校验共用 */
-const parseNorm = computed<NormalizedParse | null>(() => {
-  const raw = parseInfo.value?.text
-  return raw ? normalizeWithIndex(raw) : null
-})
+/**
+ * 当前文档的按需解析索引。解析文本变化时只换实例，不立刻扫全文、不建完整偏移映射。
+ */
+let parseIndex: LazyParseIndex | null = null
 
-/** 切片范围缓存：解析文本或切片变化后失效，点击时再懒建一遍 */
+/** 切片范围缓存：解析文本或切片变化后失效，点击时再按需定位 */
 let chunkRangeMap: Map<number, ChunkRange | null> | null = null
+/** 顺序定位游标：已处理到的切片下标，避免每次点击都从第一片重算 */
+let chunkRangeCursor = 0
+/** 顺序定位用的归一化终点，口径与原先全篇扫描一致 */
+let chunkLocateNormEnd = 0
 
 /** 清掉切片范围缓存；解析文本或切片列表一变就必须调用，避免高亮落到旧范围 */
 function invalidateChunkRanges() {
   chunkRangeMap = null
+  chunkRangeCursor = 0
+  chunkLocateNormEnd = 0
 }
 
-watch(parseNorm, invalidateChunkRanges)
+/**
+ * 取当前解析文本的懒索引；没有解析文本时返回 null。
+ *
+ * @return 懒索引或 null
+ */
+function currentParseIndex(): LazyParseIndex | null {
+  const raw = parseInfo.value?.text
+  if (!raw) {
+    parseIndex = null
+    return null
+  }
+  if (!parseIndex || parseIndex.raw !== raw) {
+    parseIndex = createLazyParseIndex(raw)
+  }
+  return parseIndex
+}
+
+watch(
+  () => parseInfo.value?.text,
+  () => {
+    parseIndex = null
+    invalidateChunkRanges()
+  }
+)
+
+/** 当前切片窗口：只渲染视口附近的卡片 */
+const chunkWindow = computed(() =>
+  computeVirtualWindow({
+    scrollTop: chunkScrollTop.value,
+    viewport: chunkViewport.value,
+    rowSize: chunkRowSize.value,
+    gap: CHUNK_GAP,
+    count: chunks.value.length
+  })
+)
+
+/** 窗口内要挂到页面上的切片 */
+const visibleChunks = computed(() => chunks.value.slice(chunkWindow.value.start, chunkWindow.value.end))
+
+/**
+ * 列表默认只展示预览正文；完整内容仍保留在切片数据里，编辑框继续用原文。
+ *
+ * @param chunk 切片
+ * @return 列表展示文本
+ */
+function chunkListBody(chunk: RagChunkRow): string {
+  const text = chunk.content || ''
+  if (text.length <= CHUNK_BODY_PREVIEW) {
+    return text
+  }
+  return `${text.slice(0, CHUNK_BODY_PREVIEW)}…`
+}
+
+/** 切片列表滚动：合批到下一帧再改窗口 */
+function onChunkListScroll() {
+  if (chunkScrollFrame) {
+    return
+  }
+  chunkScrollFrame = requestAnimationFrame(() => {
+    chunkScrollFrame = 0
+    chunkScrollTop.value = chunkListRef.value?.scrollTop ?? 0
+  })
+}
+
+/**
+ * 同步切片列表视口和卡片实测高度。
+ * 预览正文把卡片高度收成接近定值，窗口化才不会错位。
+ */
+function syncChunkMetrics() {
+  const list = chunkListRef.value
+  if (!list) {
+    return
+  }
+  const viewport = list.clientHeight
+  if (viewport > 0 && viewport !== chunkViewport.value) {
+    chunkViewport.value = viewport
+  }
+  const card = list.querySelector<HTMLElement>('.chunk-card')
+  if (card) {
+    const height = card.offsetHeight
+    if (height > 0 && Math.abs(height + CHUNK_GAP - chunkRowSize.value) > 1) {
+      chunkRowSize.value = height + CHUNK_GAP
+    }
+  }
+  chunkScrollTop.value = list.scrollTop
+}
+
+/** 绑定切片列表尺寸观察；文档切换或列表重新出现时调用 */
+function observeChunkList() {
+  chunkResizeObserver?.disconnect()
+  chunkResizeObserver = null
+  const list = chunkListRef.value
+  if (!list || typeof ResizeObserver === 'undefined') {
+    syncChunkMetrics()
+    return
+  }
+  chunkResizeObserver = new ResizeObserver(() => {
+    syncChunkMetrics()
+  })
+  chunkResizeObserver.observe(list)
+  syncChunkMetrics()
+}
+
+/**
+ * 把指定切片滚进窗口并等到卡片挂上。
+ *
+ * @param chunkId 切片 id
+ */
+async function revealChunkCard(chunkId: number) {
+  const index = chunks.value.findIndex((item) => item.id === chunkId)
+  const list = chunkListRef.value
+  if (!list || index < 0) {
+    return
+  }
+  syncChunkMetrics()
+  if (!list.querySelector(`[data-chunk-id="${chunkId}"]`)) {
+    list.scrollTop = scrollTopForIndex(index, {
+      viewport: list.clientHeight,
+      rowSize: chunkRowSize.value,
+      gap: CHUNK_GAP,
+      count: chunks.value.length
+    })
+    chunkScrollTop.value = list.scrollTop
+    await nextTick()
+  }
+  list.querySelector<HTMLElement>(`[data-chunk-id="${chunkId}"]`)?.scrollIntoView({
+    block: 'nearest',
+    behavior: 'smooth'
+  })
+}
+
+watch(
+  () => chunks.value.length,
+  () => {
+    void nextTick(() => observeChunkList())
+  }
+)
 
 /** 当前选中切片在解析文本中的范围；无偏移时用整段正文定位作为等价映射 */
 const activeRange = computed<ChunkRange | null>(() => {
@@ -765,42 +926,62 @@ function isBlockActive(block: ParseBlock): boolean {
 }
 
 /**
- * 取某切片在解析文本中的范围：首次调用时按全篇顺序算一遍并缓存。
+ * 取某切片在解析文本中的范围。只定位到当前需要的那一片，并沿用全篇顺序游标。
  *
  * @param chunk 切片
  * @return 范围；无偏移且定位不到时为 null（不高亮）
  */
 function chunkRange(chunk: RagChunkRow): ChunkRange | null {
-  if (!chunkRangeMap) {
-    chunkRangeMap = buildChunkRanges()
-  }
-  return chunkRangeMap.get(chunk.id) ?? null
+  ensureChunkRange(chunk)
+  return chunkRangeMap?.get(chunk.id) ?? null
 }
 
 /**
- * 一次算完全篇切片范围：按切片顺序带游标定位，避免相邻片互相抢位置。
- * 每片优先用后端偏移，但偏移明显没盖住该片正文时（历史数据只记了标题）改用正文定位结果。
+ * 按切片顺序补齐范围缓存，直到包含目标切片。
+ * 相邻片仍共用游标，避免互相抢位置；不会在打开文档时预先算完全篇。
  *
- * @return 切片 id → 范围（无映射为 null）
+ * @param target 当前要定位的切片
  */
-function buildChunkRanges(): Map<number, ChunkRange | null> {
-  const ranges = new Map<number, ChunkRange | null>()
-  const norm = parseNorm.value
-  if (!norm) {
-    for (const chunk of chunks.value) {
-      ranges.set(chunk.id, null)
-    }
-    return ranges
+function ensureChunkRange(target: RagChunkRow) {
+  if (!chunkRangeMap) {
+    chunkRangeMap = new Map()
   }
-  let cursor = 0
-  for (const chunk of chunks.value) {
-    const located = locateChunkSpan(norm, chunk, cursor)
+  if (chunkRangeMap.has(target.id)) {
+    return
+  }
+  const index = currentParseIndex()
+  const targetIndex = chunks.value.findIndex((item) => item.id === target.id)
+  if (targetIndex < 0) {
+    chunkRangeMap.set(target.id, null)
+    return
+  }
+  if (!index) {
+    for (let i = chunkRangeCursor; i <= targetIndex; i++) {
+      chunkRangeMap.set(chunks.value[i].id, null)
+    }
+    chunkRangeCursor = targetIndex + 1
+    return
+  }
+  for (let i = chunkRangeCursor; i <= targetIndex; i++) {
+    const chunk = chunks.value[i]
+    const located = locateChunkSpan(index, chunk, chunkLocateNormEnd)
     if (located) {
-      cursor = Math.max(cursor, located.normEnd)
+      chunkLocateNormEnd = Math.max(chunkLocateNormEnd, located.normEnd)
     }
-    ranges.set(chunk.id, pickRange(norm.raw, chunk, located))
+    chunkRangeMap.set(chunk.id, pickRange(index.raw, chunk, located))
   }
-  return ranges
+  chunkRangeCursor = targetIndex + 1
+}
+
+/**
+ * 左侧点段落时需要知道每片范围：按原顺序把尚未定位的切片补齐。
+ * 只在用户点击时发生，打开文档不会预先跑这一遍。
+ */
+function ensureAllChunkRanges() {
+  const last = chunks.value[chunks.value.length - 1]
+  if (last) {
+    ensureChunkRange(last)
+  }
 }
 
 /**
@@ -874,23 +1055,24 @@ function isHeadingOnlyRange(raw: string, range: ChunkRange, chunk: RagChunkRow):
  * @param from  归一化搜索起点（上一片终点）
  * @return 范围与归一化终点；定位不到为 null
  */
-function locateChunkSpan(norm: NormalizedParse, chunk: RagChunkRow, from: number): LocatedSpan | null {
+function locateChunkSpan(norm: LazyParseIndex, chunk: RagChunkRow, from: number): LocatedSpan | null {
+  const text = norm.text()
   for (const candidate of chunkBodyCandidates(chunk)) {
     const needle = collapse(candidate)
     // 过短正文容易命中无关位置，宁可不标偏移
     if (needle.length < 4) {
       continue
     }
-    let at = norm.text.indexOf(needle, Math.max(0, from))
+    let at = text.indexOf(needle, Math.max(0, from))
     if (at < 0 && from > 0) {
-      at = norm.text.indexOf(needle)
+      at = text.indexOf(needle)
     }
     if (at < 0) {
       continue
     }
     return {
-      start: extendToHeading(norm.raw, norm.map[at], chunk),
-      end: norm.map[at + needle.length - 1] + 1,
+      start: extendToHeading(norm.raw, norm.originAt(at), chunk),
+      end: norm.originAt(at + needle.length - 1) + 1,
       normEnd: at + needle.length
     }
   }
@@ -1006,78 +1188,6 @@ function hasContent(gap: string): boolean {
   return gap.split('\n').some((line) => line.replace(LINE_MARKER, '').trim().length > 0)
 }
 
-/**
- * 构建解析文本的归一化视图：连续空白折叠为单空格、行首 Markdown 记号跳过，并记录回原文本的下标。
- *
- * @param raw 解析文本
- * @return 归一化视图
- */
-function normalizeWithIndex(raw: string): NormalizedParse {
-  let text = ''
-  const map: number[] = []
-  let pendingSpace = -1
-  let lineStart = true
-  for (let i = 0; i < raw.length; i++) {
-    const ch = raw[i]
-    if (ch === '\n') {
-      lineStart = true
-    }
-    if (lineStart) {
-      const marker = lineMarkerLength(raw, i)
-      if (marker > 0) {
-        i += marker - 1
-        continue
-      }
-    }
-    if (/\s/.test(ch)) {
-      if (text.length > 0 && pendingSpace < 0) {
-        pendingSpace = i
-      }
-      continue
-    }
-    lineStart = false
-    if (pendingSpace >= 0) {
-      map.push(pendingSpace)
-      text += ' '
-      pendingSpace = -1
-    }
-    map.push(i)
-    text += ch
-  }
-  map.push(raw.length)
-  return { raw, text, map }
-}
-
-/**
- * 行首 Markdown 记号的长度（只含记号本身，不含其后的空白）。
- *
- * @param text 原文本
- * @param i    行首下标
- * @return 需要跳过的字符数；不是记号返回 0
- */
-function lineMarkerLength(text: string, i: number): number {
-  const first = text[i]
-  if (first === '#') {
-    let n = 0
-    while (text[i + n] === '#') {
-      n++
-    }
-    const next = text[i + n]
-    return n <= 6 && (next === undefined || /\s/.test(next)) ? n : 0
-  }
-  if (first === '-' || first === '*' || first === '+') {
-    return /\s/.test(text[i + 1] ?? '') ? 1 : 0
-  }
-  if (/\d/.test(first)) {
-    let n = 0
-    while (/\d/.test(text[i + n] ?? '')) {
-      n++
-    }
-    const punct = text[i + n]
-    return punct && '.、)'.includes(punct) && /\s/.test(text[i + n + 1] ?? '') ? n + 1 : 0
-  }
-  return 0
-}
 
 /**
  * 折叠连续空白并去掉行首 Markdown 记号，供切片正文与解析文本做等价比较。
@@ -1369,6 +1479,8 @@ async function onRebuild() {
     }
     await loadKb()
     await load()
+    // 本页已当场重拉；再记一次，避免切走期间列表页又改过同一库时漏刷
+    markRagDocsDirty(kbId.value)
   } finally {
     rebuilding.value = false
   }
@@ -1441,6 +1553,11 @@ async function loadChunks() {
     const { data } = await listDocumentChunks(kbId.value, doc.id)
     chunks.value = data.data || []
     invalidateChunkRanges()
+    if (chunkListRef.value) {
+      chunkListRef.value.scrollTop = 0
+      chunkScrollTop.value = 0
+    }
+    void nextTick(() => observeChunkList())
   } catch {
     chunkError.value = '切片加载失败'
     chunks.value = []
@@ -1471,6 +1588,8 @@ async function loadParseText() {
 
 /** 点击左侧原文段落：选中包含该段落的切片并滚动到对应卡片 */
 function onParseBlockClick(block: ParseBlock) {
+  // 点段落才按原顺序补齐各片范围，打开文档时不算
+  ensureAllChunkRanges()
   const hit = chunks.value.find((chunk) => {
     const range = chunkRange(chunk)
     return range ? block.end > range.start && block.start < range.end : false
@@ -1480,11 +1599,7 @@ function onParseBlockClick(block: ParseBlock) {
     return
   }
   activeChunkId.value = hit.id
-  void nextTick(() => {
-    chunkListRef.value
-      ?.querySelector<HTMLElement>(`[data-chunk-id="${hit.id}"]`)
-      ?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
-  })
+  void revealChunkCard(hit.id)
 }
 
 /** 点击右侧切片：选中并滚动左侧对应原文 */
@@ -1631,9 +1746,47 @@ function backToList() {
 }
 
 /**
+ * 上次按文档路由加载过的知识库。
+ * 失活后 route.params.id 会变成其它页的 id，不能拿「上一次 watch 值」判断是否切库。
+ */
+let loadedKbId = 0
+/** 本页是否在前台；失活期间若 watch 因切库重拉，随后的 onActivated 不要再刷一次 */
+let docsPageActive = true
+/** 失活期间已经按切库重拉过 */
+let reloadedWhileInactive = false
+
+/** 清掉右栏与筛选，只在首次进入或换成另一库时调用 */
+function resetDocsView() {
+  stopPoll()
+  currentDoc.value = null
+  chunks.value = []
+  parseInfo.value = null
+  parseError.value = ''
+  chunkError.value = ''
+  activeChunkId.value = null
+  invalidateChunkRanges()
+  query.current = 1
+  query.keyword = ''
+}
+
+/**
+ * 切回同一库时按条件刷新：有已知变更，或仍有入库中 / 等待入库的文档，才重拉。
+ * 无变更且无入库任务时保留列表和当前文档，也不再亮列表加载。
+ */
+function refreshDocsOnReturn() {
+  const dirty = consumeRagDocsDirty(kbId.value)
+  if (!dirty && !hasIngestingDocs(rows.value)) {
+    return
+  }
+  void loadKb()
+  void load()
+}
+
+/**
  * 切库时重建整页数据：路由同一组件复用，不能依赖 mounted。
  * 必须先确认仍在文档管理路由再读 id（见 isKbDocsRoute），否则 KeepAlive
  * 失活后进 Agent 详情会把 agentId 当 kbId 清空缓存态并误请求。
+ * 回到同一库时不清当前文档，刷新交给 onActivated 按条件处理。
  */
 watch(
   () => [route.params.id, route.fullPath] as const,
@@ -1641,18 +1794,18 @@ watch(
     if (!isKbDocsRoute(route.path)) {
       return
     }
-    stopPoll()
-    currentDoc.value = null
-    chunks.value = []
-    parseInfo.value = null
-    parseError.value = ''
-    chunkError.value = ''
-    activeChunkId.value = null
-    invalidateChunkRanges()
-    query.current = 1
-    query.keyword = ''
+    const id = kbId.value
+    // 同一库从其它菜单回到文档路由：保留列表、当前文档和筛选
+    if (id && id === loadedKbId) {
+      return
+    }
+    loadedKbId = id
+    resetDocsView()
     void loadKb()
     void load()
+    if (!docsPageActive) {
+      reloadedWhileInactive = true
+    }
   },
   { immediate: true }
 )
@@ -1661,11 +1814,12 @@ watch(
 let activatedOnce = false
 
 /**
- * 从其它页签切回本页时刷新一次：上传或重切在别处完成、后台任务也可能已推进，
- * 只靠本页轮询会拿到旧状态（KeepAlive 缓存期间计时器是停的）。
+ * 从其它页签切回本页：无已知变更且没有入库任务时保留现场；
+ * 有变更或仍有 RUNNING / PENDING 文档时再拉知识库和列表，并由 load 恢复轮询。
  * 激活时再确认路由，避免异常激活路径误请求。
  */
 onActivated(() => {
+  docsPageActive = true
   if (!activatedOnce) {
     activatedOnce = true
     return
@@ -1673,14 +1827,29 @@ onActivated(() => {
   if (!isKbDocsRoute(route.path)) {
     return
   }
-  void loadKb()
-  void load()
+  // 失活期间已经换成另一库并重拉过，这里不再按「切回同一库」处理
+  if (reloadedWhileInactive) {
+    reloadedWhileInactive = false
+    return
+  }
+  refreshDocsOnReturn()
 })
 
 /** 离开页签时停轮询，避免缓存的页面在后台一直打接口 */
-onDeactivated(stopPoll)
+onDeactivated(() => {
+  docsPageActive = false
+  stopPoll()
+})
 
-onBeforeUnmount(stopPoll)
+onBeforeUnmount(() => {
+  stopPoll()
+  if (chunkScrollFrame) {
+    cancelAnimationFrame(chunkScrollFrame)
+    chunkScrollFrame = 0
+  }
+  chunkResizeObserver?.disconnect()
+  chunkResizeObserver = null
+})
 </script>
 
 <style scoped>
@@ -2186,12 +2355,30 @@ onBeforeUnmount(stopPoll)
   padding-right: 2px;
 }
 
+/* 窗口占位：高度等于全部切片，滚动条长度与全量列表一致 */
+.chunk-window {
+  flex: none;
+  position: relative;
+  width: 100%;
+}
+
+.chunk-window-track {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+}
+
 .chunk-card {
   border: 1px solid var(--ah-border);
   border-radius: 8px;
   padding: 10px 12px;
   background: var(--ah-surface-muted);
   cursor: pointer;
+  /* 预览正文把卡片收成接近定高，窗口化才能按同一行距计算 */
+  height: 138px;
+  overflow: hidden;
+  box-sizing: border-box;
   transition: border-color 0.15s ease, background 0.15s ease;
 }
 
@@ -2249,6 +2436,10 @@ onBeforeUnmount(stopPoll)
   color: var(--ah-text);
   white-space: pre-wrap;
   word-break: break-word;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 /* ---------------- 重切预览 ---------------- */

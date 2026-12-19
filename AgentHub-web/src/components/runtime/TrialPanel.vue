@@ -93,6 +93,7 @@
           :blocked-hint="blockedHint"
           :detached="detached"
           :scheme-run="maMode"
+          :page-active="pageActive"
           @select="selectedMaTurn = $event"
           @send="onMaSend"
           @stop="stopRun"
@@ -126,6 +127,7 @@
           :asr-enabled="asrEnabled"
           :tts-enabled="ttsEnabled"
           :router-trace="routerTrace"
+          :page-active="pageActive"
           @send="send"
           @stop="stopRun"
           @choice-selected="onChatChoiceSelected"
@@ -145,6 +147,7 @@
           :error="maTraceError"
           :loading="maTraceLoading"
           :can-view="maCanView"
+          :page-active="pageActive"
         />
       </aside>
     </div>
@@ -303,8 +306,10 @@ const props = withDefaults(
      */
     maId?: number
     /**
-     * 宿主页签是否在前台。工作台是 KeepAlive 缓存根的子组件，收不到 onDeactivated，
-     * 由 `views/workspace` 传入。缺省 true：抽屉 / 多智能体运行页保持原行为。
+     * 宿主是否在前台。工作台 / 多智能体运行页是 KeepAlive 缓存根的子组件，
+     * 收不到 onDeactivated，分别由 `views/workspace` 与 `views/ma/trial` 传入。
+     * 运行抽屉关闭时由 `AgentTrialDrawer` 传 false。缺省 true：整页运行保持原行为。
+     * 失活或抽屉关闭只停表，不清对话、不断直播。
      */
     pageActive?: boolean
   }>(),
@@ -368,10 +373,18 @@ let restoring = false
 let pollTimer: number | undefined
 /** 会话标题补拉的定时器（后端异步生成，落库晚于 SSE 结束）。 */
 let titleTimer: number | undefined
+/** 标题补拉尚未完成的会话。抽屉关闭只停表，再打开还要按这个 id 接着补。 */
+let pendingTitleSessionId: number | undefined
+/** 批准执行期间的快照轮询句柄。抽屉关闭只 pause，不把批准请求本身停掉。 */
+let approveWatcher: { stop: () => void; pause: () => void; resume: () => void } | undefined
 /** 续订轮次令牌：每次开/停都自增，迟到的异步结果直接丢弃，避免串会话。 */
 let pollToken = 0
 /** 当前正在续订的会话 id。用于「续订只服务当前会话」的判断，切换会话即失效。 */
 let resumingId: number | undefined
+/**
+ * 本轮续订的起始时刻。失活只停表、不清 resumingId，切回补拉仍用这个起点判断超时。
+ */
+let resumeStartedAt = 0
 /** 上一拍已渲染的事件签名（条数 + 末尾 seq）。签名不变就不重放，避免每 2 秒整体重渲并强制滚到底。 */
 let resumeSignature = ''
 /** 当前会话是否正在续订。只绑当前会话，供按钮禁用与粉条状态。 */
@@ -479,7 +492,7 @@ const routerTraceActive = computed(() => sending.value || resuming.value)
  */
 const maEnabled = computed(() => props.variant === 'ma' && shown.value.runMode === 'ROUTER')
 const laneSessionId = computed(() => (props.variant === 'ma' ? null : routerSessionId.value))
-/** 传给编排卡轮询：失活时停表，不改试跑抽屉（默认一直为 true）。 */
+/** 传给编排卡轮询：页签失活或抽屉关闭时停表，已有 span 留着。 */
 const lanePageActive = computed(() => props.pageActive !== false)
 const { view: routerTrace, reload: reloadRouterTrace } = useRouterLane(
   laneSessionId,
@@ -491,7 +504,7 @@ const {
   canView: maCanView,
   loading: maTraceLoading,
   error: maTraceError
-} = useMaTurnTraces(routerSessionId, routerTraceActive, maEnabled)
+} = useMaTurnTraces(routerSessionId, routerTraceActive, maEnabled, lanePageActive)
 /**
  * 中栏运行轮次：一条用户提问 + 本轮协作卡。
  * 不再依赖每秒变化的 now：只在时间线与 trace 真的变化时重建，
@@ -699,9 +712,10 @@ watch(ownerId, (id, prev) => {
 })
 
 onMounted(async () => {
+  // 整页能力判定要复用下拉列表里的标记，所以先等 Agent 列表；抽屉 / MA 这里是空操作
   await loadAgents()
-  await loadCapabilities(ownerId.value)
-  await loadHistory(true)
+  // 能力与历史列表互不依赖：并行发起。历史列表返回后再按记忆或最近一条打开会话
+  await Promise.all([loadCapabilities(ownerId.value), loadHistory(true)])
 })
 
 onBeforeUnmount(() => {
@@ -1040,30 +1054,57 @@ function scheduleTitleRefresh(id: number) {
   if (row && (row.sessionTitle || '').trim()) {
     return
   }
+  pendingTitleSessionId = id
   const delays = [...TITLE_REFRESH_DELAYS]
   const tick = () => {
     titleTimer = window.setTimeout(async () => {
+      // 抽屉已关上：这一拍作废，再打开由 resumeTitleRefresh 重新排
+      if (hostPageHidden()) {
+        return
+      }
       // 只合并刷新第 1 页：整表替换会把已加载的第 2..N 页冲掉
       await refreshHistoryHead()
+      // 请求期间关上抽屉：不再排下一拍，再打开由 resumeTitleRefresh 接着补
+      if (hostPageHidden()) {
+        return
+      }
       const fresh = history.value.find((item) => item.id === id)
       // 标题已有值、或会话已不在列表（被删/切 Agent）时收手
       if (!fresh || (fresh.sessionTitle || '').trim()) {
+        pendingTitleSessionId = undefined
         return
       }
       if (delays.length) {
         tick()
+      } else {
+        pendingTitleSessionId = undefined
       }
     }, delays.shift() ?? 0)
   }
   tick()
 }
 
-/** 停掉标题补拉。切会话、卸载、重新发送时都要调，避免旧会话的补拉盖掉新状态。 */
-function stopTitleRefresh() {
+/** 只清标题补拉定时器，保留尚未完成的会话 id，供抽屉再打开后续上。 */
+function pauseTitleRefresh() {
   if (titleTimer) {
     window.clearTimeout(titleTimer)
     titleTimer = undefined
   }
+}
+
+/** 抽屉再打开：标题还没补上就按原延迟重新排，不重拉整段会话。 */
+function resumeTitleRefresh() {
+  const id = pendingTitleSessionId
+  if (id == null || hostPageHidden()) {
+    return
+  }
+  scheduleTitleRefresh(id)
+}
+
+/** 停掉标题补拉。切会话、卸载、重新发送时都要调，避免旧会话的补拉盖掉新状态。 */
+function stopTitleRefresh() {
+  pauseTitleRefresh()
+  pendingTitleSessionId = undefined
 }
 
 /**
@@ -1204,9 +1245,13 @@ function canLoadWorkspaceConflicts(id: number | undefined): id is number {
 async function loadWorkspaceConflicts() {
   const token = ++conflictToken
   const id = session.value?.id
-  if (!canLoadWorkspaceConflicts(id) || props.pageActive === false) {
+  if (!canLoadWorkspaceConflicts(id)) {
     conflictGroups.value = []
     conflictRenames.value = []
+    return
+  }
+  // 失活只停后续刷新，不清已展示的冲突组；切回再按会话补拉
+  if (props.pageActive === false) {
     return
   }
   // 两组辅助信息分开静默取：改名映射失败不能把已经在显示的另一组一起清掉
@@ -1324,11 +1369,42 @@ watch(
       conflictRenames.value = []
       conflictRoundRenames.value = {}
     }
-    if (!sending.value) {
+    if (!sending.value && props.pageActive !== false) {
       void loadWorkspaceConflicts()
     }
   },
   { immediate: true }
+)
+
+/*
+ * 多智能体运行页 KeepAlive 失活、或运行抽屉关闭：只停续订表，不清对话、不断 SSE。
+ * 不使用 immediate：挂载时本来就在前台，不该当成「刚切回来」。
+ * 整页不传失活，这条 watch 不会把整页续订停掉。
+ */
+watch(
+  () => props.pageActive,
+  (active) => {
+    if (props.variant !== 'ma' && props.variant !== 'drawer') {
+      return
+    }
+    if (!active) {
+      if (pollTimer) {
+        window.clearTimeout(pollTimer)
+        pollTimer = undefined
+      }
+      // 抽屉关闭期间标题补拉和批准快照轮询也停表；多智能体页切走行为保持原样
+      if (props.variant === 'drawer') {
+        pauseTitleRefresh()
+        approveWatcher?.pause()
+      }
+      return
+    }
+    void catchUpHostResume()
+    if (props.variant === 'drawer') {
+      resumeTitleRefresh()
+      approveWatcher?.resume()
+    }
+  }
 )
 
 provide(WORKSPACE_CONFLICT_KEY, {
@@ -1858,6 +1934,7 @@ function shouldResume(id: number, events: TrialEvent[]) {
 function beginResume(id: number, first: TrialEvent[], keepCurrent = false, liveMode = false) {
   const token = ++pollToken
   const startTime = Date.now()
+  resumeStartedAt = startTime
   resumingId = id
   // 重进时确认仍在执行：登记到模块级 running，左栏该行显示转圈直到收尾
   markTurnRunning(id, true)
@@ -1931,58 +2008,112 @@ function mergeBySeq(stored: TrialEvent[], live: TrialEvent[]): TrialEvent[] {
   return [...bySeq.values()].sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0))
 }
 
-/** 排下一次轮询。会话已切走 / 组件销毁时令牌失配，直接退出。 */
-function scheduleResume(id: number, token: number, startTime: number) {
-  pollTimer = window.setTimeout(async () => {
+/**
+ * 当前宿主是否不在前台。整页不传失活，始终视为在前台。
+ *
+ * @return true 表示多智能体页已切走或运行抽屉已关闭，续订只停表
+ */
+function hostPageHidden(): boolean {
+  if (props.variant !== 'ma' && props.variant !== 'drawer') {
+    return false
+  }
+  return props.pageActive === false
+}
+
+/**
+ * 执行一拍续订拉取。会话已切走 / 组件销毁时令牌失配，直接退出。
+ * 多智能体页失活或运行抽屉关闭时不重放、不续订，已有对话留在缓存里。
+ *
+ * @param id        会话主键
+ * @param token     本轮续订令牌
+ * @param startTime 本轮续订起始时刻，用于超时判断
+ */
+async function tickResume(id: number, token: number, startTime: number) {
+  if (token !== pollToken) {
+    return
+  }
+  // 隐藏页不拉：切回来再补一拍，避免后台每 2 秒重放
+  if (hostPageHidden()) {
+    return
+  }
+  // 超过硬顶就停：库里僵尸 RUNNING 不该让前端一直转
+  if (Date.now() - startTime > RESUME_MAX_MS) {
+    finishResume()
+    pageError.value = '本轮等待超时，请稍后重新打开会话查看结果'
+    return
+  }
+  try {
+    const { live, events } = await fetchResumeEvents(id)
     if (token !== pollToken) {
       return
     }
-    // 超过硬顶就停：库里僵尸 RUNNING 不该让前端一直转
-    if (Date.now() - startTime > RESUME_MAX_MS) {
-      finishResume()
-      pageError.value = '本轮等待超时，请稍后重新打开会话查看结果'
+    // 请求期间切走：丢弃这一拍，切回再补拉，不把隐藏页刷一遍
+    if (hostPageHidden()) {
       return
     }
-    try {
-      const { live, events } = await fetchResumeEvents(id)
-      if (token !== pollToken) {
-        return
-      }
-      // 拿到内存增量 = 真在跑且能看到过程，不再标断线
-      if (live) {
-        detached.value = false
-        applyResumeEvents(id, events, true)
-        scheduleResume(id, token, startTime)
-        return
-      }
-      // 没有增量：要么本轮已结束（events 收尾），要么只能等落库
-      detached.value = true
-      applyResumeEvents(id, events)
-      // 事件一直为空说明这一轮其实没起来（发问被拒等）：短等后静默停止，不空转满整轮上限
-      if (!events.length && Date.now() - startTime > RESUME_EMPTY_MS) {
-        finishResume()
-        return
-      }
-      // 内存快照已空 = 这一轮结束了。此时 events 是权威数据，末尾收尾即收工。
-      // 不能拿 live 增量来判收尾：live 的 assistant 是流式中间态，会被误判成已结束。
-      if (events.length && !hasOpenTurn(events)) {
-        // 本轮已落库收尾：以服务端事件为准，快照与流式登记完成使命
-        clearSnapshot(id)
-        dropLive(id)
-        finishResume()
-        // 刷新左栏取最新预览/轮次
-        await refreshHistoryHead()
-        return
-      }
+    // 拿到内存增量 = 真在跑且能看到过程，不再标断线
+    if (live) {
+      detached.value = false
+      applyResumeEvents(id, events, true)
       scheduleResume(id, token, startTime)
-    } catch {
-      if (token !== pollToken) {
-        return
-      }
-      // 单次失败不放弃，下一拍继续；连续失败由超时兜底
-      scheduleResume(id, token, startTime)
+      return
     }
+    // 没有增量：要么本轮已结束（events 收尾），要么只能等落库
+    detached.value = true
+    applyResumeEvents(id, events)
+    // 事件一直为空说明这一轮其实没起来（发问被拒等）：短等后静默停止，不空转满整轮上限
+    if (!events.length && Date.now() - startTime > RESUME_EMPTY_MS) {
+      finishResume()
+      return
+    }
+    // 内存快照已空 = 这一轮结束了。此时 events 是权威数据，末尾收尾即收工。
+    // 不能拿 live 增量来判收尾：live 的 assistant 是流式中间态，会被误判成已结束。
+    if (events.length && !hasOpenTurn(events)) {
+      // 本轮已落库收尾：以服务端事件为准，快照与流式登记完成使命
+      clearSnapshot(id)
+      dropLive(id)
+      finishResume()
+      // 刷新左栏取最新预览/轮次
+      await refreshHistoryHead()
+      return
+    }
+    scheduleResume(id, token, startTime)
+  } catch {
+    if (token !== pollToken) {
+      return
+    }
+    if (hostPageHidden()) {
+      return
+    }
+    // 单次失败不放弃，下一拍继续；连续失败由超时兜底
+    scheduleResume(id, token, startTime)
+  }
+}
+
+/** 排下一次轮询。会话已切走 / 组件销毁 / 宿主失活时不挂表。 */
+function scheduleResume(id: number, token: number, startTime: number) {
+  // 失活只停表：保留 resumingId 与已有对话，切回再补拉
+  if (hostPageHidden()) {
+    return
+  }
+  pollTimer = window.setTimeout(() => {
+    void tickResume(id, token, startTime)
   }, RESUME_POLL_MS)
+}
+
+/**
+ * 宿主回到前台：本轮仍在续订时先补拉一次，再恢复轮询。
+ * 直播 SSE 仍在时 resumingId 为空，这里直接返回，不另起一套续订，也不改模块级直播的消费方式。
+ */
+async function catchUpHostResume() {
+  if ((props.variant !== 'ma' && props.variant !== 'drawer') || props.pageActive === false) {
+    return
+  }
+  const id = resumingId
+  if (id == null || session.value?.id !== id) {
+    return
+  }
+  await tickResume(id, pollToken, resumeStartedAt)
 }
 
 /**
@@ -2143,6 +2274,7 @@ function stopPolling() {
   }
   pollToken += 1
   resumingId = undefined
+  resumeStartedAt = 0
   resumeSignature = ''
 }
 
@@ -2823,6 +2955,7 @@ async function approvePlan(planId?: string) {
   beginApprovedRun(planId)
   // 批准执行时的进展只能从内存快照拿到：先开一路轮询，让步骤边跑边出现
   const watcher = watchApproveProgress(id, planId)
+  approveWatcher = watcher
   try {
     const { data } = await approveTrialPlan(id)
     const resp = data.data
@@ -2846,6 +2979,9 @@ async function approvePlan(planId?: string) {
     await openHistory(id, true)
   } finally {
     watcher.stop()
+    if (approveWatcher === watcher) {
+      approveWatcher = undefined
+    }
     approving.value = false
     finishLive(id)
   }
@@ -2859,16 +2995,24 @@ async function approvePlan(planId?: string) {
  * 因此不会打断已经在屏幕上的用户气泡与计划卡，也不会把终答插到计划之前。
  *
  * 轮询在调用方 `finally` 里停，且每次回调都核对当前会话是否仍是被批准的那个。
+ * 抽屉关闭时 pause 只停表，批准请求继续；再打开 resume 先补一拍。
  *
  * @param id     被批准的会话主键
  * @param planId 该轮计划标识
- * @return 句柄，调用方负责 stop()
+ * @return 句柄，调用方负责 stop()；pause / resume 只给抽屉关闭期间用
  */
 function watchApproveProgress(id: number, planId?: string) {
   let timer: number | undefined
   let stopped = false
+  /** 抽屉关闭时为 true：停表但不把批准轮询整段作废 */
+  let paused = false
   const tick = async () => {
-    if (stopped) {
+    if (stopped || paused) {
+      return
+    }
+    // 关闭期间不拉快照；再打开由 resume 补一拍
+    if (hostPageHidden()) {
+      paused = true
       return
     }
     try {
@@ -2880,7 +3024,7 @@ function watchApproveProgress(id: number, planId?: string) {
     } catch {
       // 单次失败不打断：批准接口本身才是权威，这里只是让过程早点可见
     }
-    if (!stopped) {
+    if (!stopped && !paused && !hostPageHidden()) {
       timer = window.setTimeout(tick, APPROVE_POLL_MS)
     }
   }
@@ -2888,10 +3032,27 @@ function watchApproveProgress(id: number, planId?: string) {
   return {
     stop() {
       stopped = true
+      paused = false
       if (timer) {
         window.clearTimeout(timer)
         timer = undefined
       }
+    },
+    /** 抽屉关闭：停表，批准请求继续在后台跑 */
+    pause() {
+      paused = true
+      if (timer) {
+        window.clearTimeout(timer)
+        timer = undefined
+      }
+    },
+    /** 抽屉再打开：批准还没结束就先补一拍，再恢复间隔轮询 */
+    resume() {
+      if (stopped || !paused) {
+        return
+      }
+      paused = false
+      void tick()
     }
   }
 }

@@ -50,9 +50,14 @@ export function removeWorkflowDef(id: number) {
   return request.delete<Result<null>>(`/api/workflow/defs/${id}`)
 }
 
-/** 读取草稿图 */
-export function getWorkflowDraft(id: number) {
-  return request.get<Result<WorkflowDraftResp>>(`/api/workflow/defs/${id}/draft`)
+/**
+ * 读取草稿图。
+ *
+ * @param id 定义 id
+ * @param silent true 时失败不弹全局错误，供切回时静默核对 updateTime
+ */
+export function getWorkflowDraft(id: number, silent = false) {
+  return request.get<Result<WorkflowDraftResp>>(`/api/workflow/defs/${id}/draft`, { silent })
 }
 
 /**

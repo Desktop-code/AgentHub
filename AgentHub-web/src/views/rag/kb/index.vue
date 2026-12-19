@@ -309,6 +309,7 @@ import TablePager from '@/components/TablePager.vue'
 import LoadError from '@/components/common/LoadError.vue'
 import KbConfigTabs from '@/components/rag/KbConfigTabs.vue'
 import { useListIndexColumn } from '@/composables/listIndex'
+import { markRagDocsDirty } from '@/composables/ragDocsRefresh'
 import { useObjectDirty } from '@/composables/useFormDirty'
 import { useUserStore } from '@/stores/user'
 import { confirmDiscardUnsaved } from '@/utils/unsavedConfirm'
@@ -816,6 +817,8 @@ async function saveEdit() {
     })
     edit.open = false
     ElMessage.success('已保存')
+    // 文档页可能仍缓存着该库，切回时要重拉库信息和文档
+    markRagDocsDirty(edit.id)
     await load()
   } finally {
     edit.saving = false
@@ -845,6 +848,7 @@ async function onRebuild(row: RagKbRow) {
     } else {
       ElMessage.error(`重建失败：${result?.errorMsg || '未知原因'}`)
     }
+    markRagDocsDirty(row.id)
     await load()
   } finally {
     rebuildingId.value = 0
@@ -867,6 +871,7 @@ async function onDelete(row: RagKbRow) {
   try {
     await deleteKb(row.id)
     ElMessage.success('已删除')
+    markRagDocsDirty(row.id)
     await load()
   } catch {
     // 后端已给出具体原因（如向量库未启动），这里不再叠一条通用提示

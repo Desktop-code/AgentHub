@@ -55,6 +55,7 @@
             :conversation="schemeRoundOf(group)!"
             :choice-enabled="!choiceDisabled(group)"
             :renames="renamesOfTurn(conflictKeyOf(group))"
+            :page-active="pageActive"
             @choose="(option, choiceEventId) => onRoundChoose(group, option, choiceEventId)"
             @other="focusComposer"
           />
@@ -79,7 +80,7 @@
                 没有拆出正文的轮次（单专家 / 旧会话）仍走下方统一「模型回答」，行为不变。
               -->
               <div v-for="card in group.cards" :key="card.key" class="ma-run__item">
-                <MaRunCard :card="card" />
+                <MaRunCard :card="card" :page-active="pageActive" />
                 <div
                   v-if="card.answer"
                   class="md answer ma-run__member-answer"
@@ -282,6 +283,11 @@ const props = defineProps<{
    * 绑根 Agent 运行页（没有本轮名单）仍为假，保持原有协作卡。
    */
   schemeRun?: boolean
+  /**
+   * 页签是否在前台。MA 运行页 KeepAlive 失活时为 false，只停卡片秒表。
+   * 缺省视为在前台。
+   */
+  pageActive?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -294,6 +300,9 @@ const emit = defineEmits<{
   /** 用户点了停等选项：回传所属助手轮 key、option id 与文案，父组件按「同一轮续跑」发送 */
   'choice-selected': [turnKey: string, optionId: string, label: string, choiceEventId?: number]
 }>()
+
+/** 缺省视为在前台：未传时卡片秒表保持原行为。 */
+const pageActive = computed(() => props.pageActive !== false)
 
 const scroller = ref<HTMLElement>()
 /** 中栏输入条：点「其它」时把焦点送回输入框，与主页同一交互 */

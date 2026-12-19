@@ -165,6 +165,11 @@ const props = defineProps<{
    * 为 true 时不等 {@code PLAN} 帧到达就先收成计划卡模式，右栏不再闪出旧明细。
    */
   roundPlanScheme?: boolean
+  /**
+   * 页签是否在前台。失活只停右栏秒表，不改已画出的明细。
+   * 缺省视为在前台。
+   */
+  pageActive?: boolean
 }>()
 
 /** 右栏视图：默认明细；切换后跨轮次保持 */
@@ -228,9 +233,9 @@ function stopTick() {
  * 只留计划卡时不走表：计划卡的光标由父级数据推进，不需要本列 1Hz 时间锚点。
  */
 watch(
-  () => [props.group?.status, planOnly.value] as const,
-  ([status, only]) => {
-    if (status === 'running' && !only) {
+  () => [props.group?.status, planOnly.value, props.pageActive !== false] as const,
+  ([status, only, active]) => {
+    if (status === 'running' && !only && active) {
       startTick()
     } else {
       stopTick()

@@ -13,7 +13,8 @@
  * <p>约束：
  * - 只做展示，不发请求、不读会话数据；
  * - 计时起点为 0（拿不到开始时间）时按 0 秒显示，与旧口径一致；
- * - 卸载时必须清定时器，避免离开运行页后仍有空转。
+ * - 卸载时必须清定时器，避免离开运行页后仍有空转；
+ * - 宿主失活或抽屉关闭时只停表，文案留在离开前的秒数，回来再对齐当前时刻。
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
@@ -23,8 +24,10 @@ const props = withDefaults(
     startTime?: number
     /** 前缀文案；默认「已等待」 */
     label?: string
+    /** 宿主是否在前台。false 时停 1Hz 秒表，不改起始时间 */
+    pageActive?: boolean
   }>(),
-  { startTime: 0, label: '已等待' }
+  { startTime: 0, label: '已等待', pageActive: true }
 )
 
 /** 本地时钟：只驱动本组件的文字，不向父级冒泡 */
@@ -68,7 +71,27 @@ watch(
   }
 )
 
-onMounted(startTimer)
+/*
+ * 失活只停表：秒数停在离开前。回到前台先对齐当前时刻再开表，避免「已等待」落后一截。
+ * 不使用 immediate：挂载时由 onMounted 按当前前台状态决定是否开表。
+ */
+watch(
+  () => props.pageActive,
+  (active) => {
+    if (active !== false) {
+      now.value = Date.now()
+      startTimer()
+      return
+    }
+    stopTimer()
+  }
+)
+
+onMounted(() => {
+  if (props.pageActive !== false) {
+    startTimer()
+  }
+})
 onBeforeUnmount(stopTimer)
 </script>
 

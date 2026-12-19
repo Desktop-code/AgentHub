@@ -243,6 +243,7 @@ import {
   removeWorkflowDef,
   saveWorkflowDraft
 } from '@/api/workflow'
+import { consumeWorkflowListStale, markWorkflowListStale } from '@/composables/workflowListRefresh'
 import { useUserStore } from '@/stores/user'
 import type { WorkflowDefRow } from '@/types/workflow'
 
@@ -400,6 +401,8 @@ async function submitCreate() {
     ElMessage.success('已创建')
     const id = data.data?.id
     if (id) {
+      // 新定义已落库，但本页随即进编辑器；回到列表时要能看到这一行
+      markWorkflowListStale()
       void router.push(`/orchestration/workflow/${id}`)
       return
     }
@@ -470,6 +473,7 @@ async function submitCopy() {
     }
     copyOpen.value = false
     ElMessage.success('已复制，正在打开新工作流')
+    markWorkflowListStale()
     void router.push(`/orchestration/workflow/${newId}`)
   } catch {
     // 接口错误由 request 拦截器统一提示，这里只负责收口 loading
@@ -537,15 +541,18 @@ function goAppManage() {
 onMounted(loadRows)
 
 /**
- * KeepAlive 页签切回时重拉列表。
- * <p>典型场景：编辑页发布 / 删除后返回列表，组件没有重新挂载，
- * 只靠 onMounted 会一直显示发布前的状态与版本号。
+ * KeepAlive 页签切回时：只有列表已被标成过期才重拉。
+ * <p>过期来源：编辑页发布 / 切换默认版本 / 保存草稿，以及本页新建 / 复制。
+ * 普通侧栏切走再切回保留已有列表，不整表重查，也不闪加载。
  * <p>首次激活紧随 onMounted 触发，跳过以免重复请求。
  */
 let activatedOnce = false
 onActivated(() => {
   if (!activatedOnce) {
     activatedOnce = true
+    return
+  }
+  if (!consumeWorkflowListStale()) {
     return
   }
   void loadRows()
