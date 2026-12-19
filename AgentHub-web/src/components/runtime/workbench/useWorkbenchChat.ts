@@ -103,7 +103,7 @@ import {
   markTurnRunning,
   saveSnapshot
 } from '@/components/runtime/trialStream'
-import { groupSessionsForWorkbench, parseSessionTime } from '@/components/runtime/trial/sessionGroup'
+import { groupSessionsForWorkbench, parseSessionTime, sortSessionsByActivity } from '@/components/runtime/trial/sessionGroup'
 import {
   canStopRun as canStopRunOf,
   rowShowsSpinner,
@@ -167,6 +167,11 @@ export function useWorkbenchChat(pageActive: Ref<boolean>) {
    * 子组件据此滚到选中行，不把普通切会话也变成一次强制滚动。
    */
   const historyRevealToken = ref(0)
+  /**
+   * 左栏滚回顶部的信号。新建对话、追问后当前条会排到最上面，
+   * 列表若停在下面就看不到它；父级自增后由列表容器把 scrollTop 置 0。
+   */
+  const historyTopToken = ref(0)
   /**
    * 本地已知会话（id → 会话）。服务端列表取不到当前行时用它补行：
    * 本轮进行中时后端还没回写轮次/预览，列表接口看起来像空壳。
@@ -546,10 +551,11 @@ export function useWorkbenchChat(pageActive: Ref<boolean>) {
         have.add(id)
       }
     }
-    if (!extra.length) {
-      return groupSessionsForWorkbench(rows)
-    }
-    return groupSessionsForWorkbench([...extra, ...rows])
+    const combined = extra.length ? [...extra, ...rows] : rows
+    // 草稿钉最前；其余一律按更新时间倒序，分组和组内顺序都跟这条规则走
+    const temps = combined.filter((row) => isTempSession(row))
+    const rest = sortSessionsByActivity(combined.filter((row) => !isTempSession(row)))
+    return groupSessionsForWorkbench([...temps, ...rest])
   })
 
   /**
@@ -844,7 +850,7 @@ export function useWorkbenchChat(pageActive: Ref<boolean>) {
       }
       const page = data.data
       const records = page?.records || []
-      history.value = records
+      history.value = sortSessionsByActivity(records)
       historyCurrent.value = 1
       historyTotal.value = page?.total ?? records.length
       historyLoadedRows.value = records.length
@@ -925,7 +931,7 @@ export function useWorkbenchChat(pageActive: Ref<boolean>) {
         rememberKnown(item)
       }
       if (appended.length) {
-        history.value = [...history.value, ...appended]
+        history.value = sortSessionsByActivity([...history.value, ...appended])
       }
     } catch {
       // 追加失败保留已加载内容，用户可再次触底重试
@@ -958,12 +964,13 @@ export function useWorkbenchChat(pageActive: Ref<boolean>) {
       const have = new Set(merged.map((row) => row.id))
       const extra = records.filter((item) => !have.has(item.id) && !isTempSession(item))
       if (extra.length) {
-        history.value = [...extra, ...merged]
+        // 第 1 页新出现的行补进来后仍按更新时间排，避免合并后停在旧位置
+        history.value = sortSessionsByActivity([...extra, ...merged])
         for (const item of extra) {
           rememberKnown(item)
         }
       } else {
-        history.value = merged
+        history.value = sortSessionsByActivity(merged)
       }
     } catch {
       // 标题补拉是锦上添花，失败静默
@@ -978,6 +985,8 @@ export function useWorkbenchChat(pageActive: Ref<boolean>) {
     pageError.value = ''
     await discardUnaskedCurrent()
     startDraft()
+    // 草稿钉在列表最上面；列表若已拉到下面，滚回顶部才能看见新建的那条
+    historyTopToken.value += 1
   }
 
   /** 把 right panel 切成一张仅前端的草稿。 */
@@ -1336,6 +1345,8 @@ export function useWorkbenchChat(pageActive: Ref<boolean>) {
           historyLoadedRows.value += 1
           historyTotal.value += 1
           rememberKnown(session.value)
+          // 新建落库后更新时间就是创建时间，排到最上面并把列表滚回顶部
+          touchSessionActivity(created.id)
           // 首条 @：建会话后立刻换线，再 SSE；换线失败则删掉刚建的空会话并回草稿态，保留本轮气泡错误提示
           if (forceRoute) {
             const switched = await applyRouteSwitch(created.id, forceRoute.routeKey, forceRoute)
@@ -1375,6 +1386,10 @@ export function useWorkbenchChat(pageActive: Ref<boolean>) {
       }
       // 发送即清提及片：已落库会话在 @ 选定时已 PUT；草稿在上面 create→PUT。query 仍是纯正文
       pendingForceRoute.value = null
+      // 追问会更新这条对话：立刻按更新时间排到最上面，列表回到顶部。每一轮都走同一条规则
+      if (sessionId != null) {
+        touchSessionActivity(sessionId)
+      }
       // 登记到模块级：切走再回来能接上同一份时间线
       beginLive(sessionId, turns.value)
       const stream = createRunHandlers(live, touchSnapshot, sessionId)
@@ -2709,6 +2724,50 @@ export function useWorkbenchChat(pageActive: Ref<boolean>) {
     })
   }
 
+  /**
+   * 把当前会话标成刚刚更新，并按更新时间重排左栏。
+   *
+   * <p>只改这一条已有行的 updateTime，不给其它旧会话补数据。
+   * 排序走 {@link sortSessionsByActivity}，不按某一条会话写死位置。
+   *
+   * @param id 刚被追问或刚创建的会话主键
+   */
+  function touchSessionActivity(id: number) {
+    const stamp = formatLocalStamp(new Date())
+    const index = history.value.findIndex((row) => row.id === id)
+    if (index >= 0) {
+      history.value[index] = {
+        ...history.value[index],
+        updateTime: stamp
+      }
+      history.value = sortSessionsByActivity(history.value)
+    }
+    if (session.value?.id === id) {
+      session.value = {
+        ...session.value,
+        updateTime: stamp
+      }
+    }
+    patchKnown(id, { updateTime: stamp })
+    historyTopToken.value += 1
+  }
+
+  /**
+   * 取两个会话时间里较晚的那个。缺一侧就用另一侧；都解析失败时回落左侧原文。
+   *
+   * @param left  服务端时间
+   * @param right 本地时间
+   * @return 较晚的时间字符串
+   */
+  function laterSessionTime(left?: string, right?: string): string | undefined {
+    const leftMs = parseSessionTime(left)
+    const rightMs = parseSessionTime(right)
+    if (rightMs > leftMs) {
+      return right
+    }
+    return left || right
+  }
+
   /** 服务端行与本地已补齐的值合并：空标题不覆盖本地已显示的那条。 */
   function mergeSessionMeta(fresh: TrialSession, local?: TrialSession): TrialSession {
     if (!local || local.id !== fresh.id) {
@@ -2719,7 +2778,9 @@ export function useWorkbenchChat(pageActive: Ref<boolean>) {
       messageCount: Math.max(fresh.messageCount ?? 0, local.messageCount ?? 0),
       lastMsgPreview: (fresh.lastMsgPreview || '').trim() || local.lastMsgPreview,
       sessionTitle: (fresh.sessionTitle || '').trim() || local.sessionTitle,
-      titleSource: (fresh.sessionTitle || '').trim() ? fresh.titleSource : local.titleSource
+      titleSource: (fresh.sessionTitle || '').trim() ? fresh.titleSource : local.titleSource,
+      // 追问后本地已写下更新时间；列表若先回到旧值，刚排到最上面的行会掉回去
+      updateTime: laterSessionTime(fresh.updateTime, local.updateTime)
     }
   }
 
@@ -3098,6 +3159,7 @@ export function useWorkbenchChat(pageActive: Ref<boolean>) {
     title,
     historyGroups,
     historyRevealToken,
+    historyTopToken,
     historyLoading,
     historyHasMore,
     historyLoadingMore,

@@ -48,6 +48,45 @@ export function parseSessionTime(value?: string): number {
 }
 
 /**
+ * 会话活动时间：优先更新时间，缺失才回落创建/开始时间。
+ *
+ * <p>不在这里给旧行补写 updateTime；没有更新时间的行继续用已有 startTime 参与排序。
+ *
+ * @param item 会话行
+ * @return 毫秒时间戳；解析失败为 0
+ */
+export function sessionActivityTime(item: { updateTime?: string; startTime?: string }): number {
+  return parseSessionTime(item.updateTime || item.startTime)
+}
+
+/**
+ * 按更新时间倒序排列会话。同一秒再用 id 倒序，与服务端列表次序一致。
+ *
+ * <p>返回新数组，不改传入顺序。解析不出时间的行沉底，不伪造「刚刚」。
+ *
+ * @param items 待排序会话
+ * @return 按活动时间从新到旧的新数组
+ */
+export function sortSessionsByActivity<T extends { id: number; updateTime?: string; startTime?: string }>(
+  items: T[]
+): T[] {
+  return items
+    .map((item, index) => ({ item, index }))
+    .sort((left, right) => {
+      const timeDiff = sessionActivityTime(right.item) - sessionActivityTime(left.item)
+      if (timeDiff !== 0) {
+        return timeDiff
+      }
+      const idDiff = (right.item.id ?? 0) - (left.item.id ?? 0)
+      if (idDiff !== 0) {
+        return idDiff
+      }
+      return left.index - right.index
+    })
+    .map((row) => row.item)
+}
+
+/**
  * 按 今日 / 7天内 / 30天内 / 更早 分桶。
  *
  * <p>边界一律按「本地自然日」计算，不用「过去 N 小时」：会话列表是按天理解的时间轴，
@@ -72,7 +111,7 @@ export function groupSessionsByDay(items: TrialSession[], now: Date = new Date()
   const thirtyDayStart = todayStart - RECENT_30_DAYS * dayMs
 
   for (const item of items) {
-    const stamp = parseSessionTime(item.updateTime || item.startTime)
+    const stamp = sessionActivityTime(item)
     if (stamp > 0 && stamp >= todayStart) {
       buckets['今日'].push(item)
     } else if (stamp >= sevenDayStart) {
@@ -114,7 +153,7 @@ export function groupSessionsForWorkbench(items: TrialSession[], now: Date = new
   const sevenDayStart = todayStart - RECENT_7_DAYS * dayMs
 
   for (const item of items) {
-    const stamp = parseSessionTime(item.updateTime || item.startTime)
+    const stamp = sessionActivityTime(item)
     if (stamp > 0 && stamp >= todayStart) {
       buckets['今天'].push(item)
     } else if (stamp >= sevenDayStart) {
