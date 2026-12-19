@@ -10,7 +10,7 @@
     :class="{ 'is-workbench': isWorkbench, 'is-composer-only': composerOnly }"
     v-loading="threadLoading && !sending && !turns.length"
   >
-    <div v-if="!composerOnly" ref="scroller" class="messages" @scroll.passive="onScroll">
+    <div v-if="!composerOnly" ref="scroller" class="messages" @scroll.passive="onMessagesScroll">
       <!--
         进行态粘在滚动容器顶，内容变长时仍可见；结束后整条不渲染。
         工作台不再用它当「思考中」占位：进行态只看各参与者自己的思考框 / 内容框（含光标）；
@@ -54,7 +54,13 @@
         </template>
       </div>
 
-      <div v-for="row in rows" :key="row.turn.key" class="row" :class="row.turn.role">
+      <div
+        v-for="row in rows"
+        :key="row.turn.key"
+        class="row"
+        :class="row.turn.role"
+        :data-turn-key="row.turn.key"
+      >
         <!-- 用户气泡：登录用户头像（或首字兜底）；与 Agent 形象分开 -->
         <template v-if="row.turn.role === 'user'">
           <UserTurnRow :turn="row.turn" :attachments="attachmentsOfTurn(row.turn)" />
@@ -574,6 +580,14 @@
       @clear-route="emit('clear-route')"
       @toggle-auto-speak="toggleAutoSpeak"
     />
+
+    <!-- 工作台：当前会话用户问题索引。只挂对话区右缘，不改中间消息的展示与顺序 -->
+    <QuestionIndex
+      v-if="isWorkbench && !composerOnly"
+      :questions="userQuestions"
+      :active-key="activeQuestionKey"
+      @select="scrollToQuestion"
+    />
   </div>
 </template>
 
@@ -665,6 +679,8 @@ import WorkbenchActorCard from '@/components/runtime/workbench/chat/WorkbenchAct
 import UserTurnRow from '@/components/runtime/workbench/chat/UserTurnRow.vue'
 import SpeakActions from '@/components/runtime/workbench/chat/SpeakActions.vue'
 import ChatComposer from '@/components/runtime/workbench/chat/ChatComposer.vue'
+import QuestionIndex from '@/components/runtime/workbench/chat/QuestionIndex.vue'
+import { activeQuestionKeyOf, userQuestionsOf } from '@/components/runtime/workbench/chat/questionIndex'
 import { useChatFollow } from '@/components/runtime/workbench/chat/useChatFollow'
 import { loadToolTitles } from '@/components/runtime/workbench/chat/toolTitles'
 import { createActorIdentity, routeAgentName } from '@/components/runtime/workbench/chat/actorIdentity'
@@ -1022,6 +1038,68 @@ const { onScroll, scheduleFollowBottom } = useChatFollow(
   () => props.turns,
   () => props.sending
 )
+
+/** 当前会话的用户问题；切会话后 turns 整表替换，索引只跟当前这份走 */
+const userQuestions = computed(() => userQuestionsOf(props.turns))
+/** 当前视口对应的问题 key；滚动与内容更新后重算 */
+const activeQuestionKey = ref('')
+
+/**
+ * 按滚动容器里各用户问题行的位置，更新索引高亮。
+ * 找不到节点时保持上一次结果，避免流式重绘瞬间把高亮清空。
+ */
+function syncActiveQuestion() {
+  const root = scroller.value
+  const questions = userQuestions.value
+  if (!root || questions.length < 2) {
+    activeQuestionKey.value = questions[0]?.key ?? ''
+    return
+  }
+  const rootTop = root.getBoundingClientRect().top
+  const keys: string[] = []
+  const tops: number[] = []
+  for (const item of questions) {
+    const el = root.querySelector<HTMLElement>(`[data-turn-key="${CSS.escape(item.key)}"]`)
+    if (!el) {
+      continue
+    }
+    keys.push(item.key)
+    tops.push(el.getBoundingClientRect().top - rootTop + root.scrollTop)
+  }
+  activeQuestionKey.value = activeQuestionKeyOf(keys, tops, root.scrollTop)
+}
+
+/**
+ * 对话区滚动：先走原来的跟滚判定，再更新右侧索引高亮。
+ * 不改跟滚口径，只多读一次当前问题位置。
+ */
+function onMessagesScroll() {
+  onScroll()
+  syncActiveQuestion()
+}
+
+/**
+ * 点击索引中的某一问：只把中间对话滚到对应的用户问题行。
+ * 不改消息顺序，也不走「回到底部」的跟滚。
+ *
+ * @param key 用户轮次 key
+ */
+function scrollToQuestion(key: string) {
+  const root = scroller.value
+  if (!root) {
+    return
+  }
+  const el = root.querySelector<HTMLElement>(`[data-turn-key="${CSS.escape(key)}"]`)
+  if (!el) {
+    return
+  }
+  const top = el.getBoundingClientRect().top - root.getBoundingClientRect().top + root.scrollTop
+  root.scrollTop = Math.max(0, top - 8)
+  // 定位后按新位置更新跟滚与高亮；用户已经离开底部时不要再被拽回去
+  onScroll()
+  syncActiveQuestion()
+}
+
 /**
  * 朗读播放器：同一条回答支持 播放 / 暂停 / 继续 / 停止。
  * 绑定 TTS 走模型音频；未绑定或合成失败自动降级浏览器朗读。
@@ -1959,6 +2037,9 @@ function routerCardStatus(item: ChatTurn): 'running' | 'done' | 'error' {
 // 参与者卡内部的四行实测与中间框跟滚随卡片走（`WorkbenchActorCard` 自己的 onUpdated）。
 onUpdated(() => {
   scheduleFollowBottom()
+  if (isWorkbench.value) {
+    syncActiveQuestion()
+  }
 })
 
 /**
@@ -2290,6 +2371,7 @@ defineExpose({
 
 <style scoped>
 .chat {
+  position: relative;
   display: flex;
   flex: 1;
   flex-direction: column;

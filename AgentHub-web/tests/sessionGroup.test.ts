@@ -11,6 +11,7 @@ import {
   groupSessionsByDay,
   groupSessionsForWorkbench,
   parseSessionTime,
+  sortSessionsByActivity,
   startOfLocalDay
 } from '../src/components/runtime/trial/sessionGroup.ts'
 
@@ -100,6 +101,37 @@ test('时间解析：支持空格分隔的本地时间，非法值返回 0', () 
   assert.equal(parseSessionTime(''), 0)
   assert.equal(parseSessionTime(undefined), 0)
   assert.equal(parseSessionTime('nope'), 0)
+})
+
+test('排序：按更新时间倒序，不按创建时间；追问过的旧会话排到最前', () => {
+  const sorted = sortSessionsByActivity([
+    { id: 1, startTime: daysAgo(NOW, 10), updateTime: daysAgo(NOW, 10) },
+    { id: 2, startTime: daysAgo(NOW, 0), updateTime: daysAgo(NOW, 0) },
+    { id: 3, startTime: daysAgo(NOW, 8), updateTime: daysAgo(NOW, 0) }
+  ])
+  assert.deepEqual(
+    sorted.map((item) => item.id),
+    [3, 2, 1]
+  )
+})
+
+test('排序后工作台分桶：追问过的旧会话进入今天并排在组内最前', () => {
+  const groups = groupSessionsForWorkbench(
+    sortSessionsByActivity([
+      { id: 1, startTime: daysAgo(NOW, 0), updateTime: daysAgo(NOW, 0) },
+      { id: 2, startTime: daysAgo(NOW, 3), updateTime: daysAgo(NOW, 3) },
+      { id: 3, startTime: daysAgo(NOW, 10), updateTime: daysAgo(NOW, 0) }
+    ]),
+    NOW
+  )
+  assert.deepEqual(
+    groups.map((g) => g.label),
+    ['今天', '7天内']
+  )
+  assert.deepEqual(
+    groups.map((g) => g.items.map((i) => i.id)),
+    [[3, 1], [2]]
+  )
 })
 
 test('工作台分桶：今天 / 7天内 / 更早；原 30 天内并入更早且不丢会话', () => {

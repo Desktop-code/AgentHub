@@ -10,6 +10,7 @@
       variant="workbench"
       :groups="historyGroups"
       :reveal-token="historyRevealToken"
+      :top-token="historyTopToken"
       :active-id="session?.id"
       :can-create="ready"
       :can-run="true"
@@ -357,6 +358,7 @@ const {
   threadLoading,
   historyGroups,
   historyRevealToken,
+  historyTopToken,
   historyLoading,
   historyHasMore,
   historyLoadingMore,

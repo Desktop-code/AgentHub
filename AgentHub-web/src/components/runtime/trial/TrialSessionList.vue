@@ -169,6 +169,11 @@ const props = withDefaults(
      * 与 activeId 分开，避免普通切会话也强制滚动；清空重排后才由父级自增。
      */
     revealToken?: number
+    /**
+     * 「列表滚回顶部」的信号：值变化时把滚动容器 scrollTop 置 0。
+     * 新建对话、追问后当前条排到最上面时由父级自增；普通切会话不传、不滚。
+     */
+    topToken?: number
     /** 历史列表加载中（第 1 页 / 重置） */
     historyLoading: boolean
     /** 是否还有下一页（服务端 total > 已加载条数） */
@@ -309,6 +314,22 @@ watch(
     }
     const active = el.querySelector<HTMLElement>('.session-item.is-active')
     active?.scrollIntoView({ block: 'nearest' })
+  }
+)
+
+/**
+ * 新建对话或追问后，当前条已经排到列表最上面。
+ * 若用户刚才把列表拉到下面，这里滚回顶部，让那一条露出来。
+ */
+watch(
+  () => props.topToken,
+  async () => {
+    await nextTick()
+    const el = listRef.value
+    if (!el) {
+      return
+    }
+    el.scrollTop = 0
   }
 )
 </script>
