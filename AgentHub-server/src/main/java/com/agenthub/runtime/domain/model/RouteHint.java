@@ -11,9 +11,10 @@ package com.agenthub.runtime.domain.model;
  *       「优先沿用」说明，判路由仍可改派；</li>
  *   <li>{@code forceRouteKey}：用户手动换线后的一次性强制标记，只作用于下一轮；
  *       命中时跳过判路由直接执行，之后清除，避免永久锁死；</li>
- *   <li>{@code judgeInput}：判路由模型实际读到的「用户侧输入」。工作台会带上会话前文
- *       （摘要 / 最近对话 / 当前用户），与专家作答共用同一份文本；
- *       提示词模板里的 {@code {{user_query}}} 仍是用户原文，不在这里替换。</li>
+     *   <li>{@code judgeInput}：判路由模型实际读到的「用户侧输入」。工作台会带上会话前文
+     *       （摘要 / 最近对话 / 当前用户）。方案会话这里是短版：摘要加最近一轮，
+     *       单 Agent 仍与作答同一份窗口文本。提示词模板里的 {@code {{user_query}}}
+     *       仍是用户原文，不在这里替换。</li>
  * </ul>
  *
  * @param stickyRouteKey 上次沿用线路的 route_key；空表示本会话尚未定线

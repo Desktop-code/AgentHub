@@ -94,6 +94,42 @@ class SchemePlanPromptFactoryTest {
 
         assertTrue(payload.contains("…"), payload);
         assertFalse(payload.contains(history), "超长历史不得原样出现");
+        assertTrue(payload.length() < history.length() + 200, payload);
+    }
+
+    /**
+     * 带段标记的前文只留最近一轮，并且不超过既有 6000 字上限。
+     */
+    @Test
+    void plannerKeepsLastRoundAndStaysUnderCap() {
+        String history = """
+                【会话摘要】
+                成员结论：登录页已完成
+
+                【最近对话】
+                用户：最早先定需求
+                助手：需求已记下
+                用户：先做登录页
+                助手：登录页做好了
+                用户：上一轮问技术栈
+                助手：用 Vue
+
+                【当前用户】
+                继续加上音效""";
+
+        String payload = factory.userPayload("继续加上音效", history,
+                List.of("已答复询问：实现语言？ → HTML"));
+
+        assertTrue(payload.contains("上一轮问技术栈"), payload);
+        assertTrue(payload.contains("用 Vue"), payload);
+        assertTrue(payload.contains("HTML"), payload);
+        assertFalse(payload.contains("先做登录页"), payload);
+        assertFalse(payload.contains("最早先定需求"), payload);
+        int historyAt = payload.indexOf("同一会话已有上下文");
+        int factsAt = payload.indexOf("【结构化事实】");
+        String historyBody = payload.substring(historyAt, factsAt);
+        assertTrue(historyBody.length() <= SchemePlanPromptFactory.MAX_HISTORY_CHARS + 40, historyBody);
+        assertTrue(historyBody.length() < history.length() + 40, "规划前文应短于改前整段");
     }
 
     /**

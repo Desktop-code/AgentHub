@@ -29,6 +29,7 @@ import com.agenthub.runtime.domain.model.WorkflowRunView;
 import com.agenthub.runtime.domain.service.CauseDigest;
 import com.agenthub.runtime.domain.service.ClosingSentence;
 import com.agenthub.runtime.domain.service.ChildSubQueryInput;
+import com.agenthub.runtime.domain.service.SchemeHistoryTexts;
 import com.agenthub.runtime.domain.service.ChoiceCaptureHolder;
 import com.agenthub.runtime.domain.service.EntryMaterialHolder;
 import com.agenthub.runtime.domain.service.MemberConclusionCaptureHolder;
@@ -306,10 +307,15 @@ final class ChildExecutor {
             String material = EntryMaterialHolder.current();
             // 多意图：仅 sub_query；单意图：可保留父历史前缀。span 展示一律只用 sub_query
             // 素材单独传进去：sub_query 常是判路由写的一句概述，不能让票面跟着被替换掉
+            // 方案会话（parent 为空）里允许继承父历史的成员只拿摘要和最近一两轮，不再带整段前文
+            String inheritHistory = modelUser;
+            if (parent == null && !isolateChild && (modelTextOverride == null || modelTextOverride.isBlank())) {
+                inheritHistory = SchemeHistoryTexts.forInheritMember(modelUser);
+            }
             ChildSubQueryInput.Result childInput = modelTextOverride != null
                     ? new ChildSubQueryInput.Result(
                             ChildSubQueryInput.matchText(modelTextOverride, material), intent.subQuery(), false)
-                    : ChildSubQueryInput.resolve(modelUser, userText, intent.subQuery(), isolateChild, material);
+                    : ChildSubQueryInput.resolve(inheritHistory, userText, intent.subQuery(), isolateChild, material);
             // 串行交接已经把「子问 + 前置结论」拼进 modelTextOverride。
             // 方案 / 工作流目标不走 ReAct 的 modelText，必须把这份文本当成它们的用户问题，否则下一位方案仍只看见原问。
             // 多意图 / 一条消息多问时（isolateChild=true）每个目标只吃自己的子问：
@@ -319,7 +325,7 @@ final class ChildExecutor {
                     : (isolateChild ? childInput.modelText() : userText);
             String handedModel = modelTextOverride != null && !modelTextOverride.isBlank()
                     ? modelTextOverride
-                    : (isolateChild ? childInput.modelText() : modelUser);
+                    : (isolateChild ? childInput.modelText() : inheritHistory);
             // 每一位参与者**开跑就先出块**：先推 begin（先于本步任何思考 / 工具），
             // 后续增量再带归属标记；不再在每个增量前重推同一句「路由到」。
             String childRouteLine = intent.routeLine() != null ? intent.routeLine()

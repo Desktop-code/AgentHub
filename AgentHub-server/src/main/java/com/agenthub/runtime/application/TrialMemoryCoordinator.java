@@ -12,12 +12,14 @@ import com.agenthub.memory.domain.model.MemoryPolicy;
 import com.agenthub.memory.domain.model.WindowState;
 import com.agenthub.memory.domain.service.MemoryTexts;
 import com.agenthub.memory.domain.service.SessionTurnSource;
+import com.agenthub.runtime.application.router.SchemeSessionFacts;
 import com.agenthub.runtime.domain.model.MemoryFact;
 import com.agenthub.runtime.domain.model.RunSession;
 import com.agenthub.runtime.domain.model.TrialPlan;
 import com.agenthub.runtime.domain.service.CauseDigest;
 import com.agenthub.runtime.domain.service.LongMemoryNote;
 import com.agenthub.runtime.domain.service.PromptInjectionHolder;
+import com.agenthub.runtime.domain.service.SchemeHistoryWindow;
 import com.agenthub.runtime.domain.service.TrialFailure;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -43,6 +45,8 @@ public class TrialMemoryCoordinator {
     private final LongExtractService extracts;
     private final ExplicitMemoryExtractor explicitMemory;
     private final SessionTurnSource events;
+    /** 方案会话丢掉旧轮后，用已落库的收口结论顶上；可空仅出现在不测预览的窄测 */
+    private final SchemeSessionFacts schemeFacts;
 
     /**
      * @param policies       策略
@@ -51,16 +55,19 @@ public class TrialMemoryCoordinator {
      * @param extracts       会话级长期偏好（空闲/取消/删除）
      * @param explicitMemory 显式记住的异步投递（N6：不得在请求线程等模型）
      * @param events         会话结束时重放正文
+     * @param schemeFacts    方案会话收口里的结构化结论；预览超限且没有摘要时用来代替旧轮
      */
     public TrialMemoryCoordinator(MemoryPolicyAppService policies, ContextWindowFacade windows,
                                   MemoryRecallFacade recall, LongExtractService extracts,
-                                  ExplicitMemoryExtractor explicitMemory, SessionTurnSource events) {
+                                  ExplicitMemoryExtractor explicitMemory, SessionTurnSource events,
+                                  SchemeSessionFacts schemeFacts) {
         this.policies = policies;
         this.windows = windows;
         this.recall = recall;
         this.extracts = extracts;
         this.explicitMemory = explicitMemory;
         this.events = events;
+        this.schemeFacts = schemeFacts;
     }
 
     /**
@@ -123,6 +130,9 @@ public class TrialMemoryCoordinator {
      * <ul>
      *   <li>不调 {@code windows.onUser} / {@code onAssistant}，方案会话的写窗口仍维持跳过；</li>
      *   <li>不塞短期记忆（判定与专家先统一按「前文 + 本轮」口径，避免多一套注入面）；</li>
+     *   <li>近轮按现有记忆策略的轮数 / 字符上限裁掉旧轮；超限且没有已有摘要时，
+     *       用收口里的结构化结论代替旧轮。没有结论就不补，只留最近若干轮。
+     *       不为此新增一次摘要模型调用；</li>
      *   <li>Redis 不可用等异常降级为「只有当前用户段」的文本，保证占位标记仍在，
      *       子查询替换与判路由都不会把历史拼丢或重复。</li>
      * </ul>
@@ -135,7 +145,14 @@ public class TrialMemoryCoordinator {
         String current = userText == null ? "" : userText.trim();
         try {
             WindowState state = windows.previewWindow(session.getId());
-            return windows.renderUser(state, current, List.of());
+            MemoryPolicy policy = policies.effective(session == null ? null : session.getAgentId());
+            int maxTurns = policy == null || policy.getCtxMaxTurns() == null ? 12 : policy.getCtxMaxTurns();
+            int maxChars = policy == null || policy.getCtxMaxChars() == null ? 16000 : policy.getCtxMaxChars();
+            // 只读裁剪：不走 shrink，避免方案会话为了加上限去打摘要模型
+            SchemeHistoryWindow.Result capped = SchemeHistoryWindow.cap(state, current, maxTurns, maxChars);
+            WindowState window = capped.state();
+            fillOverflowSubstitute(session, window, capped.overflow());
+            return windows.renderUser(window, current, List.of());
         } catch (RuntimeException ex) {
             // 只读预览失败不能挡住本轮：降级为只有当前用户段，标记与 renderUser 保持一致
             log.warn("只读预览会话前文失败，已降级为仅当前用户 sessionId={} type={} cause={}",
@@ -143,6 +160,32 @@ public class TrialMemoryCoordinator {
                     ex.getClass().getSimpleName(), CauseDigest.of(ex));
             return "【当前用户】\n" + current;
         }
+    }
+
+    /**
+     * 旧轮被裁掉且窗口里没有已有摘要时，用收口里的结构化结论填摘要段。
+     * 没有结论就不补，禁止为补摘要再调模型。
+     *
+     * @param session  当前会话
+     * @param window   已裁剪的窗口
+     * @param overflow 是否丢掉了旧轮
+     */
+    private void fillOverflowSubstitute(RunSession session, WindowState window, boolean overflow) {
+        if (!overflow || window == null) {
+            return;
+        }
+        String existing = window.getSummary() == null ? "" : window.getSummary().trim();
+        if (!existing.isBlank()) {
+            return;
+        }
+        if (schemeFacts == null || session == null || session.getId() == null) {
+            return;
+        }
+        List<String> facts = schemeFacts.collect(session.getId());
+        if (facts == null || facts.isEmpty()) {
+            return;
+        }
+        window.setSummary(String.join("\n", facts));
     }
 
     /**
