@@ -19,15 +19,17 @@ import java.util.Set;
 /**
  * 方案主结构化计划的平台校验。所属域：runtime（方案主规划）。
  *
- * <p>平台只校验、不改名单：不合法就把失败原因交回方案主重写，绝不在这里补人、删步骤、
- * 重排序或退回 {@code SchemePlanRoster.compose} 的代码组名单。
+ * <p>平台校验计划是否可执行。方案里已配置的检查成员若被漏掉，由这里补进第一次计划，
+ * 排在它所检查的交付之后，避免因为漏掉检查而把整份计划作废重写。
+ * 不发明候选之外的人，不删模型已经排出的步骤，也不退回 {@code SchemePlanRoster.compose} 的代码组名单。
+ * 没有配置检查的方案，计划行为不变。用户这一轮只点名一位成员时，已配置的检查仍必须上场。
  *
  * <p>校验项：
  * <ul>
  *   <li>成员 key 必须是本方案启用候选，不能为空、不能重复；</li>
  *   <li>计划不能为空，人数不超过平台上限；</li>
  *   <li>依赖必须指向计划内成员，且只能指向<b>更早出现</b>的成员（计划顺序即拓扑序，不能成环）；</li>
- *   <li>方案里显式标记的闸门候选必须全部出现在计划中，并且前面至少有一位可交回的交付者；</li>
+ *   <li>方案里已配置的闸门候选必须出现在计划中，并且前面至少有一位可交回的交付者；漏掉时由平台补上；</li>
  *   <li>每位成员必须有非空 {@code task}。</li>
  * </ul>
  */
@@ -147,6 +149,8 @@ public class SchemePlanValidator {
             errors.add("计划里没有一位可用成员");
             return new PlanResult(List.of(), Map.of(), errors);
         }
+        // 方案已配置的检查若被模型漏掉，第一次计划就补上，避免整份作废重写
+        ensureConfiguredGates(members, indexByKey, candidateByKey, candidates);
         if (members.size() > cap) {
             errors.add("计划人数 " + members.size() + " 超过平台上限 " + cap
                     + "，请减少成员后重写；平台不会静默丢掉中间的人");
@@ -164,7 +168,7 @@ public class SchemePlanValidator {
                 }
             }
         }
-        // 显式闸门候选必须进计划，且前面要有可交回的交付者；不能靠代码事后补上
+        // 配置的闸门此时应已在计划中；仍没有交付者可交回时，才把原因交回模型
         Map<String, String> gateTargets = new LinkedHashMap<>();
         for (Candidate candidate : candidates) {
             if (!SchemePlanRoster.isGate(candidate)) {
@@ -176,7 +180,7 @@ public class SchemePlanValidator {
             }
             Integer gateAt = indexByKey.get(gateKey.toLowerCase(Locale.ROOT));
             if (gateAt == null) {
-                errors.add("方案已显式标记闸门「" + gateKey + "」，计划里不能省略");
+                errors.add("方案已配置检查「" + gateKey + "」，但计划里没有可交回的交付者，无法安排检查");
                 continue;
             }
             String deliverer = nearestDeliverer(members, gateAt - 1, candidateByKey, members.get(gateAt - 1));
@@ -190,6 +194,124 @@ public class SchemePlanValidator {
             return new PlanResult(List.of(), Map.of(), errors);
         }
         return new PlanResult(List.copyOf(members), Map.copyOf(gateTargets), List.of());
+    }
+
+    /**
+     * 把方案已配置、但模型第一次计划漏掉的检查成员补进名单，并排在可交回的交付者之后。
+     *
+     * <p>只补检查，不补询问或普通执行成员。没有交付者时不硬插，留给后续校验报错。
+     * 检查已经在计划里、但排在交付之前时，挪到该交付之后，避免第一次计划因此整份重写。
+     * 检查已经位于交付之后时不改位置，交接顺序保持模型给出的合法安排。
+     *
+     * @param members         已解析的计划成员（就地补人）
+     * @param indexByKey      成员 key → 1-based 下标（就地更新）
+     * @param candidateByKey  候选索引
+     * @param candidates      本轮候选（保持方案顺序）
+     */
+    private static void ensureConfiguredGates(List<MaPlanMember> members, Map<String, Integer> indexByKey,
+                                              Map<String, Candidate> candidateByKey, List<Candidate> candidates) {
+        int delivererAt = lastDelivererIndex(members, candidateByKey);
+        if (delivererAt < 0) {
+            return;
+        }
+        String delivererKey = members.get(delivererAt).key();
+        int insertAt = delivererAt + 1;
+        for (Candidate candidate : candidates) {
+            if (!SchemePlanRoster.isGate(candidate)) {
+                continue;
+            }
+            String gateKey = keyOf(candidate);
+            if (gateKey.isEmpty()) {
+                continue;
+            }
+            String lower = gateKey.toLowerCase(Locale.ROOT);
+            if (indexByKey.containsKey(lower)) {
+                continue;
+            }
+            MaPlanMember gate = new MaPlanMember(gateKey, RouterTexts.childLabel(candidate.agent()),
+                    MaPlanMember.ROLE_GATE, defaultGateTask(candidate), List.of(delivererKey), true);
+            members.add(insertAt, gate);
+            insertAt++;
+            log.info("方案主第一次计划漏掉已配置检查，已补进交付之后 gate={} after={}", gateKey, delivererKey);
+        }
+        // 模型把检查排在交付前面时，挪到交付之后，第一次计划就能执行
+        relocateGatesBeforeDeliverer(members, candidateByKey);
+        indexByKey.clear();
+        for (int i = 0; i < members.size(); i++) {
+            indexByKey.put(members.get(i).key().toLowerCase(Locale.ROOT), i + 1);
+        }
+    }
+
+    /**
+     * 把排在任何交付者之前的检查挪到最后一位交付者之后。
+     *
+     * @param members        计划成员（就地调整）
+     * @param candidateByKey 候选索引
+     */
+    private static void relocateGatesBeforeDeliverer(List<MaPlanMember> members,
+                                                     Map<String, Candidate> candidateByKey) {
+        int delivererAt = lastDelivererIndex(members, candidateByKey);
+        if (delivererAt < 0) {
+            return;
+        }
+        String delivererKey = members.get(delivererAt).key();
+        List<MaPlanMember> moved = new ArrayList<>();
+        for (int i = 0; i < members.size(); i++) {
+            MaPlanMember member = members.get(i);
+            if (!MaPlanMember.ROLE_GATE.equals(member.role())) {
+                continue;
+            }
+            if (nearestDeliverer(members, i - 1, candidateByKey, member).isEmpty()) {
+                moved.add(member);
+            }
+        }
+        if (moved.isEmpty()) {
+            return;
+        }
+        members.removeAll(moved);
+        int insertAt = lastDelivererIndex(members, candidateByKey) + 1;
+        for (MaPlanMember gate : moved) {
+            List<String> deps = gate.dependsOn().isEmpty() ? List.of(delivererKey) : gate.dependsOn();
+            members.add(insertAt, new MaPlanMember(gate.key(), gate.title(), gate.role(), gate.task(),
+                    deps, gate.barrier()));
+            insertAt++;
+            log.info("方案主第一次计划把检查排在交付之前，已挪到交付之后 gate={} after={}",
+                    gate.key(), delivererKey);
+        }
+    }
+
+    /**
+     * 计划里最后一位可交回的交付者：非闸门、非询问。
+     *
+     * @param members        计划成员
+     * @param candidateByKey 候选索引
+     * @return 下标；没有时 -1
+     */
+    private static int lastDelivererIndex(List<MaPlanMember> members, Map<String, Candidate> candidateByKey) {
+        for (int i = members.size() - 1; i >= 0; i--) {
+            MaPlanMember member = members.get(i);
+            Candidate candidate = candidateByKey.get(member.key().toLowerCase(Locale.ROOT));
+            if (!MaPlanMember.ROLE_GATE.equals(member.role())
+                    && (candidate == null || !SchemePlanRoster.isAskOnly(candidate))) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * 补进计划的检查成员需要一句 task，否则后续校验会因缺任务失败。
+     *
+     * @param candidate 闸门候选
+     * @return 不超过 {@link #MAX_TASK_CHARS} 的一句话任务
+     */
+    private static String defaultGateTask(Candidate candidate) {
+        String description = RouterTexts.descriptionOf(candidate == null ? null : candidate.agent());
+        if (description != null && !description.isBlank()) {
+            String text = description.trim();
+            return text.length() <= MAX_TASK_CHARS ? text : text.substring(0, MAX_TASK_CHARS);
+        }
+        return "检查本轮交付是否满足验收条件";
     }
 
     /**

@@ -15,8 +15,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /**
  * 方案主计划校验的窄测。所属域：runtime（方案主规划）。
  *
- * <p>本类只锁定「平台只校验、不改名单」：合法计划按依赖返回，非法计划给出可回传模型的原因；
- * 不在这里测试代码补人、删步骤或重排序——那些行为已被明确禁止。
+ * <p>合法计划按依赖返回，非法计划给出可回传模型的原因。
+ * 方案已配置的检查若被漏掉或排在交付之前，第一次计划由平台补上 / 挪到交付之后，不再为此整份重写。
+ * 不发明候选之外的人，不删模型已经排出的步骤。
  */
 class SchemePlanValidatorTest {
 
@@ -151,24 +152,43 @@ class SchemePlanValidatorTest {
     }
 
     /**
-     * 方案里显式标记的闸门被漏掉时不能由代码补上，必须让模型重写。
+     * 方案已配置的检查被漏掉时，第一次计划就补在交付之后，不再整份作废。
+     * 用户这一轮只排出一位交付成员时，检查仍必须上场。
      */
     @Test
-    void rejectsMissingExplicitGate() {
+    void insertsMissingExplicitGateAfterDeliverable() {
         SchemePlanValidator.PlanResult result = validator.validate(
                 "{\"members\":[{\"key\":\"impl\",\"task\":\"实现\"}]}",
                 List.of(candidate("impl", 10, "游戏实现", "写代码"),
                         gated("check", 20, "质量守门人", "验收交付")), 5);
 
-        assertFalse(result.ok());
-        assertTrue(result.errors().stream().anyMatch(e -> e.contains("不能省略")), result.errors().toString());
+        assertTrue(result.ok(), String.valueOf(result.errors()));
+        assertEquals(List.of("impl", "check"),
+                result.members().stream().map(MaPlanMember::key).toList());
+        assertEquals(List.of("impl"), result.members().get(1).dependsOn());
+        assertEquals(MaPlanMember.ROLE_GATE, result.members().get(1).role());
+        assertEquals(Map.of("check", "impl"), result.gateReworkTargets());
     }
 
     /**
-     * 闸门排在交付者之前没有可交回对象，校验失败而不是执行期再猜目标。
+     * 没有配置检查的方案，计划保持模型给出的名单，不凭空加人。
      */
     @Test
-    void rejectsGateBeforeDeliverable() {
+    void leavesPlanUnchangedWhenNoGateConfigured() {
+        SchemePlanValidator.PlanResult result = validator.validate(
+                "{\"members\":[{\"key\":\"impl\",\"task\":\"实现\"}]}",
+                List.of(candidate("impl", 10, "游戏实现", "写代码")), 5);
+
+        assertTrue(result.ok(), String.valueOf(result.errors()));
+        assertEquals(List.of("impl"), result.members().stream().map(MaPlanMember::key).toList());
+        assertTrue(result.gateReworkTargets().isEmpty());
+    }
+
+    /**
+     * 闸门排在交付者之前时，第一次计划把它挪到交付之后，不再为此整份重写。
+     */
+    @Test
+    void movesGateAfterDeliverableWhenListedFirst() {
         SchemePlanValidator.PlanResult result = validator.validate("""
                 {"members":[
                   {"key":"check","task":"验收"},
@@ -177,8 +197,24 @@ class SchemePlanValidatorTest {
                 """, List.of(gated("check", 10, "质量守门人", "验收交付"),
                 candidate("impl", 20, "游戏实现", "写代码")), 5);
 
+        assertTrue(result.ok(), String.valueOf(result.errors()));
+        assertEquals(List.of("impl", "check"),
+                result.members().stream().map(MaPlanMember::key).toList());
+        assertEquals(Map.of("check", "impl"), result.gateReworkTargets());
+    }
+
+    /**
+     * 计划里只有询问、没有可交回的交付者时，不能凭空插入检查。
+     */
+    @Test
+    void doesNotInsertGateWithoutDeliverable() {
+        SchemePlanValidator.PlanResult result = validator.validate(
+                "{\"members\":[{\"key\":\"ask\",\"task\":\"先确认语言\"}]}",
+                List.of(candidate("ask", 10, "询问实现语言", "只负责询问"),
+                        gated("check", 20, "质量守门人", "验收交付")), 5);
+
         assertFalse(result.ok());
-        assertTrue(result.errors().stream().anyMatch(e -> e.contains("前没有可交回的交付者")),
+        assertTrue(result.errors().stream().anyMatch(e -> e.contains("没有可交回的交付者")),
                 result.errors().toString());
     }
 

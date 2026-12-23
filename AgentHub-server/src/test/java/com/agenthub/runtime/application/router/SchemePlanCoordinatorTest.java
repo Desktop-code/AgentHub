@@ -29,7 +29,7 @@ import static org.mockito.Mockito.when;
 /**
  * 方案主本轮计划生成与有界改写的窄测。所属域：runtime（方案主规划）。
  *
- * <p>模型调用全部用桩：合法计划一次通过、非法计划带原因重写、超过硬顶明确失败；
+ * <p>模型调用全部用桩：合法计划一次通过、漏掉已配置检查时第一次就补上、其它非法计划带原因重写、超过硬顶明确失败；
  * 任何失败分支都不得退回代码组名单 {@code SchemePlanRoster.compose}。
  */
 class SchemePlanCoordinatorTest {
@@ -65,7 +65,26 @@ class SchemePlanCoordinatorTest {
     }
 
     /**
-     * 第一版不合法时只把失败原因交回模型重写；第二版合法即收下，不在代码里改名单。
+     * 第一次计划漏掉已配置检查时，平台补进交付之后，不再为这件事重写整份计划。
+     */
+    @Test
+    void firstPlanKeepsConfiguredGateWithoutRewrite() {
+        stubPrompts();
+        when(skills.requireText()).thenReturn("协调规划正文");
+        when(facts.collect(9L)).thenReturn(List.of());
+        when(react.plan(any(), anyString(), anyString(), any(), any())).thenReturn(
+                "{\"members\":[{\"key\":\"impl\",\"task\":\"实现游戏\"}]}");
+
+        SchemePlanCoordinator.PlanOutcome outcome = coordinator.plan(null, spec(), null, "做个井字棋",
+                "上下文", candidates(), 7L, 9L, null, 44L, null, 5);
+
+        assertEquals(List.of("impl", "check"), outcome.members().stream().map(MaPlanMember::key).toList());
+        assertEquals("impl", outcome.gateTargets().get("check"));
+        verify(react, times(1)).plan(any(), anyString(), anyString(), any(), any());
+    }
+
+    /**
+     * 第一版不合法时只把失败原因交回模型重写；第二版合法即收下。漏掉已配置检查不再走这条重写。
      */
     @Test
     void retriesWithValidationErrorsOnly() {
