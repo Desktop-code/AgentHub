@@ -13,7 +13,7 @@ import java.util.List;
 
 /**
  * LLM 调用配额与工具结果回灌截断。所属域：runtime。
- * 套在 {@link MeteringModel} 外；obs 仍看计量层收到的完整事件，截断只影响出站 messages。
+ * 套在 {@link MeteringModel} 外；obs 仍看计量层收到的完整事件，截断与方案成员出站压缩只影响出站 messages。
  */
 public final class LimitingModel implements Model {
 
@@ -45,7 +45,10 @@ public final class LimitingModel implements Model {
             return Flux.error(ex);
         }
         List<Msg> clipped = ToolResultClipper.clip(messages, budget.limits().toolResultMaxChars());
-        return delegate.stream(clipped, tools, options);
+        // 方案成员：未改动的读文件全文不重复送；闸门判定 / 交结论不再带这一步用不到的全文。
+        // 只改出站副本，工具步骤与时间线仍按引擎事件记录。
+        List<Msg> outbound = OutboundContextCompactor.compact(clipped, tools);
+        return delegate.stream(outbound, tools, options);
     }
 
     /** {@inheritDoc} */
