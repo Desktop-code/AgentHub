@@ -59,6 +59,8 @@ final class OpenAiResponseMapper {
                         .prompt(intOf(usageNode, "prompt_tokens"))
                         .completion(intOf(usageNode, "completion_tokens"))
                         .total(intOf(usageNode, "total_tokens"))
+                        // 非流式同样留下脱敏原文，观测口径与流式一致
+                        .vendorJson(UsageSnapshots.sanitize(usageNode, json))
                         .build();
             }
             String finish = textOf(choice, "finish_reason");

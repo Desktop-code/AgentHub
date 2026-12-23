@@ -119,7 +119,12 @@ final class AnthropicResponseMapper {
         }
         // 两项都齐时 total 就是真实总量，缺一项则保持 null 交由计费侧估算
         Integer total = (prompt != null && completion != null) ? prompt + completion : null;
-        return UnifiedUsage.builder().prompt(prompt).completion(completion).total(total).build();
+        return UnifiedUsage.builder()
+                .prompt(prompt)
+                .completion(completion)
+                .total(total)
+                .vendorJson(UsageSnapshots.sanitize(node, json))
+                .build();
     }
 
     /**

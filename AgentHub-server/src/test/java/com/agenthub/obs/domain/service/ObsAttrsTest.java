@@ -17,4 +17,14 @@ class ObsAttrsTest {
         assertNull(ObsAttrs.briefOf(null));
         assertNull(ObsAttrs.briefOf("{}"));
     }
+
+    @Test
+    void nestedUsageObjectRoundTrip() {
+        String json = ObsAttrs.withJson(null, "usage",
+                "{\"prompt_tokens\":3,\"prompt_cache_hit_tokens\":2}");
+        String stored = ObsAttrs.jsonField(json, "usage");
+        org.junit.jupiter.api.Assertions.assertNotNull(stored);
+        org.junit.jupiter.api.Assertions.assertTrue(stored.contains("prompt_cache_hit_tokens"));
+        assertEquals(json, ObsAttrs.withJson(json, "usage", "not-json"));
+    }
 }

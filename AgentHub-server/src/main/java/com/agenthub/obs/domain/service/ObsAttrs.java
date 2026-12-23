@@ -12,6 +12,7 @@ import java.util.Map;
  * obs span/trace 的 attrs_json 小工具。所属域：obs。
  * <p>
  * 约定可选键：{@code brief}（人话摘要）、{@code cause}（脱敏失败原因），
+ * {@code usage}（模型返回的脱敏用量原文对象；缺失时不写该键），
  * 以及各业务域自行写入的扁平统计键（如注入统计；由 {@link #withFields} 合入）。
  * 无则不强编造。
  * <p>
@@ -115,6 +116,45 @@ public final class ObsAttrs {
             }
         }
         return node.toString();
+    }
+
+    /**
+     * 写入一段已经是 JSON 的对象或数组。解析失败时原样返回 existing，不抛错。
+     *
+     * @param existing 已有 attrs，可空
+     * @param key      字段名
+     * @param json     JSON 文本，须为对象或数组
+     * @return 合并后的 JSON；无法写入时返回 existing
+     */
+    public static String withJson(String existing, String key, String json) {
+        if (key == null || key.isBlank() || json == null || json.isBlank()) {
+            return existing;
+        }
+        try {
+            JsonNode parsed = JSON.readTree(json);
+            if (parsed == null || parsed.isNull() || !(parsed.isObject() || parsed.isArray())) {
+                return existing;
+            }
+            return merge(existing, key, parsed);
+        } catch (Exception ex) {
+            log.debug("attrs JSON 字段不可写入 type={}", ex.getClass().getSimpleName());
+            return existing;
+        }
+    }
+
+    /**
+     * 取一个 JSON 字段的紧凑文本，供观测断言或面板读取嵌套对象。
+     *
+     * @param attrsJson attrs
+     * @param name      键名
+     * @return 字段 JSON；没有或解析失败时为 null
+     */
+    public static String jsonField(String attrsJson, String name) {
+        JsonNode value = fieldOf(attrsJson, name);
+        if (value == null || value.isNull()) {
+            return null;
+        }
+        return value.toString();
     }
 
     /**

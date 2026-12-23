@@ -384,6 +384,7 @@ final class DashScopeStreamDecoder implements VendorStreamDecoder {
                 .prompt(prompt)
                 .completion(completion)
                 .total(total)
+                .vendorJson(UsageSnapshots.sanitize(node, json))
                 .build();
     }
 

@@ -129,7 +129,12 @@ final class DashScopeResponseMapper {
         if (prompt == null && completion == null && total == null) {
             return null;
         }
-        return UnifiedUsage.builder().prompt(prompt).completion(completion).total(total).build();
+        return UnifiedUsage.builder()
+                .prompt(prompt)
+                .completion(completion)
+                .total(total)
+                .vendorJson(UsageSnapshots.sanitize(node, json))
+                .build();
     }
 
     /**

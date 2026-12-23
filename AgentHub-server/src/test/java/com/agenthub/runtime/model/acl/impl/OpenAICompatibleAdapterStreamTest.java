@@ -197,6 +197,56 @@ class OpenAICompatibleAdapterStreamTest {
     }
 
     /**
+     * 流式 usage 带缓存命中字段时，三项计数不变，脱敏原文要留下这些字段名和数值。
+     */
+    @Test
+    @DisplayName("流式 usage 留下缓存命中字段原文，三项计数不变")
+    void streamUsageKeepsCacheHitFields() throws Exception {
+        String usageFrame = "data: {\"choices\":[],\"usage\":{"
+                + "\"prompt_tokens\":7,\"completion_tokens\":3,\"total_tokens\":10,"
+                + "\"prompt_cache_hit_tokens\":4,\"prompt_cache_miss_tokens\":3,"
+                + "\"prompt_tokens_details\":{\"cached_tokens\":4}}}\n\n";
+        respondStreaming(
+                "data: " + content("你好") + "\n\n"
+                        + "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+                        + usageFrame
+                        + "data: [DONE]\n\n");
+
+        List<UnifiedStreamEvent> events = collect(adapter());
+        UnifiedStreamEvent done = events.get(events.size() - 1);
+        assertEquals(UnifiedStreamEventType.DONE, done.getType());
+        assertNotNull(done.getUsage());
+        assertEquals(7, done.getUsage().getPrompt());
+        assertEquals(3, done.getUsage().getCompletion());
+        assertEquals(10, done.getUsage().getTotal());
+        assertNotNull(done.getUsage().getVendorJson());
+        JsonNode raw = JSON.readTree(done.getUsage().getVendorJson());
+        assertEquals(4, raw.get("prompt_cache_hit_tokens").asInt());
+        assertEquals(3, raw.get("prompt_cache_miss_tokens").asInt());
+        assertEquals(4, raw.get("prompt_tokens_details").get("cached_tokens").asInt());
+    }
+
+    /**
+     * 流式没有 usage 时调用照常结束，不伪造缓存命中 0。
+     */
+    @Test
+    @DisplayName("流式没有 usage 时不报错，也不伪造缓存命中 0")
+    void streamWithoutUsageDoesNotInventCacheZero() {
+        respondStreaming(
+                "data: " + content("你好") + "\n\n"
+                        + "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+                        + "data: [DONE]\n\n");
+
+        List<UnifiedStreamEvent> events = collect(adapter());
+        UnifiedStreamEvent done = events.get(events.size() - 1);
+        assertEquals(UnifiedStreamEventType.DONE, done.getType());
+        assertEquals(UnifiedFinishReason.STOP, done.getFinishReason());
+        if (done.getUsage() != null) {
+            assertEquals(null, done.getUsage().getVendorJson());
+        }
+    }
+
+    /**
      * 上游已经给了 finish_reason，但连接不关、也不发 [DONE]：
      * 空闲超时按正常收尾，不能把已经说完的终答改判成「模型流式响应超时」。
      */

@@ -458,11 +458,32 @@ public class TraceRecorderAppService implements TraceRecorder {
         String cause = ObsAttrs.causeOf(source.getAttrsJson());
         if (brief != null || cause != null) {
             String attrs = ObsAttrs.withBrief(null, brief == null ? null : ObsTexts.mask(brief));
-            close.setAttrsJson(ObsAttrs.withCause(attrs, cause == null ? null : ObsTexts.mask(cause)));
+            attrs = ObsAttrs.withCause(attrs, cause == null ? null : ObsTexts.mask(cause));
+            // 成功 LLM 步几乎都带 brief；重建后必须写回已经留下的脱敏 usage 对象，否则追踪扩展信息看不到缓存字段
+            close.setAttrsJson(keepUsageObject(attrs, source.getAttrsJson()));
         } else {
             close.setAttrsJson(ObsTexts.mask(source.getAttrsJson()));
         }
         return close;
+    }
+
+    /**
+     * 收尾重建 attrs 时写回已经留下的脱敏 {@code usage} 对象。
+     *
+     * <p>只认 JSON 对象：没有该键、不是对象、或解析失败时原样返回重建结果，
+     * 不补「未知」、空串、0 或空对象。usage 在映射阶段已经脱敏，这里只做对象拷贝，不再改脱敏规则。
+     *
+     * @param rebuilt  已按 brief / cause 重建的 attrs，可空
+     * @param original 收尾前的 attrs，可空
+     * @return 写回 usage 后的 attrs；本来没有对象时返回 rebuilt
+     */
+    private static String keepUsageObject(String rebuilt, String original) {
+        String usageJson = ObsAttrs.jsonField(original, "usage");
+        // 只有对象才算已经写下的脱敏原文；字符串或数字占位一律不写回
+        if (usageJson == null || !usageJson.startsWith("{")) {
+            return rebuilt;
+        }
+        return ObsAttrs.withJson(rebuilt, "usage", usageJson);
     }
 
     private String finishReasonOf(ObsStatus status) {
