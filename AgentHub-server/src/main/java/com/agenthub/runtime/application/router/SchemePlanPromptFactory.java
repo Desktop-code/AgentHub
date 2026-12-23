@@ -3,6 +3,7 @@ package com.agenthub.runtime.application.router;
 import com.agenthub.agent.domain.model.AgentRuntimeConfig;
 import com.agenthub.runtime.application.prompt.SystemPromptAssembler;
 import com.agenthub.runtime.domain.model.MaRunSpec;
+import com.agenthub.runtime.domain.service.SchemeHistoryTexts;
 import org.springframework.stereotype.Component;
 
 import java.util.List;
@@ -101,8 +102,10 @@ public class SchemePlanPromptFactory {
         payload.append("本轮用户问题：\n").append(userText == null ? "" : userText.trim()).append("\n\n");
         String history = modelUser == null ? "" : modelUser.trim();
         if (!history.isEmpty() && !history.equals(userText == null ? "" : userText.trim())) {
+            // 规划优先看下方结构化事实；前文只留摘要和最近一轮，再受既有 6000 字上限约束
+            String shortened = SchemeHistoryTexts.forPlanner(history);
             payload.append("同一会话已有上下文（可能含记忆与近轮）：\n")
-                    .append(clip(history, MAX_HISTORY_CHARS)).append("\n\n");
+                    .append(clipKeepingTail(shortened, MAX_HISTORY_CHARS)).append("\n\n");
         }
         payload.append("【结构化事实】\n");
         if (facts == null || facts.isEmpty()) {
@@ -119,7 +122,7 @@ public class SchemePlanPromptFactory {
     }
 
     /**
-     * 截断长文本；保留前缀并加省略号。
+     * 截断长文本；保留前缀并加省略号。候选简介仍用这一口径，避免把职责开头裁掉。
      *
      * @param text  原文
      * @param limit 上限
@@ -134,5 +137,24 @@ public class SchemePlanPromptFactory {
             return value;
         }
         return value.substring(0, Math.max(0, limit - 1)) + "…";
+    }
+
+    /**
+     * 会话前文超 6000 字时保留结尾。最近一轮问与答在段尾，裁前缀会把承接裁掉。
+     *
+     * @param text  已缩短的前文
+     * @param limit 既有上限，不得放宽
+     * @return 不超过上限的文本
+     */
+    private static String clipKeepingTail(String text, int limit) {
+        if (text == null) {
+            return "";
+        }
+        String value = text.trim();
+        if (value.length() <= limit) {
+            return value;
+        }
+        int keep = Math.max(0, limit - 1);
+        return "…" + value.substring(value.length() - keep);
     }
 }

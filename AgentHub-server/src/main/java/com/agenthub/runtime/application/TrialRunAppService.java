@@ -39,6 +39,7 @@ import com.agenthub.runtime.domain.model.MeterScope;
 import com.agenthub.runtime.domain.model.PendingPlan;
 import com.agenthub.runtime.domain.model.PreprocessView;
 import com.agenthub.runtime.domain.service.PreprocessJson;
+import com.agenthub.runtime.domain.service.SchemeHistoryTexts;
 import com.agenthub.runtime.domain.model.PlanState;
 import com.agenthub.runtime.domain.model.PlanView;
 import com.agenthub.runtime.domain.model.RunEvent;
@@ -2089,8 +2090,11 @@ public class TrialRunAppService {
             RoutedTurn routed;
             List<RoundPlanClosing.Document> closings = List.of();
             try {
+                // 方案会话：成员仍拿加上限后的前文，判路由只看摘要加最近一轮，避免同一轮重复送整段历史
+                String judgeHistory = (schemeTurn || agent == null)
+                        ? SchemeHistoryTexts.forJudge(modelUser) : modelUser;
                 routed = router.execute(root, spec, query, modelUser, userId,
-                        session.getId(), progress, workbenchHint(session, modelUser));
+                        session.getId(), progress, workbenchHint(session, judgeHistory));
                 // 本轮到达成功终态：只交成功结算的线路，全部成功才删临时目录
                 WorkspaceRunJournal.success(rootScope);
                 settleWorkspace(rootScope, true, true);

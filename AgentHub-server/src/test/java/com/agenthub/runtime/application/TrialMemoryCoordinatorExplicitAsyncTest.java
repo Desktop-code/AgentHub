@@ -52,7 +52,7 @@ class TrialMemoryCoordinatorExplicitAsyncTest {
 
     @BeforeEach
     void setUp() {
-        coordinator = new TrialMemoryCoordinator(policies, windows, recall, extracts, explicitMemory, events);
+        coordinator = new TrialMemoryCoordinator(policies, windows, recall, extracts, explicitMemory, events, null);
     }
 
     /** 说「请记住…」：只投递任务，主流程不碰抽取服务，窗口与渲染照常走完。 */

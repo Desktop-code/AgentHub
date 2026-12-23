@@ -48,7 +48,7 @@ class TrialMemoryCoordinatorFactsTest {
 
     @BeforeEach
     void setUp() {
-        memory = new TrialMemoryCoordinator(policies, windows, recall, extracts, explicitMemory, events);
+        memory = new TrialMemoryCoordinator(policies, windows, recall, extracts, explicitMemory, events, null);
     }
 
     /**
