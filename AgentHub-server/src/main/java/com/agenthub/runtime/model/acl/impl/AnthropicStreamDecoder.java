@@ -7,6 +7,7 @@ import com.agenthub.runtime.model.acl.UnifiedToolCall;
 import com.agenthub.runtime.model.acl.UnifiedUsage;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -41,6 +42,8 @@ final class AnthropicStreamDecoder implements VendorStreamDecoder {
     private final Set<Integer> completedIndexes = new HashSet<>();
 
     private UnifiedUsage usage;
+    /** 分片 usage 按厂商字段名合并后的节点，收尾时再脱敏成 vendorJson */
+    private ObjectNode vendorUsage;
     private UnifiedFinishReason finishReason;
     /** 上游原始 stop_reason 文本，仅用于诊断扩展字段 */
     private String rawStopReason;
@@ -349,12 +352,19 @@ final class AnthropicStreamDecoder implements VendorStreamDecoder {
         Integer output = intOf(node, "output_tokens");
         Integer promptValue = input != null ? input : (usage == null ? null : usage.getPrompt());
         Integer completionValue = output != null ? output : (usage == null ? null : usage.getCompletion());
+        // 即使本帧还没有 token 计数，也先合并厂商字段，避免缓存键只出现在首帧时被丢掉
+        vendorUsage = UsageSnapshots.merge(vendorUsage, node, json);
         if (promptValue == null && completionValue == null) {
             return;
         }
         // Anthropic 不给 total；这里如实做加总，因为两项都齐时它等于真实总用量
         Integer total = (promptValue != null && completionValue != null) ? promptValue + completionValue : null;
-        usage = UnifiedUsage.builder().prompt(promptValue).completion(completionValue).total(total).build();
+        usage = UnifiedUsage.builder()
+                .prompt(promptValue)
+                .completion(completionValue)
+                .total(total)
+                .vendorJson(UsageSnapshots.sanitize(vendorUsage, json))
+                .build();
     }
 
     /**

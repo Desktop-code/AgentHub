@@ -24,4 +24,10 @@ public class UnifiedUsage {
 
     /** 总 token。上游只给部分值时可为 null，不在此类里做加总推断 */
     private Integer total;
+
+    /**
+     * 脱敏后的厂商 usage 原文 JSON。仅供调用追踪观测缓存命中等字段，不参与计费。
+     * 上游没给 usage 或脱敏失败时为 null，禁止用 0 或空对象冒充。
+     */
+    private String vendorJson;
 }

@@ -73,6 +73,8 @@ public final class MeteringModel implements Model {
     public Flux<ChatResponse> stream(List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
         AtomicInteger prompt = new AtomicInteger(-1);
         AtomicInteger completion = new AtomicInteger(-1);
+        /** 最后一帧给出的脱敏 usage 原文；没有则收尾不写 usage 键 */
+        AtomicReference<String> vendorUsage = new AtomicReference<>();
         AtomicReference<String> failure = new AtomicReference<>();
         // 失败原异常单独留一份：remark 已被脱敏成短句，写 attrs.cause 与打全栈都要原始 Throwable
         AtomicReference<Throwable> error = new AtomicReference<>();
@@ -92,7 +94,7 @@ public final class MeteringModel implements Model {
         try {
             return delegate.stream(messages, tools, options)
                     .doOnNext(response -> {
-                        capture(response, prompt, completion);
+                        capture(response, prompt, completion, vendorUsage);
                         if (response != null) {
                             LlmSpanTexts.captureOutput(response.getContent(), outputBuf.get(), toolCalls.get());
                         }
@@ -108,14 +110,14 @@ public final class MeteringModel implements Model {
                                 delegate.getModelName(), scope.agentId(),
                                 cause.getClass().getSimpleName(), CauseDigest.of(cause), cause);
                     })
-                    .doFinally(signal -> finish(signal, prompt, completion, failure, error, recorded, spanId,
+                    .doFinally(signal -> finish(signal, prompt, completion, vendorUsage, failure, error, recorded, spanId,
                             inputText, outputBuf.get(), toolCalls.get(), finishReason.get(), temperature, maxTokens));
         } catch (RuntimeException ex) {
             // 同步抛出的构造期异常（映射失败、参数非法等）：同样要留栈
             log.warn("模型出站失败（订阅前） model={} agentId={} type={} cause={}",
                     delegate.getModelName(), scope.agentId(), ex.getClass().getSimpleName(), CauseDigest.of(ex), ex);
             closeLlm(spanId, ObsStatus.ERROR, inputText, null, MeterRemarks.from(ex),
-                    0, 0, null, temperature, maxTokens, ex);
+                    0, 0, null, temperature, maxTokens, ex, null);
             throw ex;
         }
     }
@@ -144,8 +146,25 @@ public final class MeteringModel implements Model {
         return delegate.getContextWindowSize();
     }
 
-    private void capture(ChatResponse response, AtomicInteger prompt, AtomicInteger completion) {
-        if (response == null || response.getUsage() == null) {
+    /**
+     * 吸收一帧用量。token 计数仍只取引擎的输入/输出；脱敏 usage 原文从 metadata 另取，互不影响。
+     *
+     * @param response     引擎帧，可空
+     * @param prompt       最近一次输入 token
+     * @param completion   最近一次输出 token
+     * @param vendorUsage  最近一次脱敏 usage 原文
+     */
+    private void capture(ChatResponse response, AtomicInteger prompt, AtomicInteger completion,
+                         AtomicReference<String> vendorUsage) {
+        if (response == null) {
+            return;
+        }
+        // 原文可能只挂在带 usage 的帧上；没有计数时仍尝试留下观测材料
+        String raw = LlmUsageObserve.from(response);
+        if (raw != null) {
+            vendorUsage.set(raw);
+        }
+        if (response.getUsage() == null) {
             return;
         }
         prompt.set(response.getUsage().getInputTokens());
@@ -188,6 +207,7 @@ public final class MeteringModel implements Model {
     }
 
     private void finish(SignalType signal, AtomicInteger prompt, AtomicInteger completion,
+                        AtomicReference<String> vendorUsage,
                         AtomicReference<String> failure, AtomicReference<Throwable> error, AtomicBoolean recorded,
                         Long spanId, String inputText, StringBuilder outputBuf, Map<String, String> toolCalls,
                         String finishReason, BigDecimal temperature, Integer maxTokens) {
@@ -209,7 +229,7 @@ public final class MeteringModel implements Model {
         safeRecord(promptTokens, completionTokens, remark);
         String output = LlmSpanTexts.mergeOutput(outputBuf, toolCalls);
         closeLlm(spanId, status, inputText, output, remark, promptTokens, completionTokens,
-                finishReason, temperature, maxTokens, error.get());
+                finishReason, temperature, maxTokens, error.get(), vendorUsage.get());
     }
 
     /**
@@ -226,7 +246,7 @@ public final class MeteringModel implements Model {
 
     private void closeLlm(Long spanId, ObsStatus status, String inputText, String outputText, String errorSummary,
                           int promptTokens, int completionTokens, String finishReason,
-                          BigDecimal temperature, Integer maxTokens, Throwable error) {
+                          BigDecimal temperature, Integer maxTokens, Throwable error, String vendorUsage) {
         if (trace == null || spanId == null) {
             return;
         }
@@ -254,6 +274,8 @@ public final class MeteringModel implements Model {
             // 分段统计（字符 + 估算 token + 人话占比）一并写入：面板要回答「钱花在哪一段」
             attrs = PromptInjectionAttrs.merge(attrs, injection);
         }
+        // 观测旁路：有脱敏原文就写入对象，没有则不写 usage 键；失败不影响三项 token 与计费
+        attrs = LlmUsageObserve.merge(attrs, vendorUsage);
         close.setAttrsJson(attrs);
         trace.close(spanId, close);
     }

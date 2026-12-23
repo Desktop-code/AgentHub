@@ -78,6 +78,51 @@ class OpenAICompatibleAdapterChatTest {
     }
 
     /**
+     * 非流式 usage 带缓存字段时，三项计数不变，原文留下字段名和数值。
+     */
+    @Test
+    @DisplayName("非流式 usage 留下缓存命中字段原文，三项计数不变")
+    void chatUsageKeepsCacheHitFields() throws Exception {
+        respond("""
+                {"choices":[{"index":0,"message":{"role":"assistant","content":"你好"},"finish_reason":"stop"}],
+                 "usage":{"prompt_tokens":11,"completion_tokens":5,"total_tokens":16,
+                          "prompt_cache_hit_tokens":8,"prompt_cache_miss_tokens":3,
+                          "prompt_tokens_details":{"cached_tokens":8}}}
+                """);
+
+        UnifiedChatResponse response = adapter().chat(request());
+
+        assertEquals(11, response.getUsage().getPrompt());
+        assertEquals(5, response.getUsage().getCompletion());
+        assertEquals(16, response.getUsage().getTotal());
+        JsonNode raw = JSON.readTree(response.getUsage().getVendorJson());
+        assertEquals(8, raw.get("prompt_cache_hit_tokens").asInt());
+        assertEquals(3, raw.get("prompt_cache_miss_tokens").asInt());
+        assertEquals(8, raw.get("prompt_tokens_details").get("cached_tokens").asInt());
+    }
+
+    /**
+     * 非流式没有缓存字段时，调用成功，原文里不应出现伪造的命中 0。
+     */
+    @Test
+    @DisplayName("非流式 usage 没有缓存字段时不报错，也不写成命中 0")
+    void chatUsageWithoutCacheFieldsDoesNotInventZero() throws Exception {
+        respond("""
+                {"choices":[{"index":0,"message":{"role":"assistant","content":"你好"},"finish_reason":"stop"}],
+                 "usage":{"prompt_tokens":11,"completion_tokens":5,"total_tokens":16}}
+                """);
+
+        UnifiedChatResponse response = adapter().chat(request());
+
+        assertEquals(11, response.getUsage().getPrompt());
+        JsonNode raw = JSON.readTree(response.getUsage().getVendorJson());
+        assertEquals(11, raw.get("prompt_tokens").asInt());
+        assertNull(raw.get("prompt_cache_hit_tokens"));
+        assertNull(raw.get("prompt_cache_miss_tokens"));
+        assertNull(raw.get("prompt_tokens_details"));
+    }
+
+    /**
      * 非流式工具调用：arguments 是完整字符串，finish_reason 应为 tool_calls。
      */
     @Test

@@ -62,29 +62,32 @@ final class AcpEventMapper {
             return frames;
         }
         ChatUsage usage = toUsage(event.getUsage(), start);
+        // 引擎 ChatUsage 装不下厂商字段名，脱敏原文走 metadata 交给计量层写追踪
+        String vendorJson = event.getUsage() == null ? null : event.getUsage().getVendorJson();
         switch (event.getType()) {
             case MESSAGE_DELTA -> {
                 if (hasText(event.getContent())) {
-                    frames.add(frame(List.of(TextBlock.builder().text(event.getContent()).build()), usage, null));
+                    frames.add(frame(List.of(TextBlock.builder().text(event.getContent()).build()),
+                            usage, vendorJson, null));
                 }
             }
             case THINKING_DELTA -> {
                 if (hasText(event.getContent())) {
                     frames.add(frame(List.of(ThinkingBlock.builder().thinking(event.getContent()).build()),
-                            usage, null));
+                            usage, vendorJson, null));
                 }
             }
             case TOOL_CALL_COMPLETED -> {
                 ToolUseBlock block = toToolUse(event.getToolCallDelta());
                 if (block != null) {
-                    frames.add(frame(List.of(block), usage, FINISH_TOOL_CALLS));
+                    frames.add(frame(List.of(block), usage, vendorJson, FINISH_TOOL_CALLS));
                 }
             }
-            case USAGE -> frames.add(frame(List.of(), usage, null));
+            case USAGE -> frames.add(frame(List.of(), usage, vendorJson, null));
             case ERROR -> throw upstreamError(event);
             case DONE -> {
                 // done 决定本轮结束原因；即便没有内容块也要发一帧，让引擎知道该轮已收尾
-                frames.add(frame(List.of(), usage, finishReasonOf(event.getFinishReason())));
+                frames.add(frame(List.of(), usage, vendorJson, finishReasonOf(event.getFinishReason())));
             }
             default -> {
                 // TOOL_CALL_DELTA 与未来扩展类型：不投递。碎片语义已由 completed 承担
@@ -156,16 +159,20 @@ final class AcpEventMapper {
      *
      * @param blocks       内容块，允许空列表
      * @param usage        用量，可空
+     * @param vendorJson   脱敏后的厂商 usage 原文，可空
      * @param finishReason 结束原因，可空（中间帧）
      * @return 引擎响应
      */
-    private ChatResponse frame(List<ContentBlock> blocks, ChatUsage usage, String finishReason) {
-        return ChatResponse.builder()
+    private ChatResponse frame(List<ContentBlock> blocks, ChatUsage usage, String vendorJson, String finishReason) {
+        var builder = ChatResponse.builder()
                 .id(UUID.randomUUID().toString())
                 .content(blocks)
                 .usage(usage)
-                .finishReason(finishReason)
-                .build();
+                .finishReason(finishReason);
+        if (vendorJson != null && !vendorJson.isBlank()) {
+            builder.metadata(Map.of(LlmUsageObserve.METADATA_KEY, vendorJson));
+        }
+        return builder.build();
     }
 
     /**

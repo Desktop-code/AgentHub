@@ -227,6 +227,34 @@ class AcpModelBridgeTest {
     }
 
     /**
+     * 入站：脱敏 usage 原文要挂到引擎帧 metadata，计量层才能写进追踪。
+     */
+    @Test
+    @DisplayName("入站把脱敏 usage 原文挂到引擎帧 metadata")
+    void mapsVendorUsageIntoMetadata() {
+        String vendor = "{\"prompt_tokens\":11,\"prompt_cache_hit_tokens\":8}";
+        Flux<UnifiedStreamEvent> events = Flux.just(
+                UnifiedStreamEvent.builder()
+                        .type(com.agenthub.runtime.model.acl.UnifiedStreamEventType.USAGE)
+                        .usage(UnifiedUsage.builder().prompt(11).completion(5).total(16).vendorJson(vendor).build())
+                        .build(),
+                UnifiedStreamEvent.done(UnifiedFinishReason.STOP, null));
+        AcpModelBridge bridge = new AcpModelBridge(new CapturingAdapter(events), "m", JSON);
+
+        List<ChatResponse> frames = bridge.stream(List.of(new UserMessage("hi")), null, null)
+                .collectList().block(Duration.ofSeconds(5));
+
+        assertNotNull(frames);
+        ChatResponse usageFrame = frames.stream()
+                .filter(f -> f.getMetadata() != null && f.getMetadata().containsKey(LlmUsageObserve.METADATA_KEY))
+                .findFirst()
+                .orElse(null);
+        assertNotNull(usageFrame, "带 vendorJson 的 usage 帧应写入 metadata");
+        assertEquals(vendor, usageFrame.getMetadata().get(LlmUsageObserve.METADATA_KEY));
+        assertEquals(11, usageFrame.getUsage().getInputTokens());
+    }
+
+    /**
      * 入站：error 事件必须让整条流失败，并包成引擎认识的 ModelException；文案不得被改写。
      */
     @Test

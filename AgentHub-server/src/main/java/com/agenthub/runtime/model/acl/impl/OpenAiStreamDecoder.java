@@ -323,6 +323,8 @@ final class OpenAiStreamDecoder implements VendorStreamDecoder {
                 .prompt(prompt)
                 .completion(completion)
                 .total(total)
+                // 计费仍只读三项；原文留给追踪观测缓存字段，脱敏失败则保持 null
+                .vendorJson(UsageSnapshots.sanitize(node, json))
                 .build();
     }
 
