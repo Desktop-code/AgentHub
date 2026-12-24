@@ -352,6 +352,133 @@ class PromptInjectionComposerTest {
     }
 
     /**
+     * 记忆与选项说明同时在场：memory_chars 只等于记忆正文，不含平台选项说明。
+     * 选项说明仍送给模型，位置仍在记忆之后、Skill 之前。
+     */
+    @Test
+    void memoryCharsExcludeChoiceNoteWhenBothPresent() {
+        String head = "HEAD";
+        String memory = "【用户偏好】\n- 常住城市：杭州";
+        String note = AnswerChannelNote.text() + "\n\n" + ChoiceNote.text();
+        PromptInjectionComposer.Outcome outcome = PromptInjectionComposer.compose(
+                head,
+                new PromptLayout(head.length(), List.of(), List.of()),
+                memory,
+                note,
+                List.of(new PromptInjectionComposer.SkillInput("写作", "写周报", "正文")),
+                List.of(),
+                new PromptInjectionComposer.Budgets(20000, 4000, 4000));
+        String prompt = outcome.prompt();
+        int memoryAt = prompt.indexOf("【用户偏好】");
+        int noteAt = prompt.indexOf(ChoiceNote.text());
+        int skillAt = prompt.indexOf("## Skill 写作");
+        assertTrue(memoryAt > 0, "记忆段必须在场");
+        assertTrue(noteAt > memoryAt, "选项说明仍紧跟记忆段");
+        assertTrue(skillAt > noteAt, "Skill 仍在选项说明之后");
+        assertTrue(prompt.contains(AnswerChannelNote.text()), "交付通道口径仍送给模型");
+        assertEquals(memory.length(), outcome.stats().getMemoryChars(),
+                "memory_chars 只统计记忆正文");
+        assertEquals(note.length(), outcome.stats().getChoiceNoteChars(),
+                "选项说明单独记账");
+        assertTrue(outcome.stats().breakdown().contains("记忆 " + memory.length() + "字"),
+                outcome.stats().breakdown());
+        assertFalse(outcome.stats().breakdown().contains("记忆 " + (memory.length() + note.length()) + "字"),
+                "面板记忆读数不得把选项说明加进去");
+    }
+
+    /**
+     * 本轮没有召回记忆、但叶子专家仍注入选项说明：记忆字数按没有记忆记，不能把平台说明显示成记忆。
+     */
+    @Test
+    void memoryCharsStayZeroWhenOnlyChoiceNotePresent() {
+        String head = "HEAD";
+        String note = AnswerChannelNote.text() + "\n\n" + ChoiceNote.text();
+        PromptInjectionComposer.Outcome outcome = PromptInjectionComposer.compose(
+                head,
+                new PromptLayout(head.length(), List.of(), List.of()),
+                null,
+                note,
+                List.of(),
+                List.of(),
+                new PromptInjectionComposer.Budgets(20000, 4000, 4000));
+        assertTrue(outcome.prompt().contains(ChoiceNote.text()), "选项说明仍送给模型");
+        assertTrue(outcome.prompt().contains(AnswerChannelNote.text()), "通道口径仍送给模型");
+        assertEquals(0, outcome.stats().getMemoryChars(), "没有召回记忆时 memory_chars 必须为 0");
+        assertEquals(note.length(), outcome.stats().getChoiceNoteChars());
+        assertTrue(outcome.stats().breakdown().contains("记忆 0字"), outcome.stats().breakdown());
+    }
+
+    /**
+     * 送给模型的系统提示：有无选项说明只影响是否插入该段，记忆 / Skill / 目录的相对顺序不变。
+     */
+    @Test
+    void choiceNoteDoesNotChangePromptOrderOrOtherSegments() {
+        String head = "HEAD";
+        String tail = "\n\nSOFT 段";
+        String memory = "【工作记忆】\n- 上次结论：用西湖区口径";
+        String note = AnswerChannelNote.text() + "\n\n" + ChoiceNote.text();
+        PromptLayout layout = new PromptLayout(head.length(), List.of(), List.of("SOFT 段"));
+        List<PromptInjectionComposer.SkillInput> skills =
+                List.of(new PromptInjectionComposer.SkillInput("写作", "写周报", "正文"));
+        List<PromptInjectionComposer.ToolInput> tools =
+                List.of(new PromptInjectionComposer.ToolInput("queryWeather", "查询城市天气", "{}", true));
+        PromptInjectionComposer.Budgets budgets = new PromptInjectionComposer.Budgets(20000, 4000, 4000);
+
+        PromptInjectionComposer.Outcome withoutNote = PromptInjectionComposer.compose(
+                head + tail, layout, memory, null, skills, tools, budgets);
+        PromptInjectionComposer.Outcome withNote = PromptInjectionComposer.compose(
+                head + tail, layout, memory, note, skills, tools, budgets);
+
+        String expected = withoutNote.prompt().replace(
+                "\n\n" + memory, "\n\n" + memory + "\n\n" + note);
+        assertEquals(expected, withNote.prompt(), "选项说明只插入记忆之后，其余正文与顺序不变");
+        assertEquals(withoutNote.stats().getMemoryChars(), withNote.stats().getMemoryChars());
+        assertEquals(withoutNote.stats().getProtectedChars(), withNote.stats().getProtectedChars());
+        assertEquals(withoutNote.stats().getSkillChars(), withNote.stats().getSkillChars());
+        assertEquals(withoutNote.stats().getToolCatalogChars(), withNote.stats().getToolCatalogChars());
+        assertEquals(withoutNote.stats().totalChars() + note.length(), withNote.stats().totalChars(),
+                "选项说明仍计入 prompt 合计，只是不再算进记忆");
+    }
+
+    /**
+     * 预算略超时：选项说明与记忆同属 MEMORY 档，同档倒序所以选项说明先让出，记忆可以留下。
+     * 读数跟最终留下的正文走：让出后的选项说明不再占字数，留下的记忆仍计入 memory_chars。
+     */
+    @Test
+    void choiceNoteStillYieldsOnMemoryTierBeforeSkills() {
+        String head = "HEAD";
+        String memory = "【用户偏好】\n- 常住城市：杭州";
+        String note = "【选项说明】" + "说".repeat(80);
+        PromptInjectionComposer.SkillInput forced =
+                new PromptInjectionComposer.SkillInput("强制", "脱敏", "强制正文", true);
+        PromptInjectionComposer.Outcome full = PromptInjectionComposer.compose(
+                head,
+                new PromptLayout(head.length(), List.of(), List.of()),
+                memory,
+                note,
+                List.of(forced),
+                List.of(),
+                new PromptInjectionComposer.Budgets(20000, 200, 100));
+        // 只超出选项说明这一段：同档倒序应先让出 choice-note，记忆仍在
+        int budget = full.prompt().length() - note.length();
+        PromptInjectionComposer.Outcome outcome = PromptInjectionComposer.compose(
+                head,
+                new PromptLayout(head.length(), List.of(), List.of()),
+                memory,
+                note,
+                List.of(forced),
+                List.of(),
+                new PromptInjectionComposer.Budgets(budget, 200, 100));
+        String prompt = outcome.prompt();
+        assertFalse(prompt.contains("【选项说明】"), "选项说明仍按 MEMORY 档、同档倒序先让出");
+        assertTrue(prompt.contains("常住城市：杭州"), "只让出选项说明就够时，记忆仍保留");
+        assertTrue(prompt.contains("用户触发了【强制】"), "强制 Skill 仍保到更后一档");
+        assertEquals(memory.length(), outcome.stats().getMemoryChars(),
+                "留下的记忆仍计入 memory_chars");
+        assertEquals(0, outcome.stats().getChoiceNoteChars(), "让出后的选项说明字数为 0");
+    }
+
+    /**
      * 无结构信息时按整段可裁处理（兼容老入口），但受保护长度上报为 0，便于排障识别未走正式链路。
      */
     @Test
