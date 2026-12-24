@@ -113,6 +113,11 @@ class MaDynamicAddTest {
                 candidatesWithSpare(), roster(), "做个井字棋", "上下文", 7L, 9L, deadline(), null, 5)
                 .orElseThrow();
 
+        ArgumentCaptor<String> payloads = ArgumentCaptor.forClass(String.class);
+        verify(react, times(1)).plan(any(), any(), payloads.capture(), any(), any());
+        // 第一次动态加人判定只用原来的完整输入，不带上一次输出
+        assertFalse(payloads.getValue().contains("上一次的计划"), payloads.getValue());
+        assertFalse(payloads.getValue().contains("上一次计划不合法"), payloads.getValue());
         assertEquals(List.of("qa2"), revision.addedKeys());
         assertEquals(List.of("impl", "qa2", "check"), revision.members().stream()
                 .map(MaPlanMember::key).toList());
@@ -184,10 +189,68 @@ class MaDynamicAddTest {
         ArgumentCaptor<String> payloads = ArgumentCaptor.forClass(String.class);
         verify(react, times(MaDynamicAddTexts.MAX_REVISIONS + 1))
                 .plan(any(), any(), payloads.capture(), any(), any());
-        assertTrue(payloads.getAllValues().get(1).contains("上一次计划不合法"),
-                payloads.getAllValues().get(1));
-        assertTrue(payloads.getAllValues().get(1).contains("不在本轮启用候选内"),
-                payloads.getAllValues().get(1));
+        String firstInvalid = payloads.getAllValues().get(0);
+        assertFalse(firstInvalid.contains("上一次的计划"), firstInvalid);
+        String rewrite = payloads.getAllValues().get(1);
+        assertTrue(rewrite.contains("上一次计划不合法"), rewrite);
+        assertTrue(rewrite.contains("上一次的计划"), rewrite);
+        assertTrue(rewrite.contains("\"ghost\""), rewrite);
+        assertTrue(rewrite.contains("不在本轮启用候选内"), rewrite);
+        assertTrue(rewrite.contains("在上一次计划的基础上修正"), rewrite);
+    }
+
+    /**
+     * 动态加人判定失败后的重写带上一次输出；第二次合法即收下，平台不改名单。
+     */
+    @Test
+    void rewriteCarriesPreviousDynamicAddOutput() {
+        stubModel();
+        String firstInvalid = "{\"members\":["
+                + "{\"key\":\"impl\",\"task\":\"实现游戏\",\"dependsOn\":[]},"
+                + "{\"key\":\"ghost\",\"task\":\"方案外的人\",\"dependsOn\":[\"impl\"]},"
+                + "{\"key\":\"check\",\"task\":\"验收交付\",\"dependsOn\":[\"impl\"]}"
+                + "]}";
+        when(react.plan(any(), any(), anyString(), any(), any()))
+                .thenReturn(firstInvalid)
+                .thenReturn(planInsertingQa2());
+        MaPauseSnapshot pause = pause(MaDynamicAddTexts.TRIGGER_GATE_EXHAUSTED, "缺少兼容性验证",
+                List.of(member("impl", "实现", "已交卷")));
+
+        MaDynamicAdd.Revision revision = add.attempt(pause, tracker(), spec(), runtime(), null,
+                candidatesWithSpare(), roster(), "做个井字棋", "上下文", 7L, 9L, deadline(), null, 5)
+                .orElseThrow();
+
+        assertEquals(List.of("qa2"), revision.addedKeys());
+        ArgumentCaptor<String> payloads = ArgumentCaptor.forClass(String.class);
+        verify(react, times(2)).plan(any(), any(), payloads.capture(), any(), any());
+        String rewrite = payloads.getAllValues().get(1);
+        assertTrue(rewrite.contains(firstInvalid), rewrite);
+        assertTrue(rewrite.contains("不在本轮启用候选内"), rewrite);
+    }
+
+    /**
+     * 动态加人上一次没有输出时，重写仍能进行，只带错误原因。
+     */
+    @Test
+    void rewriteWithoutPreviousOutputStillRetries() {
+        stubModel();
+        when(react.plan(any(), any(), anyString(), any(), any()))
+                .thenReturn("")
+                .thenReturn(planInsertingQa2());
+        MaPauseSnapshot pause = pause(MaDynamicAddTexts.TRIGGER_GATE_EXHAUSTED, "缺少兼容性验证",
+                List.of(member("impl", "实现", "已交卷")));
+
+        MaDynamicAdd.Revision revision = add.attempt(pause, tracker(), spec(), runtime(), null,
+                candidatesWithSpare(), roster(), "做个井字棋", "上下文", 7L, 9L, deadline(), null, 5)
+                .orElseThrow();
+
+        assertEquals(List.of("qa2"), revision.addedKeys());
+        ArgumentCaptor<String> payloads = ArgumentCaptor.forClass(String.class);
+        verify(react, times(2)).plan(any(), any(), payloads.capture(), any(), any());
+        String rewrite = payloads.getAllValues().get(1);
+        assertTrue(rewrite.contains("上一次计划不合法"), rewrite);
+        assertTrue(rewrite.contains("请整份重写"), rewrite);
+        assertFalse(rewrite.contains("上一次的计划"), rewrite);
     }
 
     /**

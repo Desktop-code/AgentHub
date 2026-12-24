@@ -31,8 +31,8 @@ import java.util.Set;
  *
  * <p>只在停等边界被调用：闸门回修到顶 / 主及时纠错到顶，且本轮计划里确实没有
  * 能继续推进的已启用候选。此时让方案主（平台协调身份）从**本方案已启用候选**里
- * 追加成员，平台只校验、不改名单；校验不过就把原因交回模型重写，重写到硬顶仍不合法
- * 则返回空，由调用方按现有路径停等。
+ * 追加成员，平台只校验、不改名单；校验不过就把上一次输出和原因一起交回模型，
+ * 让它在原稿上修正。重写到硬顶仍不合法则返回空，由调用方按现有路径停等。
  *
  * <p>硬边界（不靠提示词自觉）：
  * <ul>
@@ -197,6 +197,7 @@ public class MaDynamicAdd {
         MeterScope scope = MeterScope.console(spec.maId(), modelId, sessionId, userId);
         String payload = basePayload;
         List<String> lastErrors = List.of();
+        String lastRaw = "";
         for (int attempt = 0; attempt <= MaDynamicAddTexts.MAX_REVISIONS; attempt++) {
             StringBuilder thinking = new StringBuilder();
             String reply;
@@ -250,11 +251,11 @@ public class MaDynamicAdd {
                         MaDynamicAddTexts.noteLine(titles, nextVersion), thinking.toString(), outcome.plan()));
             }
             lastErrors = outcome.errors();
+            lastRaw = reply;
             log.warn("动态加人输出不合法 planId={} attempt={}/{} errors={}", tracker.planId(),
                     attempt + 1, MaDynamicAddTexts.MAX_REVISIONS + 1, lastErrors);
-            // 只把失败原因交回模型重写；平台不改名单、不补人、不重排
-            payload = basePayload + "\n\n【上一次计划不合法，请整份重写】\n- "
-                    + String.join("\n- ", lastErrors) + "\n只输出完整 JSON，不要解释。";
+            // 把最近一次输出和失败原因一起交回；平台不改名单、不补人、不重排
+            payload = SchemePlanRewriteTexts.rewritePayload(basePayload, lastRaw, lastErrors);
         }
         log.info("动态加人连续 {} 次不合法，按现有停等路径收口 planId={} errors={}",
                 MaDynamicAddTexts.MAX_REVISIONS + 1, tracker.planId(), lastErrors);

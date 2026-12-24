@@ -21,8 +21,9 @@ import java.util.Map;
  *
  * <p>每次开跑调用一次方案已配置的方案主模型：候选目录 + 协调规划 Skill + 会话事实
  * → 结构化计划 → 平台校验。方案已配置的检查成员若被漏掉，由校验器补进第一次计划，
- * 不再为此整份重写。其它校验失败只把原因交回模型重写，最多 {@value #MAX_REVISIONS}
- * 次；仍不合法则本轮明确失败，绝不退回 {@code SchemePlanRoster.compose} 的代码组名单。
+ * 不再为此整份重写。其它校验失败把上一次计划和错误原因一起交回模型，让它在原稿上修正，
+ * 最多 {@value #MAX_REVISIONS} 次；仍不合法则本轮明确失败，绝不退回
+ * {@code SchemePlanRoster.compose} 的代码组名单。
  *
  * <p>规划结果立即由调用方落计划卡并锁定；后续执行按这份计划机械交接，不再逐步调模型排人。
  */
@@ -128,10 +129,8 @@ public class SchemePlanCoordinator {
             lastErrors = result.errors();
             log.warn("方案主计划校验失败 maId={} attempt={}/{} errors={}",
                     spec.maId(), attempt + 1, MAX_REVISIONS + 1, lastErrors);
-            // 其它不合法原因仍只交回模型重写；已配置检查被漏掉时由校验器补进第一次计划，不再为此整份重写
-            payload = basePayload + "\n\n【上一次计划不合法，请整份重写】\n- "
-                    + String.join("\n- ", lastErrors)
-                    + "\n只输出完整 JSON，不要解释。";
+            // 其它不合法原因把最近一次计划和错误原因一起交回；已配置检查被漏掉时由校验器补进第一次计划，不再为此整份重写
+            payload = SchemePlanRewriteTexts.rewritePayload(basePayload, lastRaw, lastErrors);
         }
         throw new TrialFailure("方案主连续 " + (MAX_REVISIONS + 1) + " 次没有生成合法计划："
                 + String.join("；", lastErrors) + "；本轮已失败，未退回代码组名单");
