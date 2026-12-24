@@ -55,7 +55,8 @@ class TrialChunkWriterPlanFrameTest {
         JsonNode draft = memberOf(members, "draft");
         assertTrue(draft.path("barrier").asBoolean(false), "屏障标记要随帧出站");
         assertEquals("写活动宣传文案", draft.path("task").asText());
-        assertEquals(0, draft.path("dependsOn").size(), "无依赖成员不写 dependsOn");
+        assertTrue(draft.path("dependsOn").isArray(), "无依赖成员也要写出 dependsOn");
+        assertEquals(0, draft.path("dependsOn").size(), "无依赖成员保持空列表，不能补成别的依赖");
 
         // 后续成员必须带直接前置，否则开场会把所有人当根节点、线路拆不出来
         JsonNode design = memberOf(members, "game_design");

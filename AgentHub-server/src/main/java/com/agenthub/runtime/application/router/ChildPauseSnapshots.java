@@ -475,10 +475,14 @@ final class ChildPauseSnapshots {
         if (index > 0) {
             member.setPlanIndex(index);
         }
-        // 同一 route_key 在计划里的直接前置；空依赖成员保持空数组
+        /*
+         * 同一 route_key 在锁定计划里的直接前置必须原样写入快照，空依赖也写成空列表。
+         * 续跑会用这份成员表重建计划帧；漏写或把空依赖当成缺字段，重放帧就会丢掉 dependsOn。
+         */
         MaPlanMember planMember = roundPlan.plan().memberAt(index);
-        if (planMember != null && planMember.dependsOn() != null && !planMember.dependsOn().isEmpty()) {
-            member.setDependsOn(new ArrayList<>(planMember.dependsOn()));
+        if (planMember != null) {
+            List<String> deps = planMember.dependsOn() == null ? List.of() : planMember.dependsOn();
+            member.setDependsOn(new ArrayList<>(deps));
         }
     }
     /**
