@@ -168,6 +168,94 @@ class MaWaitStopReplyTest {
         assertEquals(MaReplyResumer.ReplyIntent.WAIT, resumer.replyIntent(session, state, "later", ""));
     }
 
+    /** 点选带 CONTENT 标记的选项：直接当内容已到，不再调用到达判定模型。 */
+    @Test
+    void markedContentOptionSkipsArrivalJudge() {
+        MaPauseSnapshot state = state();
+        state.setChoice(AgentChoice.of("用哪种语言实现？",
+                List.of(new AgentChoice.Option("ts", "TypeScript 实现", AgentChoice.Option.ARRIVAL_CONTENT),
+                        new AgentChoice.Option("py", "Python 实现", AgentChoice.Option.ARRIVAL_CONTENT))));
+
+        assertEquals(MaReplyResumer.ReplyIntent.ANSWER, resumer.replyIntent(session, state, "ts", ""));
+        verify(judge, never()).arrival(nullable(AgentDef.class), nullable(MaRunSpec.class), anyLong(),
+                anyLong(), nullable(String.class), anyList(), anyString());
+    }
+
+    /** 点选带 NEXT_MESSAGE 标记的选项：直接停等下一条，不再调用到达判定模型。 */
+    @Test
+    void markedNextMessageOptionSkipsArrivalJudge() {
+        MaPauseSnapshot state = state();
+        state.setChoice(AgentChoice.of("材料怎么给我？",
+                List.of(new AgentChoice.Option("later", "下一条再给", AgentChoice.Option.ARRIVAL_NEXT_MESSAGE),
+                        new AgentChoice.Option("now", "这次就带上", AgentChoice.Option.ARRIVAL_CONTENT))));
+
+        assertEquals(MaReplyResumer.ReplyIntent.WAIT, resumer.replyIntent(session, state, "later", ""));
+        verify(judge, never()).arrival(nullable(AgentDef.class), nullable(MaRunSpec.class), anyLong(),
+                anyLong(), nullable(String.class), anyList(), anyString());
+    }
+
+    /** 点选带 ROUND 标记的选项：直接按只选定交付方式继续，不再调用到达判定模型。 */
+    @Test
+    void markedRoundOptionSkipsArrivalJudge() {
+        MaPauseSnapshot state = state();
+        state.setChoice(AgentChoice.of("材料怎么给我？",
+                List.of(new AgentChoice.Option("later", "下一条再给", AgentChoice.Option.ARRIVAL_NEXT_MESSAGE),
+                        new AgentChoice.Option("channel", "选一种交付方式", AgentChoice.Option.ARRIVAL_ROUND))));
+
+        assertEquals(MaReplyResumer.ReplyIntent.ROUND, resumer.replyIntent(session, state, "channel", ""));
+        verify(judge, never()).arrival(nullable(AgentDef.class), nullable(MaRunSpec.class), anyLong(),
+                anyLong(), nullable(String.class), anyList(), anyString());
+    }
+
+    /**
+     * 判定只看结构化标记，不看选项文字。
+     *
+     * <p>文案写着「下一条再给」，标记却是 CONTENT：必须按标记继续，不能按字样停等。
+     */
+    @Test
+    void arrivalMarkWinsOverOptionLabelText() {
+        MaPauseSnapshot state = state();
+        state.setChoice(AgentChoice.of("材料怎么给我？",
+                List.of(new AgentChoice.Option("later", "下一条再给", AgentChoice.Option.ARRIVAL_CONTENT),
+                        new AgentChoice.Option("now", "这次就带上", AgentChoice.Option.ARRIVAL_NEXT_MESSAGE))));
+
+        assertEquals(MaReplyResumer.ReplyIntent.ANSWER, resumer.replyIntent(session, state, "later", ""));
+        verify(judge, never()).arrival(nullable(AgentDef.class), nullable(MaRunSpec.class), anyLong(),
+                anyLong(), nullable(String.class), anyList(), anyString());
+    }
+
+    /** 点选没有语义标记的选项：仍调用模型判定内容是否已到。 */
+    @Test
+    void unmarkedListedOptionStillCallsArrivalJudge() {
+        MaPauseSnapshot state = state();
+        state.setChoice(AgentChoice.of("用哪种语言实现？",
+                List.of(new AgentChoice.Option("ts", "TypeScript 实现"),
+                        new AgentChoice.Option("py", "Python 实现"))));
+        when(judge.arrival(nullable(AgentDef.class), nullable(MaRunSpec.class), anyLong(), anyLong(),
+                nullable(String.class), anyList(), anyString()))
+                .thenReturn(com.agenthub.runtime.application.router.MaWaitStopTexts.AnswerArrival.CONTENT);
+
+        assertEquals(MaReplyResumer.ReplyIntent.ANSWER, resumer.replyIntent(session, state, "ts", "TypeScript 实现"));
+        verify(judge).arrival(nullable(AgentDef.class), nullable(MaRunSpec.class), anyLong(),
+                anyLong(), nullable(String.class), anyList(), anyString());
+    }
+
+    /** 标记认不出时视为没有标记，仍调用模型判定。 */
+    @Test
+    void unknownArrivalMarkStillCallsArrivalJudge() {
+        MaPauseSnapshot state = state();
+        state.setChoice(AgentChoice.of("用哪种语言实现？",
+                List.of(new AgentChoice.Option("ts", "TypeScript 实现", "MAYBE"),
+                        new AgentChoice.Option("py", "Python 实现", "MAYBE"))));
+        when(judge.arrival(nullable(AgentDef.class), nullable(MaRunSpec.class), anyLong(), anyLong(),
+                nullable(String.class), anyList(), anyString()))
+                .thenReturn(com.agenthub.runtime.application.router.MaWaitStopTexts.AnswerArrival.CONTENT);
+
+        assertEquals(MaReplyResumer.ReplyIntent.ANSWER, resumer.replyIntent(session, state, "ts", ""));
+        verify(judge).arrival(nullable(AgentDef.class), nullable(MaRunSpec.class), anyLong(),
+                anyLong(), nullable(String.class), anyList(), anyString());
+    }
+
     /** 平台自建的重检选项不走内容到达判定，结构化回修仍按原逻辑继续。 */
     @Test
     void platformRetryStillAnswersWithoutContentJudge() {
@@ -211,6 +299,9 @@ class MaWaitStopReplyTest {
         // 整句都是停用句才结束本轮
         assertEquals(MaReplyResumer.ReplyIntent.STOP,
                 resumer.replyIntent(session, state, "", "不做了，停止吧"));
+        // 自己打字不走「内容是否已到」判定，即使卡上的选项带了标记
+        verify(judge, never()).arrival(nullable(AgentDef.class), nullable(MaRunSpec.class), anyLong(),
+                anyLong(), nullable(String.class), anyList(), anyString());
     }
 
     /** 规则吃不准才走模型；模型判停就结束，判继续 / 抛错都按答复继续。 */

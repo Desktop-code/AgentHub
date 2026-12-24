@@ -75,4 +75,20 @@ class MaWaitStopTextsTest {
         assertEquals(MaWaitStopTexts.AnswerArrival.ROUND,
                 MaWaitStopTexts.arrivalOf("{\"decision\":\"ROUND\"}"));
     }
+
+    /** 选项上的结构化标记只认三个契约值；空值和乱写都视为没有标记。 */
+    @Test
+    void markedArrivalOnlyAcceptsTheThreeContractTokens() {
+        assertEquals(MaWaitStopTexts.AnswerArrival.CONTENT,
+                MaWaitStopTexts.markedArrival("CONTENT").orElseThrow());
+        assertEquals(MaWaitStopTexts.AnswerArrival.NEXT_MESSAGE,
+                MaWaitStopTexts.markedArrival("next_message").orElseThrow());
+        assertEquals(MaWaitStopTexts.AnswerArrival.ROUND,
+                MaWaitStopTexts.markedArrival(" ROUND ").orElseThrow());
+        assertTrue(MaWaitStopTexts.markedArrival("").isEmpty());
+        assertTrue(MaWaitStopTexts.markedArrival(null).isEmpty());
+        assertTrue(MaWaitStopTexts.markedArrival("MAYBE").isEmpty());
+        assertTrue(MaWaitStopTexts.markedArrival("下一条再给").isEmpty(),
+                "不能把选项文案当成标记");
+    }
 }

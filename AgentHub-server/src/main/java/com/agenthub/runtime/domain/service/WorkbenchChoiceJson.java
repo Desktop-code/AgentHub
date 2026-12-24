@@ -16,7 +16,7 @@ import java.util.Optional;
  *
  * <p>形状（字段名即前后端契约，改名属协议变更）：
  * <pre>
- * {"question":"你希望用哪个技术栈？","options":[{"id":"vue3","label":"Vue3 + Vite + TS"}]}
+ * {"question":"你希望用哪个技术栈？","options":[{"id":"vue3","label":"Vue3 + Vite + TS","arrival":"CONTENT"}]}
  * </pre>
  *
  * <p>两条来源共用本类：工具 {@code agenthub_choice} 的参数、后端整理模型输出的 JSON。
@@ -125,7 +125,8 @@ public final class WorkbenchChoiceJson {
     /**
      * 解析一份结构化选项（工具参数 / 后端整理结果 / CHOICE 事件正文共用）。
      *
-     * <p>只认 {@code {"question":…,"options":[{"id":…,"label":…}]}}；可容忍前后包裹的
+     * <p>只认 {@code {"question":…,"options":[{"id":…,"label":…,"arrival":…}]}}；
+     * {@code arrival} 可缺省。可容忍前后包裹的
      * Markdown 围栏或说明文字（模型偶发不肯只吐 JSON），但 JSON 本体必须严格合法。
      *
      * @param raw JSON 原文，可空
@@ -173,6 +174,10 @@ public final class WorkbenchChoiceJson {
             Map<String, Object> one = new LinkedHashMap<>();
             one.put("id", option.id());
             one.put("label", option.label());
+            // 没有标记时不写这个键：旧前端与旧会话的 JSON 形状保持原样
+            if (option.hasArrivalMark()) {
+                one.put("arrival", option.arrival());
+            }
             options.add(one);
         }
         body.put("options", options);
@@ -250,7 +255,8 @@ public final class WorkbenchChoiceJson {
                 if (one == null || !one.isObject()) {
                     return reply.isEmpty() ? null : new AgentChoice(question, List.of(), reply, false);
                 }
-                options.add(new AgentChoice.Option(one.path("id").asText(""), one.path("label").asText("")));
+                options.add(new AgentChoice.Option(one.path("id").asText(""), one.path("label").asText(""),
+                        one.path("arrival").asText("")));
             }
             // 统一走 AgentChoice.of：边界（非空 / id 唯一 / 2~6 项）与工具、整理结果同口径
             AgentChoice base = AgentChoice.of(question, options);

@@ -2,11 +2,12 @@
 
 输出规则（逐条都必须满足）：
 - 只输出一个 JSON 对象，不要 Markdown 围栏、不要解释、不要多余文字；
-- 是：{"question":"一句话问题","options":[{"id":"短标识","label":"选项名"}]}
+- 是：{"question":"一句话问题","options":[{"id":"短标识","label":"选项名","arrival":"CONTENT"}]}
 - 否：{"question":"","options":[]}
 - options 只能是 2~6 项，少于 2 项视为「否」；
 - id 用简短英文或数字（如 vue3、react、a1），同一份内唯一；
 - label 只写选项名本身：不要序号、不要理由、不要括号补充，一句话内；
+- arrival 按该选项本身的含义填写，只允许 CONTENT / NEXT_MESSAGE / ROUND，不要按选项文字里有没有某些字来填；拿不准可以省略：CONTENT 表示点选本身就是回答或已给出材料，NEXT_MESSAGE 表示用户承诺下一条自己提供材料，ROUND 表示只选定交付方式或时机；
 - 不要把判断标准、注意事项、步骤、优缺点、示例当成选项；
 - 不要编造回答里不存在的候选。
 

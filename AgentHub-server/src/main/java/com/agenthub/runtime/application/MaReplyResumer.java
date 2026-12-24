@@ -489,6 +489,7 @@ public class MaReplyResumer {
      * <p>模型自己给出的选项还要多判一层：用户明确承诺下一条自己给材料时
      * （见 {@link ReplyIntent#WAIT}）不能把选项文案当成内容已经送到。
      * 只选定交付方式（见 {@link ReplyIntent#ROUND}）也不拼回问句重跑，也不停等用户贴正文。
+     * 选项带有结构化到达标记时，直接按该标记分流，不再调用「内容是否已到」的模型。
      * 平台自建的决策选项（停 / 重检 / 再补 / 补人 / 纠错）语义固定，仍按原逻辑继续。
      *
      * @param session  当前会话；模型兜底用
@@ -515,7 +516,13 @@ public class MaReplyResumer {
             if (isPlatformDecision(state, choice, option, reply)) {
                 return ReplyIntent.ANSWER;
             }
-            MaWaitStopTexts.AnswerArrival arrival = answerArrival(session, state, reply);
+            /*
+             * 点选的是哪一项服务端已经知道。选项生成时若带了结构化到达标记，
+             * 直接按标记分流，不必再出站问一次「内容是否已到」。
+             * 没有标记或标记认不出时，仍按原来的模型判定。
+             */
+            MaWaitStopTexts.AnswerArrival arrival = listedArrivalMark(choice, option, reply)
+                    .orElseGet(() -> answerArrival(session, state, reply));
             if (arrival == MaWaitStopTexts.AnswerArrival.ROUND) {
                 return ReplyIntent.ROUND;
             }
@@ -670,6 +677,50 @@ public class MaReplyResumer {
                 .filter(item -> PLATFORM_DECISION_OPTIONS.stream()
                         .anyMatch(one -> one.equalsIgnoreCase(item.id().trim())))
                 .anyMatch(item -> trim(item.label()).equals(reply));
+    }
+
+    /**
+     * 读被点选项上的结构化到达标记。
+     *
+     * <p>只看选项上的 {@code arrival} 字段，不看展示文案里有没有某些字。
+     * 按 id 命中；没有 id 时按原文等于某条 label 命中。找不到选项或没有合法标记时为空。
+     *
+     * @param choice 当前选项；可空
+     * @param option 点选 id；自填时为空
+     * @param reply  用户原文
+     * @return 三种结论之一；没有可用标记时为空
+     */
+    private static Optional<MaWaitStopTexts.AnswerArrival> listedArrivalMark(AgentChoice choice, String option,
+                                                                             String reply) {
+        return listedOption(choice, option, reply)
+                .map(AgentChoice.Option::arrival)
+                .flatMap(MaWaitStopTexts::markedArrival);
+    }
+
+    /**
+     * 找出这次点中的已列选项。
+     *
+     * @param choice 当前选项；可空
+     * @param option 点选 id；自填时为空
+     * @param reply  用户原文
+     * @return 命中的选项；没有时为空
+     */
+    private static Optional<AgentChoice.Option> listedOption(AgentChoice choice, String option, String reply) {
+        if (choice == null) {
+            return Optional.empty();
+        }
+        if (!option.isEmpty()) {
+            Optional<AgentChoice.Option> hit = choice.find(option);
+            if (hit.isPresent() && (reply.isEmpty() || trim(hit.get().label()).equals(reply))) {
+                return hit;
+            }
+        }
+        if (reply.isEmpty()) {
+            return Optional.empty();
+        }
+        return choice.options().stream()
+                .filter(item -> item != null && trim(item.label()).equals(reply))
+                .findFirst();
     }
 
     /**

@@ -81,6 +81,21 @@ class MaPauseJsonTest {
     }
 
     @Test
+    void choiceRoundTripKeepsArrivalMark() {
+        AgentChoice waiting = AgentChoice.of("材料怎么给我？", List.of(
+                new AgentChoice.Option("paste", "贴进正文", AgentChoice.Option.ARRIVAL_CONTENT),
+                new AgentChoice.Option("later", "下一条再给", AgentChoice.Option.ARRIVAL_NEXT_MESSAGE))).awaiting();
+        assertThat(waiting).isNotNull();
+
+        AgentChoice back = json.readChoice(json.writeChoice(waiting));
+
+        assertThat(back).isNotNull();
+        // 点选发生在停等读回之后：标记丢了就会重新出站判定
+        assertThat(back.options().get(0).arrival()).isEqualTo("CONTENT");
+        assertThat(back.options().get(1).arrival()).isEqualTo("NEXT_MESSAGE");
+    }
+
+    @Test
     void repliedChoiceRoundTripKeepsReplyAndDropsOptions() {
         AgentChoice replied = new AgentChoice("用哪个技术栈？", List.of(), "Java 单体", false);
         assertThat(replied.hasReply()).isTrue();

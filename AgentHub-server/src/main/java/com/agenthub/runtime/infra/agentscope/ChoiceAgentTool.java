@@ -106,7 +106,8 @@ public final class ChoiceAgentTool implements AgentTool {
     /** {@inheritDoc} */
     @Override
     public String getDescription() {
-        return "需要用户在若干方案中拍板时调用：提交一句话问题与 2~6 个选项（id + label）。"
+        return "需要用户在若干方案中拍板时调用：提交一句话问题与 2~6 个选项（id + label，并尽量带 arrival）。"
+                + "arrival 只允许 CONTENT / NEXT_MESSAGE / ROUND，表示点选后内容是否已到；"
                 + "调用后前端会把选项渲染成可点按钮，用户点击即继续执行；"
                 + "不要在正文里重复罗列同一组选项，也不要输出 JSON。";
     }
@@ -144,7 +145,7 @@ public final class ChoiceAgentTool implements AgentTool {
     /**
      * 收下一份选项。参数不合法时返回错误结果（模型可见，可自己修正），不写入采集槽。
      *
-     * @param param 引擎入参：question + options[{id,label}]
+     * @param param 引擎入参：question + options[{id,label,arrival?}]
      * @return 成功回执或错误说明
      */
     @Override
@@ -183,7 +184,8 @@ public final class ChoiceAgentTool implements AgentTool {
             if (!(item instanceof Map<?, ?> row)) {
                 return null;
             }
-            options.add(new AgentChoice.Option(asText(row.get("id")), asText(row.get("label"))));
+            options.add(new AgentChoice.Option(asText(row.get("id")), asText(row.get("label")),
+                    asText(row.get("arrival"))));
         }
         // 与后端整理、旧机器块共用同一套边界
         return AgentChoice.of(question, options);
@@ -210,6 +212,8 @@ public final class ChoiceAgentTool implements AgentTool {
         Map<String, Object> optionProperties = new LinkedHashMap<>();
         optionProperties.put("id", property("string", "同一份选项内唯一的短标识（如 vue3 / react / a1）"));
         optionProperties.put("label", property("string", "给用户看的选项文案，一句话，不要写理由"));
+        optionProperties.put("arrival", property("string",
+                "点选该选项后内容是否已到：CONTENT / NEXT_MESSAGE / ROUND；拿不准可以不填"));
         Map<String, Object> option = new LinkedHashMap<>();
         option.put("type", "object");
         option.put("properties", optionProperties);

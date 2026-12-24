@@ -55,6 +55,15 @@ class ChoicePromptTextTest {
     }
 
     @Test
+    void choiceNoteAsksForStructuredArrivalMark() {
+        String note = ChoiceNote.text();
+        assertTrue(note.contains("arrival"), "必须要求选项带结构化到达标记：" + note);
+        assertTrue(note.contains("CONTENT") && note.contains("NEXT_MESSAGE") && note.contains("ROUND"),
+                "必须给出三个契约值");
+        assertTrue(note.contains("不要按文案"), "必须禁止按选项文字填标记");
+    }
+
+    @Test
     void structurePromptAsksForTheSameShapeAndAllowsRefusal() {
         String prompt = ChoiceStructurePrompt.text();
         assertTrue(prompt.contains("\"question\""), "必须要求 question 字段");
@@ -63,5 +72,8 @@ class ChoicePromptTextTest {
         assertTrue(prompt.contains("2~6"), "必须给出选项数量边界");
         // 「不是请用户选择」时要有确定的否答形态，整理器据此判成「不出 chips」
         assertTrue(prompt.contains("\"options\":[]"), "必须允许空表作为「否」的回答");
+        assertTrue(prompt.contains("arrival"), "整理结果也要能带上到达标记");
+        assertTrue(prompt.contains("CONTENT") && prompt.contains("NEXT_MESSAGE") && prompt.contains("ROUND"),
+                "整理指令必须给出三个契约值");
     }
 }
