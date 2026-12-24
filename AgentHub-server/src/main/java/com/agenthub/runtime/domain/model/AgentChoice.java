@@ -13,7 +13,9 @@ import java.util.Optional;
  * </ol>
  * 收成后落成 {@link EventType#CHOICE} 事件，前端只渲染它，不再从正文猜列表。
  *
- * <p>字段名即前后端契约（question / options[{id,label}]），改名属协议变更。
+ * <p>字段名即前后端契约（question / options[{id,label,arrival?}]），改名属协议变更。
+ * {@code arrival} 是可选的结构化语义标记，只认 {@code CONTENT} / {@code NEXT_MESSAGE} /
+ * {@code ROUND}；缺省或认不出时视为没有标记。前端展示仍只读 id 与 label。
  * 历史会话里可能还有旧的 {@code agenthub-choice} 机器块，仍由
  * {@code WorkbenchChoiceJson.parse} 兼容读取，但新写入不再使用机器块。
  *
@@ -83,10 +85,67 @@ public record AgentChoice(String question, List<Option> options, String reply, b
     /**
      * 单个可点选项。
      *
-     * @param id    稳定短标识（同一块内唯一；用于续作时定位用户点了哪一个）
-     * @param label 展示文案（也是续作时写进 USER 事件的用户输入）
+     * @param id      稳定短标识（同一块内唯一；用于续作时定位用户点了哪一个）
+     * @param label   展示文案（也是续作时写进 USER 事件的用户输入）
+     * @param arrival 点选后「内容是否已到」的结构化标记；空串表示没有标记
      */
-    public record Option(String id, String label) {
+    public record Option(String id, String label, String arrival) {
+
+        /** 到达标记：这次选择本身就是材料或可执行决定 */
+        public static final String ARRIVAL_CONTENT = "CONTENT";
+        /** 到达标记：用户承诺自己在下一条消息里提供材料 */
+        public static final String ARRIVAL_NEXT_MESSAGE = "NEXT_MESSAGE";
+        /** 到达标记：只选定交付方式，材料不在这次选择里 */
+        public static final String ARRIVAL_ROUND = "ROUND";
+
+        /**
+         * 兼容构造：没有语义标记的选项（平台自建决策卡、旧会话、模型漏填）。
+         *
+         * @param id    稳定短标识
+         * @param label 展示文案
+         */
+        public Option(String id, String label) {
+            this(id, label, "");
+        }
+
+        /**
+         * 归一到达标记：只留下三个契约值，其余一律当成没有标记。
+         *
+         * <p>不能因为标记写错就把整份选项作废：chips 仍要能点，点选时再回落到模型判定。
+         */
+        public Option {
+            arrival = normalizeArrival(arrival);
+        }
+
+        /**
+         * @return true 表示这个选项带有可直接采用的到达标记
+         */
+        public boolean hasArrivalMark() {
+            return !arrival.isEmpty();
+        }
+    }
+
+    /**
+     * 把选项上的到达标记收成契约值。
+     *
+     * @param raw 原文；可空
+     * @return {@code CONTENT} / {@code NEXT_MESSAGE} / {@code ROUND}；认不出时为空串
+     */
+    public static String normalizeArrival(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return "";
+        }
+        String token = raw.trim();
+        if (Option.ARRIVAL_CONTENT.equalsIgnoreCase(token)) {
+            return Option.ARRIVAL_CONTENT;
+        }
+        if (Option.ARRIVAL_NEXT_MESSAGE.equalsIgnoreCase(token)) {
+            return Option.ARRIVAL_NEXT_MESSAGE;
+        }
+        if (Option.ARRIVAL_ROUND.equalsIgnoreCase(token)) {
+            return Option.ARRIVAL_ROUND;
+        }
+        return "";
     }
 
     /**
@@ -118,7 +177,8 @@ public record AgentChoice(String question, List<Option> options, String reply, b
             if (normalized.stream().anyMatch(item -> item.id().equalsIgnoreCase(id))) {
                 return null;
             }
-            normalized.add(new Option(id, label));
+            // 到达标记随选项一起留下：点选时才能按结构判定，而不是再看一遍文案
+            normalized.add(new Option(id, label, option.arrival()));
         }
         if (normalized.size() < MIN_OPTIONS || normalized.size() > MAX_OPTIONS) {
             return null;

@@ -75,6 +75,7 @@ class ChoiceAgentToolTest {
         assertEquals("建议用什么前端技术栈？", choice.question());
         assertEquals(2, choice.options().size());
         assertEquals("vue3", choice.options().get(0).id());
+        assertEquals("", choice.options().get(0).arrival(), "模型没填 arrival 时选项仍合法，只是没有标记");
         // 回执只引导一句话收尾，不回灌选项内容（避免正文复述）
         assertTrue(outputText(result).contains("一句话收尾"), outputText(result));
         assertFalse(outputText(result).contains("Vue3 + Vite"), "回执不应回灌选项，正文才不会重复罗列");
@@ -105,6 +106,33 @@ class ChoiceAgentToolTest {
         ToolResultBlock noInput = call(toolkit, null);
         assertEquals(ToolResultState.ERROR, noInput.getState(), "空入参应打回");
         assertNull(capture.choice());
+    }
+
+    @Test
+    void arrivalMarkIsKeptWhenTheToolProvidesIt() {
+        ChoiceCapture capture = new ChoiceCapture();
+        Toolkit toolkit = new Toolkit();
+        ChoiceAgentTool.install(toolkit, capture);
+
+        Map<String, Object> first = option("paste", "贴进正文");
+        first.put("arrival", "CONTENT");
+        Map<String, Object> second = option("later", "下一条再给");
+        second.put("arrival", "next_message");
+        ToolResultBlock result = call(toolkit, input("材料怎么给我？", List.of(first, second)));
+
+        assertEquals(ToolResultState.SUCCESS, result.getState());
+        assertEquals("CONTENT", capture.choice().options().get(0).arrival());
+        assertEquals("NEXT_MESSAGE", capture.choice().options().get(1).arrival());
+        @SuppressWarnings("unchecked")
+        Map<String, Object> properties = (Map<String, Object>) toolkit.getTool(ChoiceAgentTool.TOOL)
+                .getParameters().get("properties");
+        @SuppressWarnings("unchecked")
+        Map<String, Object> options = (Map<String, Object>) properties.get("options");
+        @SuppressWarnings("unchecked")
+        Map<String, Object> items = (Map<String, Object>) options.get("items");
+        @SuppressWarnings("unchecked")
+        Map<String, Object> optionProperties = (Map<String, Object>) items.get("properties");
+        assertTrue(optionProperties.containsKey("arrival"), "schema 必须允许 arrival，严格模式才收得下");
     }
 
     @Test

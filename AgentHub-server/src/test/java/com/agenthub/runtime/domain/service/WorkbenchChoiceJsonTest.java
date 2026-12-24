@@ -67,6 +67,29 @@ class WorkbenchChoiceJsonTest {
         assertFalse(json.contains("\n"), "事件正文应为紧凑 JSON：" + json);
         // 写出去的内容必须能被自己读回来，保证前后端与落库口径一致
         assertTrue(WorkbenchChoiceJson.parseJson(json).isPresent());
+        assertFalse(json.contains("arrival"), "没有标记时不应写出 arrival 键：" + json);
+    }
+
+    @Test
+    void roundTripKeepsArrivalMarkAndIgnoresUnknownOnes() {
+        String marked = "{\"question\":\"材料怎么给我？\","
+                + "\"options\":[{\"id\":\"paste\",\"label\":\"贴进正文\",\"arrival\":\"CONTENT\"},"
+                + "{\"id\":\"later\",\"label\":\"下一条再给\",\"arrival\":\"NEXT_MESSAGE\"}]}";
+        AgentChoice parsed = WorkbenchChoiceJson.parseJson(marked).orElseThrow();
+        assertEquals("CONTENT", parsed.options().get(0).arrival());
+        assertEquals("NEXT_MESSAGE", parsed.options().get(1).arrival());
+
+        String written = WorkbenchChoiceJson.write(parsed);
+        assertTrue(written.contains("\"arrival\":\"CONTENT\""), written);
+        assertEquals("NEXT_MESSAGE",
+                WorkbenchChoiceJson.parseJson(written).orElseThrow().options().get(1).arrival());
+
+        String unknown = "{\"question\":\"q\","
+                + "\"options\":[{\"id\":\"a\",\"label\":\"甲\",\"arrival\":\"MAYBE\"},"
+                + "{\"id\":\"b\",\"label\":\"乙\"}]}";
+        AgentChoice loose = WorkbenchChoiceJson.parseJson(unknown).orElseThrow();
+        assertEquals("", loose.options().get(0).arrival(), "认不出的标记应当成没有标记");
+        assertEquals("", loose.options().get(1).arrival());
     }
 
     @Test

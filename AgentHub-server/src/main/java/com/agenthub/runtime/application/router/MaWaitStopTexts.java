@@ -2,6 +2,7 @@ package com.agenthub.runtime.application.router;
 
 import java.util.List;
 import java.util.Locale;
+import java.util.Optional;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -198,6 +199,23 @@ public final class MaWaitStopTexts {
      */
     public static boolean awaitsNextMessage(String reply) {
         return arrivalOf(reply) == AnswerArrival.NEXT_MESSAGE;
+    }
+
+    /**
+     * 读选项上的结构化到达标记。
+     *
+     * <p>只认 {@code CONTENT} / {@code NEXT_MESSAGE} / {@code ROUND}。
+     * 空值或认不出时返回空，调用方应改走模型判定，不能把「没有标记」当成未判定去停等。
+     *
+     * @param mark 选项上的 arrival 字段；可空
+     * @return 三种结论之一；没有可用标记时为空
+     */
+    public static Optional<AnswerArrival> markedArrival(String mark) {
+        AnswerArrival arrival = arrivalToken(mark);
+        if (arrival == AnswerArrival.UNDECIDED) {
+            return Optional.empty();
+        }
+        return Optional.of(arrival);
     }
 
     /**

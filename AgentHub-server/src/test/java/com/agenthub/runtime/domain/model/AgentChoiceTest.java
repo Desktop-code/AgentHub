@@ -78,6 +78,27 @@ class AgentChoiceTest {
     }
 
     @Test
+    void keepsKnownArrivalMarkAndDropsUnknownOnes() {
+        AgentChoice marked = AgentChoice.of("q", List.of(
+                new AgentChoice.Option("a", "方案甲", "content"),
+                new AgentChoice.Option("b", "下一条再给", "NEXT_MESSAGE"),
+                new AgentChoice.Option("c", "选一种交付方式", "ROUND")));
+        assertNotNull(marked);
+        assertEquals("CONTENT", marked.options().get(0).arrival(), "大小写应归一成契约值");
+        assertEquals("NEXT_MESSAGE", marked.options().get(1).arrival());
+        assertEquals("ROUND", marked.options().get(2).arrival());
+        assertTrue(marked.options().get(0).hasArrivalMark());
+
+        AgentChoice unknown = AgentChoice.of("q", List.of(
+                new AgentChoice.Option("a", "方案甲", "MAYBE"),
+                new AgentChoice.Option("b", "方案乙")));
+        assertNotNull(unknown, "标记认不出不能把整份选项作废");
+        assertEquals("", unknown.options().get(0).arrival());
+        assertFalse(unknown.options().get(0).hasArrivalMark());
+        assertEquals("", unknown.options().get(1).arrival());
+    }
+
+    @Test
     void nullOptionsIsNormalizedToEmptyButNotUsable() {
         AgentChoice empty = new AgentChoice("q", null);
         assertNotNull(empty.options());
