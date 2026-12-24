@@ -1094,8 +1094,14 @@ public class RouterTrialExecutor {
             // 屏障标记按当前候选恢复：计划卡回放时开场交接仍要区分「一次只派一位」的询问 / 闸门
             boolean barrier = candidate != null && (SchemePlanRoster.isAskOnly(candidate)
                     || SchemePlanRoster.isGate(candidate) || candidate.delegatedTarget());
+            /*
+             * 续跑计划帧的成员依赖只认停等快照里已经锁定的那一份：
+             * 有前置就原样带回，没有依赖就保持空列表，不从展示文案或名单顺序反推。
+             */
             fullMembers.add(new MaPlanMember(member.getRouteKey(), member.getParticipantName(), role,
-                    member.getSubQuery(), member.getDependsOn(), barrier));
+                    member.getSubQuery(),
+                    member.getDependsOn() == null ? List.of() : member.getDependsOn(),
+                    barrier));
             rosterComplete &= addRosterIntent(roster, rosterKeys, member, byKey);
         }
         /*

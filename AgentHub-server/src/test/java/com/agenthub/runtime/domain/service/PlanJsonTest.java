@@ -141,6 +141,12 @@ class PlanJsonTest {
         assertTrue(parsedNew.maPlan().dependencyDispatch());
         assertTrue(parsedNew.maPlan().members().get(0).barrier(),
                 "屏障标记要随计划落库，回放才能把屏障与普通成员分开");
+        String newPayload = PlanJson.planPayload(
+                new PlanView("ma-8-0-root-13", PlanState.EXECUTING, List.of(), newPlan));
+        assertTrue(newPayload.contains("\"dependsOn\":[]"),
+                "无依赖成员也要写出空列表，不能省略字段：" + newPayload);
+        assertEquals(List.of(), parsedNew.maPlan().members().get(0).dependsOn(),
+                "无依赖成员回读仍是空列表，不能被补成别的依赖");
 
         MaRoundPlan oldPlan = new MaRoundPlan("ma-8-0-root-12", 1,
                 List.of(new MaPlanMember("draft", "文稿起草", MaPlanMember.ROLE_WORK)),

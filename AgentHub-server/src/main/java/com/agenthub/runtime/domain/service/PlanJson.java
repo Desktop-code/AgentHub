@@ -327,17 +327,20 @@ public final class PlanJson {
         if (member.barrier()) {
             one.put("barrier", true);
         }
-        if (member.dependsOn() != null && !member.dependsOn().isEmpty()) {
-            ArrayNode deps = JSON.createArrayNode();
+        /*
+         * 同一份已锁定计划的每一帧都要带上 dependsOn：有前置就写锁定名单，
+         * 本来没有依赖就写空列表。省略字段会被当成「这帧缺依赖」，
+         * 续跑 / 停等恢复重放时前端只能靠上一版成员去补。
+         */
+        ArrayNode deps = JSON.createArrayNode();
+        if (member.dependsOn() != null) {
             for (String dep : member.dependsOn()) {
                 if (dep != null && !dep.isBlank()) {
                     deps.add(dep.trim());
                 }
             }
-            if (!deps.isEmpty()) {
-                one.set("dependsOn", deps);
-            }
         }
+        one.set("dependsOn", deps);
         return one;
     }
 
