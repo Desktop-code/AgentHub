@@ -12,6 +12,7 @@ import org.mockito.ArgumentCaptor;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -29,7 +30,7 @@ import static org.mockito.Mockito.when;
 /**
  * 方案主本轮计划生成与有界改写的窄测。所属域：runtime（方案主规划）。
  *
- * <p>模型调用全部用桩：合法计划一次通过、漏掉已配置检查时第一次就补上、其它非法计划带原因重写、超过硬顶明确失败；
+ * <p>模型调用全部用桩：合法计划一次通过、漏掉已配置检查时第一次就补上、其它非法计划带上一次输出和原因重写、超过硬顶明确失败；
  * 任何失败分支都不得退回代码组名单 {@code SchemePlanRoster.compose}。
  */
 class SchemePlanCoordinatorTest {
@@ -61,7 +62,11 @@ class SchemePlanCoordinatorTest {
 
         assertEquals(List.of("impl", "check"), outcome.members().stream().map(MaPlanMember::key).toList());
         assertEquals("impl", outcome.gateTargets().get("check"));
-        verify(react, times(1)).plan(any(), anyString(), anyString(), any(), any());
+        ArgumentCaptor<String> payloads = ArgumentCaptor.forClass(String.class);
+        verify(react, times(1)).plan(any(), anyString(), payloads.capture(), any(), any());
+        // 第一次生成只用原来的完整输入，不带上一次输出
+        assertEquals("用户输入", payloads.getValue());
+        assertFalse(payloads.getValue().contains("上一次的计划"), payloads.getValue());
     }
 
     /**
@@ -84,15 +89,16 @@ class SchemePlanCoordinatorTest {
     }
 
     /**
-     * 第一版不合法时只把失败原因交回模型重写；第二版合法即收下。漏掉已配置检查不再走这条重写。
+     * 第一版不合法时把上一次计划和失败原因一起交回模型重写；第二版合法即收下。漏掉已配置检查不再走这条重写。
      */
     @Test
-    void retriesWithValidationErrorsOnly() {
+    void retriesWithPreviousPlanAndValidationErrors() {
         stubPrompts();
         when(skills.requireText()).thenReturn("协调规划正文");
         when(facts.collect(9L)).thenReturn(List.of("已答复询问：实现语言？ → HTML/CSS/JavaScript 单页"));
+        String firstInvalid = "{\"members\":[{\"key\":\"ghost\",\"task\":\"平台外任务\"}]}";
         when(react.plan(any(), anyString(), anyString(), any(), any()))
-                .thenReturn("{\"members\":[{\"key\":\"ghost\",\"task\":\"平台外任务\"}]}")
+                .thenReturn(firstInvalid)
                 .thenReturn("{\"members\":["
                         + "{\"key\":\"impl\",\"task\":\"实现游戏\"},"
                         + "{\"key\":\"check\",\"task\":\"验收交付\",\"dependsOn\":[\"impl\"]}]}");
@@ -104,11 +110,73 @@ class SchemePlanCoordinatorTest {
         assertEquals("impl", outcome.gateTargets().get("check"));
         ArgumentCaptor<String> payloads = ArgumentCaptor.forClass(String.class);
         verify(react, times(2)).plan(any(), anyString(), payloads.capture(), any(), any());
-        assertTrue(payloads.getAllValues().get(1).contains("上一次计划不合法"), payloads.getAllValues().get(1));
-        assertTrue(payloads.getAllValues().get(1).contains("不在本轮启用候选内"), payloads.getAllValues().get(1));
+        assertEquals("用户输入", payloads.getAllValues().get(0));
+        String rewrite = payloads.getAllValues().get(1);
+        assertTrue(rewrite.startsWith("用户输入"), rewrite);
+        assertTrue(rewrite.contains("上一次计划不合法"), rewrite);
+        assertTrue(rewrite.contains("上一次的计划"), rewrite);
+        assertTrue(rewrite.contains(firstInvalid), rewrite);
+        assertTrue(rewrite.contains("不在本轮启用候选内"), rewrite);
+        assertTrue(rewrite.contains("在上一次计划的基础上修正"), rewrite);
         // 事实进入规划输入，已选语言不再只埋在长对话里
         verify(prompts).userPayload(eq("做个井字棋"), eq("上下文"),
                 eq(List.of("已答复询问：实现语言？ → HTML/CSS/JavaScript 单页")));
+    }
+
+    /**
+     * 连续重写时带上最近一次输出，不把更早那一版再交回去。
+     */
+    @Test
+    void rewriteCarriesLatestPreviousOutput() {
+        stubPrompts();
+        when(skills.requireText()).thenReturn("协调规划正文");
+        when(facts.collect(9L)).thenReturn(List.of());
+        String firstInvalid = "{\"members\":[{\"key\":\"ghost\",\"task\":\"第一次平台外任务\"}]}";
+        String secondInvalid = "{\"members\":[{\"key\":\"ghost\",\"task\":\"第二次平台外任务\"}]}";
+        when(react.plan(any(), anyString(), anyString(), any(), any()))
+                .thenReturn(firstInvalid)
+                .thenReturn(secondInvalid)
+                .thenReturn("{\"members\":["
+                        + "{\"key\":\"impl\",\"task\":\"实现游戏\"},"
+                        + "{\"key\":\"check\",\"task\":\"验收交付\",\"dependsOn\":[\"impl\"]}]}");
+
+        SchemePlanCoordinator.PlanOutcome outcome = coordinator.plan(null, spec(), null, "做个井字棋",
+                "上下文", candidates(), 7L, 9L, null, 44L, null, 5);
+
+        assertEquals(List.of("impl", "check"), outcome.members().stream().map(MaPlanMember::key).toList());
+        ArgumentCaptor<String> payloads = ArgumentCaptor.forClass(String.class);
+        verify(react, times(3)).plan(any(), anyString(), payloads.capture(), any(), any());
+        String secondRewrite = payloads.getAllValues().get(2);
+        assertTrue(secondRewrite.contains(secondInvalid), secondRewrite);
+        assertFalse(secondRewrite.contains(firstInvalid), secondRewrite);
+        assertTrue(secondRewrite.contains("不在本轮启用候选内"), secondRewrite);
+    }
+
+    /**
+     * 上一次没有拿到输出时，重写仍能进行，只带错误原因。
+     */
+    @Test
+    void rewriteWithoutPreviousOutputStillRetries() {
+        stubPrompts();
+        when(skills.requireText()).thenReturn("协调规划正文");
+        when(facts.collect(9L)).thenReturn(List.of());
+        when(react.plan(any(), anyString(), anyString(), any(), any()))
+                .thenReturn("   ")
+                .thenReturn("{\"members\":["
+                        + "{\"key\":\"impl\",\"task\":\"实现游戏\"},"
+                        + "{\"key\":\"check\",\"task\":\"验收交付\",\"dependsOn\":[\"impl\"]}]}");
+
+        SchemePlanCoordinator.PlanOutcome outcome = coordinator.plan(null, spec(), null, "做个井字棋",
+                "上下文", candidates(), 7L, 9L, null, 44L, null, 5);
+
+        assertEquals(List.of("impl", "check"), outcome.members().stream().map(MaPlanMember::key).toList());
+        ArgumentCaptor<String> payloads = ArgumentCaptor.forClass(String.class);
+        verify(react, times(2)).plan(any(), anyString(), payloads.capture(), any(), any());
+        String rewrite = payloads.getAllValues().get(1);
+        assertTrue(rewrite.contains("上一次计划不合法"), rewrite);
+        assertTrue(rewrite.contains("请整份重写"), rewrite);
+        assertFalse(rewrite.contains("上一次的计划"), rewrite);
+        assertTrue(rewrite.contains("只输出完整 JSON"), rewrite);
     }
 
     /**
