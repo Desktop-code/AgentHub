@@ -18,7 +18,8 @@ import java.util.Map;
  *   <li>{@code prompt_chars} / {@code prompt_tokens_est}：全量合计，用于横向比较改前改后；</li>
  *   <li>{@code protected_chars} / {@code soft_chars}：保护区与可压区，回答「红线占多少」；</li>
  *   <li>{@code memory_chars} / {@code skill_chars} / {@code catalog_chars} / {@code schema_chars}
- *       / {@code user_chars}：回答「哪一段最贵」；</li>
+ *       / {@code user_chars}：回答「哪一段最贵」；{@code memory_chars} 只含真正的记忆段；</li>
+ *   <li>{@code choice_note_chars}：平台选项说明另记，不进面板「记忆」栏目；</li>
  *   <li>{@code forced_skill_clipped}：强制规则是否被硬上限截过，这类截断必须可见；</li>
  *   <li>{@code prompt_breakdown}：一行人话文本，前端「查看扩展信息」直接可读。</li>
  * </ul>
@@ -63,6 +64,8 @@ final class PromptInjectionAttrs {
         fields.put("protected_tokens_est", stats.getProtectedTokens());
         fields.put("soft_chars", stats.getSystemSoftChars());
         fields.put("memory_chars", stats.getMemoryChars());
+        // 选项说明另记，便于核对；面板栏目仍只展示 memory_chars，不把这段算进「记忆」
+        fields.put("choice_note_chars", stats.getChoiceNoteChars());
         fields.put("skill_chars", stats.getSkillChars());
         fields.put("catalog_chars", stats.getToolCatalogChars());
         fields.put("schema_chars", stats.getToolSchemaChars());

@@ -36,8 +36,13 @@ public class PromptInjectionStats {
     private int protectedChars;
     /** 可压区字符数（开放段 + L3 追加 + 历史业务段）＝ systemChars − protectedChars */
     private int systemSoftChars;
-    /** 记忆段（工作记忆 + 用户偏好）实际注入字符数；被预算让出时为 0 */
+    /** 记忆段（工作记忆 + 用户偏好）实际注入字符数；被预算让出时为 0。不含平台选项说明 */
     private int memoryChars;
+    /**
+     * 平台内置选项说明段（交付通道口径 + 选项块说明）实际注入字符数。
+     * 与记忆同档让出，但读数单独记，不进 {@link #memoryChars}。
+     */
+    private int choiceNoteChars;
     /** Skill 段合计字符数（强制 + 按需） */
     private int skillChars;
     /** 强制 Skill 块字符数（段头 + 场景 + 固定前缀 + 正文） */
@@ -68,6 +73,8 @@ public class PromptInjectionStats {
     private int protectedTokens;
     private int systemSoftTokens;
     private int memoryTokens;
+    /** 选项说明段估算 token；与 {@link #choiceNoteChars} 同口径 */
+    private int choiceNoteTokens;
     private int skillRequiredTokens;
     private int skillOptionalTokens;
     private int toolCatalogTokens;
@@ -117,17 +124,17 @@ public class PromptInjectionStats {
     }
 
     /**
-     * @return 各类字符合计（system + 记忆 + Skill + 目录 + schema + user），与窗口、工具回灌分开计
+     * @return 各类字符合计（system + 记忆 + 选项说明 + Skill + 目录 + schema + user），与窗口、工具回灌分开计
      */
     public int totalChars() {
-        return systemChars + memoryChars + skillChars + toolCatalogChars + toolSchemaChars + userChars;
+        return systemChars + memoryChars + choiceNoteChars + skillChars + toolCatalogChars + toolSchemaChars + userChars;
     }
 
     /**
      * @return 各类估算 token 合计，口径与 {@link #totalChars()} 一致
      */
     public int totalTokens() {
-        return protectedTokens + systemSoftTokens + memoryTokens
+        return protectedTokens + systemSoftTokens + memoryTokens + choiceNoteTokens
                 + skillRequiredTokens + skillOptionalTokens
                 + toolCatalogTokens + toolSchemaTokens + userTokens;
     }

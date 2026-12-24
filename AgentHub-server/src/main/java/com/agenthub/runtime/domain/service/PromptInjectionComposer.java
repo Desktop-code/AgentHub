@@ -155,6 +155,7 @@ public final class PromptInjectionComposer {
      *
      * <p>{@code platformNote} 固定排在记忆段之后、Skill 之前：它是平台能力说明，
      * 不属于某个 Agent 的业务提示词，预算紧张时与记忆段同档让出。
+     * 读数与裁剪分开：同档只决定让出顺序，{@code memory_chars} 不把这段算进记忆。
      *
      * @param system       组装正文（受保护 head 在前，可截断 tail 在后）
      * @param layout       结构描述；headChars 是裁剪下界，0 表示无结构信息
@@ -258,6 +259,7 @@ public final class PromptInjectionComposer {
         int head = 0;
         int tail = 0;
         int memory = 0;
+        int choiceNote = 0;
         int forced = 0;
         int optional = 0;
         int catalog = 0;
@@ -266,8 +268,17 @@ public final class PromptInjectionComposer {
             switch (section.tier()) {
                 case PROTECTED -> head += length;
                 case SOFT_TAIL -> tail += length;
-                // 记忆段进段时带了两个换行分隔符，统计只算正文
-                case MEMORY -> memory += Math.max(0, length - 2);
+                // 记忆与选项说明同属 MEMORY 让出档，读数必须按段标识拆开：
+                // 面板上的 memory_chars 只回答「本轮召回了多少记忆」，不能把平台锁定说明算进去。
+                // 进段时两段都带了两个换行分隔符，统计只算正文。
+                case MEMORY -> {
+                    int body = Math.max(0, length - 2);
+                    if ("choice-note".equals(section.id())) {
+                        choiceNote += body;
+                    } else if ("memory".equals(section.id())) {
+                        memory += body;
+                    }
+                }
                 case FORCED_SKILL -> forced += length;
                 case OPTIONAL_SKILL -> optional += length;
                 case CATALOG -> catalog += length;
@@ -281,6 +292,9 @@ public final class PromptInjectionComposer {
 
         stats.setMemoryChars(memory);
         stats.setMemoryTokens(TokenEstimator.estimateChars(memory));
+        // 选项说明单独记账：仍计入 prompt 合计，但不进 memory_chars，也不新增面板栏目
+        stats.setChoiceNoteChars(choiceNote);
+        stats.setChoiceNoteTokens(TokenEstimator.estimateChars(choiceNote));
 
         stats.setSkillsHardTriggered(hard.count());
         stats.setForcedSkillsClipped(hard.clipped());

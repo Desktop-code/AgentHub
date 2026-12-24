@@ -264,11 +264,26 @@ class TrialPromptFactoryToolStatusTest {
         assertTrue(channel >= 0, "叶子专家必须带交付通道口径");
         assertTrue(choice >= 0, "叶子专家必须带选项块说明");
         assertTrue(channel < choice, "通道口径必须排在选项规则之前");
+        // 本轮没有召回记忆：面板记忆字数不能把平台选项说明算进去
+        assertEquals(0, leaf.stats().getMemoryChars(), "没有召回记忆时 memory_chars 必须为 0");
+        String note = AnswerChannelNote.text() + "\n\n" + ChoiceNote.text();
+        assertEquals(note.length(), leaf.stats().getChoiceNoteChars(), "选项说明单独记账");
+
+        // 同时有记忆与选项说明时，记忆字数只等于记忆正文
+        String memory = "【用户偏好】\n- 常住城市：杭州";
+        TrialPromptFactory.Built leafWithMemory = factory.build(agent(), "给我一套技术栈方案", memory, true);
+        assertTrue(leafWithMemory.prompt().contains(memory), "记忆段仍送给模型");
+        assertTrue(leafWithMemory.prompt().indexOf(memory) < leafWithMemory.prompt().indexOf(AnswerChannelNote.text()),
+                "选项说明仍排在记忆之后");
+        assertEquals(memory.length(), leafWithMemory.stats().getMemoryChars(),
+                "memory_chars 只统计记忆正文");
+        assertEquals(note.length(), leafWithMemory.stats().getChoiceNoteChars());
 
         // 非工作台链路（不可拍板）不得注入任何一段平台锁定文案
         TrialPromptFactory.Built plain = factory.build(agent(), "给我一套技术栈方案");
         assertFalse(plain.prompt().contains(AnswerChannelNote.text()), "普通链路不注入通道口径");
         assertFalse(plain.prompt().contains(ChoiceNote.text()), "普通链路不注入选项说明");
+        assertEquals(0, plain.stats().getChoiceNoteChars());
     }
 
     private static AgentSkillBind skillBind(int status, Long skillId) {
