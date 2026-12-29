@@ -899,53 +899,12 @@ public final class RouterThenSequenceTopology {
         boolean awaitSummary = runtime != null && runtime.maModelSummaryOn();
         RoundPlanClosing.Document closing = RoundPlanClosing.emit(roundPlan, schemeName,
                 RoundPlanClosing.fromIntents(intents, outcomes), progress, !awaitSummary);
-        appendModelSummary(closing, parent, spec, runtime, userId, sessionId, deadlineNanos, progress);
+        RoundClosingModelSummary.append(answers, closing, parent, spec, runtime, userId, sessionId,
+                deadlineNanos, progress);
         TrialTurn quiet = new TrialTurn();
         quiet.setAssistantSuppressed(true);
         quiet.setAssistantText("");
         return new AggregateOutcome(quiet, List.of(), null, -1);
-    }
-
-    /**
-     * 平台汇总之后补一次模型综述（仅方案开关打开且本轮真的出了收口时）。
-     *
-     * <p>调用顺序固定：{@link RoundPlanClosing#emit} 先形成平台收口但不推页面，再请求综述。
-     * 成功时把综述与这次调用自己的思考挂回同一张 {@code ma-close-} 卡再推出去，
-     * 直播第一张收口就是「模型思考 → 综述正文 → 产物」。
-     * 模型缺失 / 超时 / 空回复 / 出站异常再把压着的平台拼接推出去，
-     * 不改变整轮已成功收口的结论，也不重跑成员或挡产物。
-     * 开关关着不会进这里，平台拼接已在 {@code emit} 时推过。
-     *
-     * @param closing       刚出的平台收口；空表示本轮不允许收口
-     * @param parent        编排根；方案链路可空
-     * @param spec          方案执行来源；可空
-     * @param runtime       运行配置（读模型综述开关）
-     * @param userId        平台用户
-     * @param sessionId     会话
-     * @param deadlineNanos 父墙钟
-     * @param progress      直播出口
-     */
-    private void appendModelSummary(RoundPlanClosing.Document closing, AgentDef parent, MaRunSpec spec,
-                                    AgentRuntimeConfig runtime, long userId, long sessionId,
-                                    long deadlineNanos, TrialProgress progress) {
-        if (closing == null || runtime == null || !runtime.maModelSummaryOn()) {
-            return;
-        }
-        boolean attached = false;
-        try {
-            Optional<AnswerAggregator.RoundSummary> summary =
-                    answers.summarizeRoundClosing(parent, spec, closing.bodyJson(), userId, sessionId, deadlineNanos);
-            if (summary.isPresent()) {
-                AnswerAggregator.RoundSummary result = summary.get();
-                attached = RoundPlanClosing.attachModelSummary(
-                        closing.planId(), result.text(), result.thinking(), progress);
-            }
-        } finally {
-            // 没挂上综述（失败、空回复、模型不可用，或调用中途抛出）：这时才推平台拼接
-            if (!attached) {
-                RoundPlanClosing.publishHeld(closing.planId(), progress);
-            }
-        }
     }
 
     /**

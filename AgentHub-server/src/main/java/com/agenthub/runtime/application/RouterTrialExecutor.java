@@ -35,6 +35,7 @@ import com.agenthub.runtime.application.router.MaPauseSignal;
 import com.agenthub.runtime.application.router.MaRoundOutcomeJournal;
 import com.agenthub.runtime.application.router.MaTargetRunner;
 import com.agenthub.runtime.application.router.NestedRoute;
+import com.agenthub.runtime.application.router.RoundClosingModelSummary;
 import com.agenthub.runtime.application.router.RoundPlanClosing;
 import com.agenthub.runtime.application.router.RouteSpan;
 import com.agenthub.runtime.application.router.RoutedIntent;
@@ -472,47 +473,10 @@ public class RouterTrialExecutor {
     }
 
     /**
-     * 串行方案续跑收口后的模型综述：与首跑同一套口径。
-     *
-     * <p>只有方案开关打开、且本轮真的出了平台收口时才请求一次。平台收口先压住不推页面，
-     * 综述成功后再把思考与正文挂回 {@code ma-close-} 同一张卡推出去，
-     * 顺序为「模型思考 → 综述正文 → 产物」。
-     * 失败 / 超时 / 空回复 / 模型不可用再推平台拼接，产物仍在，不影响续跑已经成功收口的结论。
-     *
-     * @param closing       刚出的平台收口；空表示本轮不允许收口
-     * @param parent        编排根；方案链路可空
-     * @param spec          方案执行来源；可空
-     * @param runtime       运行配置（读模型综述开关）
-     * @param userId        平台用户
-     * @param sessionId     会话
-     * @param deadlineNanos 父墙钟
-     * @param progress      直播出口
-     */
-    private void appendRoundSummary(RoundPlanClosing.Document closing, AgentDef parent, MaRunSpec spec,
-                                    AgentRuntimeConfig runtime, long userId, long sessionId,
-                                    long deadlineNanos, TrialProgress progress) {
-        if (closing == null || runtime == null || !runtime.maModelSummaryOn()) {
-            return;
-        }
-        boolean attached = false;
-        try {
-            Optional<AnswerAggregator.RoundSummary> summary =
-                    answers.summarizeRoundClosing(parent, spec, closing.bodyJson(), userId, sessionId, deadlineNanos);
-            if (summary.isPresent()) {
-                AnswerAggregator.RoundSummary result = summary.get();
-                attached = RoundPlanClosing.attachModelSummary(
-                        closing.planId(), result.text(), result.thinking(), progress);
-            }
-        } finally {
-            // 没挂上综述就放行压着的平台拼接，避免这一轮收口卡一直不出现
-            if (!attached) {
-                RoundPlanClosing.publishHeld(closing.planId(), progress);
-            }
-        }
-    }
-
-    /**
      * 串行方案停等后的续跑：从已落库计划的当前步继续，不判路由、不重写入口。
+     *
+     * <p>执行顺序固定为 {@link #restoreResumeSnapshot} → {@link #dispatchResume} → {@link #closeResume}，
+     * 与拆开前同一条路径：先恢复状态，再继续派工并处理回修，最后收口并挂综述。
      *
      * <p>为什么单开一个入口而不是复用 {@link #execute}：续跑的输入不是「用户新问题」，
      * 而是「子问 + 已写结论 + 用户的回复」；再走一遍判路由会把这句话当新问题分给别人，
@@ -558,331 +522,14 @@ public class RouterTrialExecutor {
         SchemeRoundPlanTracker roundPlan = null;
         try {
             RouterClock.assertBefore(deadlineNanos);
-            // 候选按当前配置重新装载：停等期间被停用的成员不应继续跑，也不静默换成别人
-            Candidates loaded = candidateLoader.load(rootId(parent), runtime, spec);
-            Map<String, Candidate> byKey = new LinkedHashMap<>();
-            for (Candidate candidate : loaded.usable()) {
-                String key = routeKeyOf(candidate);
-                if (!key.isEmpty()) {
-                    byKey.putIfAbsent(key, candidate);
-                }
-            }
-            MaPauseMember paused = state.getPausedMember();
-            RoutedIntent pausedIntent = resumeIntent(paused, byKey);
-            /*
-             * 交接判定：只有「只负责询问」的成员在答复后才交给计划下一位，询问者只算
-             * 「已答复并收口」，不再重跑。普通成员中途提问仍回落到「同一位接着干」，
-             * 保持原生多步确认语义；旧停等 / 单步计划的 remaining 为空时同理。
-             */
-            boolean handOffToNext = pausedIntent != null
-                    && SchemePlanRoster.isAskOnly(pausedIntent.candidate())
-                    && state.getRemaining() != null && !state.getRemaining().isEmpty();
-            List<RoutedIntent> intents = new ArrayList<>();
-            if (!handOffToNext) {
-                if (pausedIntent == null) {
-                    String waitingName = paused == null || paused.getParticipantName() == null
-                            ? "" : paused.getParticipantName();
-                    throw new TrialFailure("等待中的专家「" + waitingName
-                            + "」已停用或被移出方案，无法继续这条运行；请重新提问或调整方案候选");
-                }
-                intents.add(pausedIntent);
-            }
-            for (MaPauseMember member : state.getRemaining()) {
-                RoutedIntent intent = resumeIntent(member, byKey);
-                if (intent == null) {
-                    // 已停用的剩余成员不冒充跑过：只记日志，由调用方在时间线留一句跳过说明
-                    log.info("方案续跑跳过已停用成员 sessionId={} routeKey={}", sessionId, member.getRouteKey());
-                    continue;
-                }
-                intents.add(intent);
-            }
-            // 询问者已答复但计划里剩余成员全被停用：没有可交接的人，明确失败而不是越界
-            if (handOffToNext && intents.isEmpty()) {
-                throw new TrialFailure("后续专家均已停用或被移出方案，无法继续这条运行；请重新提问或调整方案候选");
-            }
-            // 已完成成员照旧作为前置摘要；被回复的那位自己的旧答放进 override，不重复占摘要名额
-            List<FixedSequenceContext.PriorStep> prior = new ArrayList<>();
-            for (MaPauseMember member : state.getDone()) {
-                prior.add(new FixedSequenceContext.PriorStep(member.getParticipantName(),
-                        member.getAnswer(), member.isFailed(), filesOf(member.getTurn())));
-            }
-            if (handOffToNext) {
-                // 交接给下一位时，询问者的成文结论必须进摘要：下一位要知道前面已经问清了什么
-                prior.add(new FixedSequenceContext.PriorStep(handOffLabel(paused),
-                        state.getPausedAnswer(), false,
-                        paused == null ? List.of() : filesOf(paused.getTurn())));
-            }
-            String firstModelText = handOffToNext
-                    ? resumeHandoffText(state, prior, intents.get(0), reply)
-                    : resumeModelText(state, prior, reply);
-            /*
-             * 同一条串行链继续：scope 带上已写键，后续若再次询问，停等补写不会把已写过的人重写一遍。
-             * 这里不重新读 LeafChoiceHolder：续跑本身就是「等待中的运行继续」，选项能力沿用原轮口径。
-             */
-            /*
-             * 本轮计划续跑：只认停等快照里已有的 planId，旧停等（无计划卡）不补造。
-             * 已完成成员（含已答复的询问者）进计划卡补全，STEP 接着往下编号；同一 planId 原位更新。
-             */
-            roundPlan = resumeRoundPlan(state, handOffToNext ? paused : null, progress, byKey);
-            if (roundPlan != null) {
-                MaRoundPlanScope.bind(roundPlan);
-                // 回修计数随快照恢复：同一闸门沿用已用掉的打回次数，续跑后不会重新获得自动补课名额
-                roundPlan.restoreReworkCounts(state.getGateReworks() == null
-                        ? java.util.Map.of() : state.getGateReworks());
-                // 缺结论重试次数同样恢复：到顶后不能再只靠「重新检查」空转
-                roundPlan.restoreMissingVerdictCounts(state.getGateMissingRetries() == null
-                        ? java.util.Map.of() : state.getGateMissingRetries());
-                /*
-                 * 主及时纠错：开关与交回次数都按停等时锁定的那一份恢复。
-                 * 不读当前方案配置——停等期间改开关不能让同一轮中途漂移。
-                 */
-                roundPlan.mainCorrection(state.isMaMainCorrection());
-                roundPlan.restoreMainCorrectionCounts(state.getMainReworks() == null
-                        ? java.util.Map.of() : state.getMainReworks());
-                /*
-                 * 动态加人开关按当前方案配置恢复：等待行不存这个开关（触发标记也不落），
-                 * 续跑必须重新锁定一次，否则续跑里到顶时 maDynamicAddOn() 恒为 false，
-                 * 补人只会发生在首跑拓扑。
-                 */
-                roundPlan.dynamicAdd(runtime.maDynamicAddOn());
-                // 询问者不再重跑：原位把它的 STEP 收成完成，计划卡才不会一直停在第 N 步 RUNNING
-                if (handOffToNext) {
-                    roundPlan.closeAnsweredStep(paused == null ? null : paused.getRouteKey(), "已答复");
-                }
-            }
-            MaPauseScope resumeScope = handOffToNext
-                    ? MaPauseScope.resumeWithAnswered(state, paused)
-                    : MaPauseScope.resume(state);
-            /*
-             * 闸门策略池 = 已完成成员 + 待跑成员；声明与 roundPlan 共用快照锁定的那一份，
-             * 禁止再从当前候选重算（已完成成员停用不能把全部门禁清成空表）。
-             */
-            List<RoutedIntent> gatePool = new ArrayList<>();
-            for (MaPauseMember member : state.getDone()) {
-                RoutedIntent doneIntent = resumeIntent(member, byKey);
-                if (doneIntent != null) {
-                    gatePool.add(doneIntent);
-                }
-            }
-            gatePool.addAll(intents);
-            List<MaPlanGate> lockedGates = roundPlan == null ? List.of() : roundPlan.gates();
-            // 与 roundPlan 共用锁定声明；交回目标缺失时由打回路径明确失败，不在入口抢先误伤「已完成交付者被停用但仍能继续」的续跑
-            GateReworkPolicy gatePolicy = roundPlan == null
-                    ? null
-                    : GateReworkPolicy.ofLocked(lockedGates, gatePool);
-            /*
-             * 缺结论停等后用户选了「让检查重新检查」：本次重检是同一成员的新访次。
-             * 替换成一条新的机械路由行，前端才会另起一张检查卡，而不是把新结论追加到
-             * 上一张「没有给出可执行结论」的停等卡里；上一轮的停等与用户选择保留在旧卡。
-             */
-            if (!handOffToNext && paused != null && pausedIntent != null
-                    && MaPauseMember.STEP_CHECK_RETRY.equals(paused.getStepKind())
-                    && !intents.isEmpty()) {
-                intents.set(0, new RoutedIntent(pausedIntent.candidate(), pausedIntent.subQuery(),
-                        pausedIntent.reason(), GateReworkTexts.retryCheckLine(paused.getParticipantName()),
-                        pausedIntent.continuesPrevious()));
-                log.info("检查重新检查按新访次续跑 sessionId={} key={}", sessionId, paused.getRouteKey());
-            }
-            /*
-             * 步骤元数据与 intents 同序：非交接时第一位是 paused（可能是补课/复检/主纠错），
-             * 其后是 remaining；交接给下一位时 intents 全来自 remaining。
-             * resumePassFirst=true：仅用户答复后的续跑第一步可到顶放行一次，新计划第一位不会误放。
-             */
-            List<MaPauseMember> stepSources = resumeStepSources(handOffToNext, paused, state.getRemaining(),
-                    intents.size());
-            /*
-             * 动态加人已确认：全链路只有这里真正改名单。续跑按模型给出的新计划顺序走，
-             * 已经交卷的步骤不重跑。闸门触发时，排在新人后面的检查会再跑；
-             * 主纠错触发时，刚被交回的那位已经跑过，不再重派，上一版产物带进前置摘要。
-             * 未确认（用户在确认卡上选了「不补」）在上层就已经交回到顶询问，走不到这里。
-             */
-            Optional<RouterThenSequenceTopology.ConfirmedAdd> confirmed = roundPlan == null
-                    ? Optional.empty()
-                    : routerThenSequenceTopology.applyConfirmedAdd(state, roundPlan, loaded.usable(),
-                    state.getUserText());
-            List<ChildOutcome> outcomes;
-            boolean resumePassFirst = true;
-            if (confirmed.isPresent()) {
-                RouterThenSequenceTopology.ConfirmedAdd add = confirmed.get();
-                Set<String> finished = new LinkedHashSet<>();
-                for (MaPauseMember doneMember : state.getDone() == null ? List.<MaPauseMember>of() : state.getDone()) {
-                    if (doneMember != null && doneMember.getRouteKey() != null && !doneMember.getRouteKey().isBlank()) {
-                        finished.add(doneMember.getRouteKey().trim());
-                    }
-                }
-                if (!add.gateTrigger()) {
-                    // 主纠错：刚被交回的那位已经交过卷，由新计划里还没跑的人接上
-                    if (paused != null && paused.getRouteKey() != null && !paused.getRouteKey().isBlank()) {
-                        finished.add(paused.getRouteKey().trim());
-                    }
-                    String replacedAnswer = state.getPausedAnswer();
-                    MaPauseMember replaced = state.getPausedMember();
-                    if (replaced != null && replacedAnswer != null && !replacedAnswer.isBlank()) {
-                        prior.add(new FixedSequenceContext.PriorStep(replaced.getParticipantName(),
-                                replacedAnswer, replaced.isFailed(), filesOf(replaced.getTurn())));
-                    }
-                }
-                Map<String, RoutedIntent> intentByKey = new LinkedHashMap<>();
-                for (RoutedIntent intent : gatePool) {
-                    String key = intentKeyOf(intent);
-                    if (!key.isEmpty()) {
-                        intentByKey.putIfAbsent(key, intent);
-                    }
-                }
-                for (RoutedIntent addedIntent : add.addedIntents()) {
-                    String key = intentKeyOf(addedIntent);
-                    if (!key.isEmpty()) {
-                        intentByKey.put(key, addedIntent);
-                        gatePool.add(addedIntent);
-                    }
-                }
-                List<RoutedIntent> nextIntents = new ArrayList<>();
-                List<MaPauseMember> nextSources = new ArrayList<>();
-                List<MaPlanMember> pendingMembers = RouterThenSequenceTopology.pendingAfterAdd(
-                        roundPlan.plan().members(), finished);
-                // 新计划里的序号按整份名单算：普通上场句与开场规划条上的 1、2、3 同源
-                List<MaPlanMember> planMembers = roundPlan.plan().members();
-                for (MaPlanMember member : pendingMembers) {
-                    RoutedIntent intent = intentByKey.get(member.key().trim().toLowerCase(java.util.Locale.ROOT));
-                    if (intent == null) {
-                        throw new TrialFailure("补人后的计划成员「" + member.key()
-                                + "」已停用或被移出方案，无法继续这条运行");
-                    }
-                    String task = member.task() == null ? "" : member.task().trim();
-                    /*
-                     * 这些步骤在新计划里都是普通上台：路由文案按新计划的派工口径重新生成，
-                     * 不能沿用停等快照里那条意图的路由句——它可能是补课 / 复检的机械句
-                     * （「修复完成，交给 X 复检」），前端按机械词认访次，普通上场会被读成又一次复检。
-                     * 真正的复检仍由执行侧在回修时单独给出那句文案，不受这里影响。
-                     */
-                    String routeLine = RouterTexts.serialRouteLine("本轮计划 ", intent.candidate(),
-                            planPositionOf(planMembers, member), planMembers.size());
-                    nextIntents.add(new RoutedIntent(intent.candidate(),
-                            task.isEmpty() ? intent.subQuery() : task, intent.reason(), routeLine,
-                            intent.continuesPrevious()));
-                    // 按新计划的普通步上场：不沿用停等前的补课 / 复检步骤类型
-                    nextSources.add(null);
-                }
-                if (nextIntents.isEmpty()) {
-                    throw new TrialFailure("补人后的计划里没有还要执行的步骤");
-                }
-                gatePolicy = GateReworkPolicy.ofLocked(roundPlan.gates(), gatePool);
-                resumeScope = resumeScope.withPlanVersion(add.version());
-                // 第一位已是新计划里还没跑的人：不能再套用「刚被询问那位」的覆盖输入，也不再放行到顶
-                firstModelText = null;
-                resumePassFirst = false;
-                intents = List.copyOf(nextIntents);
-                /*
-                 * 步骤来源按设计就是 null（按普通步上场），不能用 List.copyOf 拷贝——
-                 * 那会因 null 元素直接抛 NPE。这里保留 null，交给 ChildRunner.buildResumeQueue。
-                 */
-                stepSources = new ArrayList<>(nextSources);
-            }
-            /*
-             * 续跑旁路：本链每跑完一位就抄一份结果（深度锁定在进入本链时的层）。
-             * 中途抛错时由续跑入口取走补写事件，不再出现「后半段只在直播里出现过、库里一行没有」。
-             */
-            MaRoundOutcomeJournal.begin(MaNestedContext.depth());
-            /*
-             * 续跑与首跑同一套补人：再次抛闸门回修到顶 / 主及时纠错到顶时，先出补人确认卡再停等，
-             * 不把到顶询问直接交给用户。触发标记只从本次抛出的停等异常取（它不落等待行）。
-             */
-            boolean roundDeliveryInput = false;
-            boolean skipRun = false;
-            try {
-                /*
-                 * 只选定交付方式：不把问句和选项拼回去。询问型成员仍走上面的交接，这里不改。
-                 * 已确认补人的续跑有自己的名单，也不在这里改派工。
-                 */
-                if (state.isUseRoundDelivery() && !handOffToNext && confirmed.isEmpty()) {
-                    DeliveryFollowUp.ResumePlan follow = DeliveryFollowUp.plan(
-                            state, gatePolicy, roundPlan, byKey, intents, stepSources);
-                    switch (follow.kind()) {
-                        case REWORK -> {
-                            if (roundPlan == null) {
-                                throw new TrialFailure("检查不通过，但本轮没有可回修的计划");
-                            }
-                            SchemeRoundPlanTracker.ReworkTicket ticket = roundPlan.beginRework(follow.gateKey());
-                            if (ticket == null) {
-                                throw new TrialFailure(follow.note().isBlank()
-                                        ? "检查不通过，但计划里没有可交回的交付者" : follow.note());
-                            }
-                            intents = new ArrayList<>(follow.intents());
-                            stepSources = new ArrayList<>(follow.sources());
-                            firstModelText = null;
-                            resumePassFirst = false;
-                            log.info("只选定交付方式后交回修复 sessionId={} gate={} round={}",
-                                    sessionId, follow.gateKey(), ticket.round());
-                        }
-                        case CONTINUE -> {
-                            firstModelText = follow.modelText();
-                            roundDeliveryInput = true;
-                            log.info("只选定交付方式后按本轮交付继续检查 sessionId={} gate={}",
-                                    sessionId, follow.gateKey());
-                        }
-                        case SKIP_GATE -> {
-                            intents = new ArrayList<>(follow.intents());
-                            stepSources = new ArrayList<>(follow.sources());
-                            firstModelText = null;
-                            resumePassFirst = false;
-                            log.info("只选定交付方式时检查已通过，不再重跑 sessionId={}", sessionId);
-                        }
-                        case FINISH -> skipRun = true;
-                        case PAUSE, CONCLUDE -> {
-                            DeliveryFollowUp.applyGatePause(state, follow);
-                            throw new MaPauseSignal(state);
-                        }
-                        case ERROR -> throw new TrialFailure(follow.note().isBlank()
-                                ? "检查不通过，但无法交回" : follow.note());
-                        default -> {
-                        }
-                    }
-                }
-                outcomes = skipRun ? List.of() : children.runFixedSequence(parent, state.getModelUser(),
-                        state.getUserText(), userId, sessionId, deadlineNanos, progress, trace,
-                        ChildRunner.childAgentParent(trace, route.id()), intents, runtime,
-                        resumeScope, prior, firstModelText, true, gatePolicy, spec,
-                        stepSources, resumePassFirst, roundDeliveryInput);
-            } catch (MaPauseSignal pause) {
-                if (roundPlan != null) {
-                    // 提议成立时这里不返回：确认卡已推出去并按停等上抛，由外层停等落库
-                    routerThenSequenceTopology.attemptDynamicAddOnResume(pause, roundPlan,
-                            loaded.usable(), spec, runtime, parent, gatePool, state.getUserText(),
-                            state.getModelUser(), userId, sessionId, deadlineNanos, progress, resumeScope);
-                    // 补不出来：保持现网，把原来的到顶 / 缺结论询问留给用户
-                    roundPlan.pause();
-                }
-                route.ok("串行方案续跑再次停等", null, null, "后续成员等待用户回复",
-                        resumeRouteAttrs(runtime));
-                throw pause;
-            }
-            if (roundPlan != null) {
-                roundPlan.finish(outcomes);
-            }
-            String stopped = MaRoundOutcomeJournal.stopReason();
-            if (stopped.isEmpty()) {
-                route.ok("串行方案续跑", null, null, "从等待成员继续", resumeRouteAttrs(runtime));
-                // 与首跑同一处组装：提前终止、再次停等、失败都走不到这里
-                if (roundPlan != null) {
-                    List<MaPauseMember> doneBefore = new ArrayList<>();
-                    if (state.getDone() != null) {
-                        doneBefore.addAll(state.getDone());
-                    }
-                    if (handOffToNext && paused != null) {
-                        doneBefore.add(paused);
-                    }
-                    // 与首跑同一口径：综述开关打开时先不推平台拼接
-                    boolean awaitSummary = runtime != null && runtime.maModelSummaryOn();
-                    RoundPlanClosing.Document closing = RoundPlanClosing.emit(roundPlan, state.getSchemeName(),
-                            RoundPlanClosing.fromResume(roundPlan.plan().members(), byKey, doneBefore, outcomes),
-                            progress, !awaitSummary);
-                    appendRoundSummary(closing, parent, spec, runtime, userId, sessionId, deadlineNanos, progress);
-                }
-            } else {
-                // 补课失败导致提前终止：span 必须记 ERROR，不能把没跑完的一轮标成成功
-                route.error("串行方案续跑提前终止", new TrialFailure(stopped));
-            }
-            return outcomes;
+            // 顺序固定：先恢复停等快照，再续跑派工，最后收口并挂综述
+            ResumeSerialRestore restored = restoreResumeSnapshot(parent, spec, state, reply, runtime,
+                    sessionId, progress);
+            roundPlan = restored.roundPlan;
+            List<ChildOutcome> outcomes = dispatchResume(parent, spec, state, runtime, userId, sessionId,
+                    deadlineNanos, progress, trace, route, restored);
+            return closeResume(parent, spec, state, runtime, userId, sessionId, deadlineNanos, progress,
+                    route, restored, outcomes);
         } catch (MaPauseSignal pause) {
             // 后续成员又问了一次：计划保持 EXECUTING，交给调用方再落一次等待态
             if (roundPlan != null) {
@@ -907,6 +554,439 @@ public class RouterTrialExecutor {
             MaRoundPlanScope.clear();
             RouteSpan.unbind(trace);
         }
+    }
+
+    /**
+     * 续跑快照恢复后的现场。所属域：runtime。
+     *
+     * <p>只在 {@link #resumeSerial} 一次调用内传递，不跨请求。派工阶段会改队列、覆盖输入和闸门策略。
+     */
+    private static final class ResumeSerialRestore {
+        /** 当前可用候选 */
+        private Candidates loaded;
+        /** 路由键 → 候选 */
+        private Map<String, Candidate> byKey;
+        /** 停等成员 */
+        private MaPauseMember paused;
+        /** 停等成员对应意图；已停用时为空 */
+        private RoutedIntent pausedIntent;
+        /** 询问者已答复、交给计划下一位 */
+        private boolean handOffToNext;
+        /** 待跑意图，与 stepSources 同序 */
+        private List<RoutedIntent> intents;
+        /** 已完成成员的前置摘要 */
+        private List<FixedSequenceContext.PriorStep> prior;
+        /** 第一步覆盖输入；补人或回修后可改成空 */
+        private String firstModelText;
+        /** 本轮计划；旧停等可空 */
+        private SchemeRoundPlanTracker roundPlan;
+        /** 续跑停等范围 */
+        private MaPauseScope resumeScope;
+        /** 闸门策略池 */
+        private List<RoutedIntent> gatePool;
+        /** 锁定闸门策略；无计划时为空 */
+        private GateReworkPolicy gatePolicy;
+        /** 与 intents 同序的步骤来源 */
+        private List<MaPauseMember> stepSources;
+        /** 仅用户答复后的续跑第一步可到顶放行一次 */
+        private boolean resumePassFirst = true;
+    }
+
+    /**
+     * 快照恢复：按停等快照重新装载候选、拼前置摘要、恢复计划计数与闸门策略。
+     *
+     * <p>不改角色识别，也不改屏障算法。角色与屏障仍按当前候选和快照锁定声明恢复。
+     *
+     * @param parent    编排根；方案会话可空
+     * @param spec      方案执行来源；可空
+     * @param state     停等快照
+     * @param reply     用户回复文案
+     * @param runtime   运行配置
+     * @param sessionId 会话
+     * @param progress  直播出口
+     * @return 恢复后的续跑现场
+     * @throws TrialFailure 等待中的成员已停用，或询问者已答复但后续成员全被停用
+     */
+    private ResumeSerialRestore restoreResumeSnapshot(AgentDef parent, MaRunSpec spec, MaPauseSnapshot state,
+                                                      String reply, AgentRuntimeConfig runtime, long sessionId,
+                                                      TrialProgress progress) {
+        ResumeSerialRestore restored = new ResumeSerialRestore();
+        // 候选按当前配置重新装载：停等期间被停用的成员不应继续跑，也不静默换成别人
+        restored.loaded = candidateLoader.load(rootId(parent), runtime, spec);
+        restored.byKey = new LinkedHashMap<>();
+        for (Candidate candidate : restored.loaded.usable()) {
+            String key = routeKeyOf(candidate);
+            if (!key.isEmpty()) {
+                restored.byKey.putIfAbsent(key, candidate);
+            }
+        }
+        restored.paused = state.getPausedMember();
+        restored.pausedIntent = resumeIntent(restored.paused, restored.byKey);
+        /*
+         * 交接判定：只有「只负责询问」的成员在答复后才交给计划下一位，询问者只算
+         * 「已答复并收口」，不再重跑。普通成员中途提问仍回落到「同一位接着干」，
+         * 保持原生多步确认语义；旧停等 / 单步计划的 remaining 为空时同理。
+         */
+        restored.handOffToNext = restored.pausedIntent != null
+                && SchemePlanRoster.isAskOnly(restored.pausedIntent.candidate())
+                && state.getRemaining() != null && !state.getRemaining().isEmpty();
+        restored.intents = new ArrayList<>();
+        if (!restored.handOffToNext) {
+            if (restored.pausedIntent == null) {
+                String waitingName = restored.paused == null || restored.paused.getParticipantName() == null
+                        ? "" : restored.paused.getParticipantName();
+                throw new TrialFailure("等待中的专家「" + waitingName
+                        + "」已停用或被移出方案，无法继续这条运行；请重新提问或调整方案候选");
+            }
+            restored.intents.add(restored.pausedIntent);
+        }
+        for (MaPauseMember member : state.getRemaining()) {
+            RoutedIntent intent = resumeIntent(member, restored.byKey);
+            if (intent == null) {
+                // 已停用的剩余成员不冒充跑过：只记日志，由调用方在时间线留一句跳过说明
+                log.info("方案续跑跳过已停用成员 sessionId={} routeKey={}", sessionId, member.getRouteKey());
+                continue;
+            }
+            restored.intents.add(intent);
+        }
+        // 询问者已答复但计划里剩余成员全被停用：没有可交接的人，明确失败而不是越界
+        if (restored.handOffToNext && restored.intents.isEmpty()) {
+            throw new TrialFailure("后续专家均已停用或被移出方案，无法继续这条运行；请重新提问或调整方案候选");
+        }
+        // 已完成成员照旧作为前置摘要；被回复的那位自己的旧答放进 override，不重复占摘要名额
+        restored.prior = new ArrayList<>();
+        for (MaPauseMember member : state.getDone()) {
+            restored.prior.add(new FixedSequenceContext.PriorStep(member.getParticipantName(),
+                    member.getAnswer(), member.isFailed(), filesOf(member.getTurn())));
+        }
+        if (restored.handOffToNext) {
+            // 交接给下一位时，询问者的成文结论必须进摘要：下一位要知道前面已经问清了什么
+            restored.prior.add(new FixedSequenceContext.PriorStep(handOffLabel(restored.paused),
+                    state.getPausedAnswer(), false,
+                    restored.paused == null ? List.of() : filesOf(restored.paused.getTurn())));
+        }
+        restored.firstModelText = restored.handOffToNext
+                ? resumeHandoffText(state, restored.prior, restored.intents.get(0), reply)
+                : resumeModelText(state, restored.prior, reply);
+        /*
+         * 同一条串行链继续：scope 带上已写键，后续若再次询问，停等补写不会把已写过的人重写一遍。
+         * 这里不重新读 LeafChoiceHolder：续跑本身就是「等待中的运行继续」，选项能力沿用原轮口径。
+         */
+        /*
+         * 本轮计划续跑：只认停等快照里已有的 planId，旧停等（无计划卡）不补造。
+         * 已完成成员（含已答复的询问者）进计划卡补全，STEP 接着往下编号；同一 planId 原位更新。
+         */
+        restored.roundPlan = resumeRoundPlan(state, restored.handOffToNext ? restored.paused : null, progress,
+                restored.byKey);
+        if (restored.roundPlan != null) {
+            MaRoundPlanScope.bind(restored.roundPlan);
+            // 回修计数随快照恢复：同一闸门沿用已用掉的打回次数，续跑后不会重新获得自动补课名额
+            restored.roundPlan.restoreReworkCounts(state.getGateReworks() == null
+                    ? java.util.Map.of() : state.getGateReworks());
+            // 缺结论重试次数同样恢复：到顶后不能再只靠「重新检查」空转
+            restored.roundPlan.restoreMissingVerdictCounts(state.getGateMissingRetries() == null
+                    ? java.util.Map.of() : state.getGateMissingRetries());
+            /*
+             * 主及时纠错：开关与交回次数都按停等时锁定的那一份恢复。
+             * 不读当前方案配置——停等期间改开关不能让同一轮中途漂移。
+             */
+            restored.roundPlan.mainCorrection(state.isMaMainCorrection());
+            restored.roundPlan.restoreMainCorrectionCounts(state.getMainReworks() == null
+                    ? java.util.Map.of() : state.getMainReworks());
+            /*
+             * 动态加人开关按当前方案配置恢复：等待行不存这个开关（触发标记也不落），
+             * 续跑必须重新锁定一次，否则续跑里到顶时 maDynamicAddOn() 恒为 false，
+             * 补人只会发生在首跑拓扑。
+             */
+            restored.roundPlan.dynamicAdd(runtime.maDynamicAddOn());
+            // 询问者不再重跑：原位把它的 STEP 收成完成，计划卡才不会一直停在第 N 步 RUNNING
+            if (restored.handOffToNext) {
+                restored.roundPlan.closeAnsweredStep(restored.paused == null ? null : restored.paused.getRouteKey(),
+                        "已答复");
+            }
+        }
+        restored.resumeScope = restored.handOffToNext
+                ? MaPauseScope.resumeWithAnswered(state, restored.paused)
+                : MaPauseScope.resume(state);
+        /*
+         * 闸门策略池 = 已完成成员 + 待跑成员；声明与 roundPlan 共用快照锁定的那一份，
+         * 禁止再从当前候选重算（已完成成员停用不能把全部门禁清成空表）。
+         */
+        restored.gatePool = new ArrayList<>();
+        for (MaPauseMember member : state.getDone()) {
+            RoutedIntent doneIntent = resumeIntent(member, restored.byKey);
+            if (doneIntent != null) {
+                restored.gatePool.add(doneIntent);
+            }
+        }
+        restored.gatePool.addAll(restored.intents);
+        List<MaPlanGate> lockedGates = restored.roundPlan == null ? List.of() : restored.roundPlan.gates();
+        // 与 roundPlan 共用锁定声明；交回目标缺失时由打回路径明确失败，不在入口抢先误伤「已完成交付者被停用但仍能继续」的续跑
+        restored.gatePolicy = restored.roundPlan == null
+                ? null
+                : GateReworkPolicy.ofLocked(lockedGates, restored.gatePool);
+        /*
+         * 缺结论停等后用户选了「让检查重新检查」：本次重检是同一成员的新访次。
+         * 替换成一条新的机械路由行，前端才会另起一张检查卡，而不是把新结论追加到
+         * 上一张「没有给出可执行结论」的停等卡里；上一轮的停等与用户选择保留在旧卡。
+         */
+        if (!restored.handOffToNext && restored.paused != null && restored.pausedIntent != null
+                && MaPauseMember.STEP_CHECK_RETRY.equals(restored.paused.getStepKind())
+                && !restored.intents.isEmpty()) {
+            restored.intents.set(0, new RoutedIntent(restored.pausedIntent.candidate(), restored.pausedIntent.subQuery(),
+                    restored.pausedIntent.reason(), GateReworkTexts.retryCheckLine(restored.paused.getParticipantName()),
+                    restored.pausedIntent.continuesPrevious()));
+            log.info("检查重新检查按新访次续跑 sessionId={} key={}", sessionId, restored.paused.getRouteKey());
+        }
+        /*
+         * 步骤元数据与 intents 同序：非交接时第一位是 paused（可能是补课/复检/主纠错），
+         * 其后是 remaining；交接给下一位时 intents 全来自 remaining。
+         * resumePassFirst=true：仅用户答复后的续跑第一步可到顶放行一次，新计划第一位不会误放。
+         */
+        restored.stepSources = resumeStepSources(restored.handOffToNext, restored.paused, state.getRemaining(),
+                restored.intents.size());
+        return restored;
+    }
+
+    /**
+     * 续跑派工：确认补人后改名单，处理只选定交付方式的回修，再按恢复后的队列继续跑。
+     *
+     * @param parent        编排根；方案会话可空
+     * @param spec          方案执行来源；可空
+     * @param state         停等快照
+     * @param runtime       运行配置
+     * @param userId        会话归属人
+     * @param sessionId     会话
+     * @param deadlineNanos 父墙钟
+     * @param progress      直播出口
+     * @param trace         观测范围
+     * @param route         本段 span
+     * @param restored      快照恢复后的现场
+     * @return 续跑结果
+     * @throws MaPauseSignal 后续成员再次发出询问
+     * @throws TrialFailure  补人后成员已停用，或回修无法交回
+     */
+    private List<ChildOutcome> dispatchResume(AgentDef parent, MaRunSpec spec, MaPauseSnapshot state,
+                                              AgentRuntimeConfig runtime, long userId, long sessionId,
+                                              long deadlineNanos, TrialProgress progress, ObsTraceScope trace,
+                                              RouteSpan route, ResumeSerialRestore restored) {
+        /*
+         * 动态加人已确认：全链路只有这里真正改名单。续跑按模型给出的新计划顺序走，
+         * 已经交卷的步骤不重跑。闸门触发时，排在新人后面的检查会再跑；
+         * 主纠错触发时，刚被交回的那位已经跑过，不再重派，上一版产物带进前置摘要。
+         * 未确认（用户在确认卡上选了「不补」）在上层就已经交回到顶询问，走不到这里。
+         */
+        Optional<RouterThenSequenceTopology.ConfirmedAdd> confirmed = restored.roundPlan == null
+                ? Optional.empty()
+                : routerThenSequenceTopology.applyConfirmedAdd(state, restored.roundPlan, restored.loaded.usable(),
+                state.getUserText());
+        if (confirmed.isPresent()) {
+            RouterThenSequenceTopology.ConfirmedAdd add = confirmed.get();
+            Set<String> finished = new LinkedHashSet<>();
+            for (MaPauseMember doneMember : state.getDone() == null ? List.<MaPauseMember>of() : state.getDone()) {
+                if (doneMember != null && doneMember.getRouteKey() != null && !doneMember.getRouteKey().isBlank()) {
+                    finished.add(doneMember.getRouteKey().trim());
+                }
+            }
+            if (!add.gateTrigger()) {
+                // 主纠错：刚被交回的那位已经交过卷，由新计划里还没跑的人接上
+                if (restored.paused != null && restored.paused.getRouteKey() != null
+                        && !restored.paused.getRouteKey().isBlank()) {
+                    finished.add(restored.paused.getRouteKey().trim());
+                }
+                String replacedAnswer = state.getPausedAnswer();
+                MaPauseMember replaced = state.getPausedMember();
+                if (replaced != null && replacedAnswer != null && !replacedAnswer.isBlank()) {
+                    restored.prior.add(new FixedSequenceContext.PriorStep(replaced.getParticipantName(),
+                            replacedAnswer, replaced.isFailed(), filesOf(replaced.getTurn())));
+                }
+            }
+            Map<String, RoutedIntent> intentByKey = new LinkedHashMap<>();
+            for (RoutedIntent intent : restored.gatePool) {
+                String key = intentKeyOf(intent);
+                if (!key.isEmpty()) {
+                    intentByKey.putIfAbsent(key, intent);
+                }
+            }
+            for (RoutedIntent addedIntent : add.addedIntents()) {
+                String key = intentKeyOf(addedIntent);
+                if (!key.isEmpty()) {
+                    intentByKey.put(key, addedIntent);
+                    restored.gatePool.add(addedIntent);
+                }
+            }
+            List<RoutedIntent> nextIntents = new ArrayList<>();
+            List<MaPauseMember> nextSources = new ArrayList<>();
+            List<MaPlanMember> pendingMembers = RouterThenSequenceTopology.pendingAfterAdd(
+                    restored.roundPlan.plan().members(), finished);
+            // 新计划里的序号按整份名单算：普通上场句与开场规划条上的 1、2、3 同源
+            List<MaPlanMember> planMembers = restored.roundPlan.plan().members();
+            for (MaPlanMember member : pendingMembers) {
+                RoutedIntent intent = intentByKey.get(member.key().trim().toLowerCase(java.util.Locale.ROOT));
+                if (intent == null) {
+                    throw new TrialFailure("补人后的计划成员「" + member.key()
+                            + "」已停用或被移出方案，无法继续这条运行");
+                }
+                String task = member.task() == null ? "" : member.task().trim();
+                /*
+                 * 这些步骤在新计划里都是普通上台：路由文案按新计划的派工口径重新生成，
+                 * 不能沿用停等快照里那条意图的路由句——它可能是补课 / 复检的机械句
+                 * （「修复完成，交给 X 复检」），前端按机械词认访次，普通上场会被读成又一次复检。
+                 * 真正的复检仍由执行侧在回修时单独给出那句文案，不受这里影响。
+                 */
+                String routeLine = RouterTexts.serialRouteLine("本轮计划 ", intent.candidate(),
+                        planPositionOf(planMembers, member), planMembers.size());
+                nextIntents.add(new RoutedIntent(intent.candidate(),
+                        task.isEmpty() ? intent.subQuery() : task, intent.reason(), routeLine,
+                        intent.continuesPrevious()));
+                // 按新计划的普通步上场：不沿用停等前的补课 / 复检步骤类型
+                nextSources.add(null);
+            }
+            if (nextIntents.isEmpty()) {
+                throw new TrialFailure("补人后的计划里没有还要执行的步骤");
+            }
+            restored.gatePolicy = GateReworkPolicy.ofLocked(restored.roundPlan.gates(), restored.gatePool);
+            restored.resumeScope = restored.resumeScope.withPlanVersion(add.version());
+            // 第一位已是新计划里还没跑的人：不能再套用「刚被询问那位」的覆盖输入，也不再放行到顶
+            restored.firstModelText = null;
+            restored.resumePassFirst = false;
+            restored.intents = List.copyOf(nextIntents);
+            /*
+             * 步骤来源按设计就是 null（按普通步上场），不能用 List.copyOf 拷贝——
+             * 那会因 null 元素直接抛 NPE。这里保留 null，交给 ChildRunner.buildResumeQueue。
+             */
+            restored.stepSources = new ArrayList<>(nextSources);
+        }
+        /*
+         * 续跑旁路：本链每跑完一位就抄一份结果（深度锁定在进入本链时的层）。
+         * 中途抛错时由续跑入口取走补写事件，不再出现「后半段只在直播里出现过、库里一行没有」。
+         */
+        MaRoundOutcomeJournal.begin(MaNestedContext.depth());
+        /*
+         * 续跑与首跑同一套补人：再次抛闸门回修到顶 / 主及时纠错到顶时，先出补人确认卡再停等，
+         * 不把到顶询问直接交给用户。触发标记只从本次抛出的停等异常取（它不落等待行）。
+         */
+        boolean roundDeliveryInput = false;
+        boolean skipRun = false;
+        try {
+            /*
+             * 只选定交付方式：不把问句和选项拼回去。询问型成员仍走上面的交接，这里不改。
+             * 已确认补人的续跑有自己的名单，也不在这里改派工。
+             */
+            if (state.isUseRoundDelivery() && !restored.handOffToNext && confirmed.isEmpty()) {
+                DeliveryFollowUp.ResumePlan follow = DeliveryFollowUp.plan(
+                        state, restored.gatePolicy, restored.roundPlan, restored.byKey, restored.intents,
+                        restored.stepSources);
+                switch (follow.kind()) {
+                    case REWORK -> {
+                        if (restored.roundPlan == null) {
+                            throw new TrialFailure("检查不通过，但本轮没有可回修的计划");
+                        }
+                        SchemeRoundPlanTracker.ReworkTicket ticket = restored.roundPlan.beginRework(follow.gateKey());
+                        if (ticket == null) {
+                            throw new TrialFailure(follow.note().isBlank()
+                                    ? "检查不通过，但计划里没有可交回的交付者" : follow.note());
+                        }
+                        restored.intents = new ArrayList<>(follow.intents());
+                        restored.stepSources = new ArrayList<>(follow.sources());
+                        restored.firstModelText = null;
+                        restored.resumePassFirst = false;
+                        log.info("只选定交付方式后交回修复 sessionId={} gate={} round={}",
+                                sessionId, follow.gateKey(), ticket.round());
+                    }
+                    case CONTINUE -> {
+                        restored.firstModelText = follow.modelText();
+                        roundDeliveryInput = true;
+                        log.info("只选定交付方式后按本轮交付继续检查 sessionId={} gate={}",
+                                sessionId, follow.gateKey());
+                    }
+                    case SKIP_GATE -> {
+                        restored.intents = new ArrayList<>(follow.intents());
+                        restored.stepSources = new ArrayList<>(follow.sources());
+                        restored.firstModelText = null;
+                        restored.resumePassFirst = false;
+                        log.info("只选定交付方式时检查已通过，不再重跑 sessionId={}", sessionId);
+                    }
+                    case FINISH -> skipRun = true;
+                    case PAUSE, CONCLUDE -> {
+                        DeliveryFollowUp.applyGatePause(state, follow);
+                        throw new MaPauseSignal(state);
+                    }
+                    case ERROR -> throw new TrialFailure(follow.note().isBlank()
+                            ? "检查不通过，但无法交回" : follow.note());
+                    default -> {
+                    }
+                }
+            }
+            return skipRun ? List.of() : children.runFixedSequence(parent, state.getModelUser(),
+                    state.getUserText(), userId, sessionId, deadlineNanos, progress, trace,
+                    ChildRunner.childAgentParent(trace, route.id()), restored.intents, runtime,
+                    restored.resumeScope, restored.prior, restored.firstModelText, true, restored.gatePolicy, spec,
+                    restored.stepSources, restored.resumePassFirst, roundDeliveryInput);
+        } catch (MaPauseSignal pause) {
+            if (restored.roundPlan != null) {
+                // 提议成立时这里不返回：确认卡已推出去并按停等上抛，由外层停等落库
+                routerThenSequenceTopology.attemptDynamicAddOnResume(pause, restored.roundPlan,
+                        restored.loaded.usable(), spec, runtime, parent, restored.gatePool, state.getUserText(),
+                        state.getModelUser(), userId, sessionId, deadlineNanos, progress, restored.resumeScope);
+                // 补不出来：保持现网，把原来的到顶 / 缺结论询问留给用户
+                restored.roundPlan.pause();
+            }
+            route.ok("串行方案续跑再次停等", null, null, "后续成员等待用户回复",
+                    resumeRouteAttrs(runtime));
+            throw pause;
+        }
+    }
+
+    /**
+     * 续跑收口：计划收成完成，成功时组装平台收口并挂模型综述。
+     *
+     * @param parent        编排根；方案会话可空
+     * @param spec          方案执行来源；可空
+     * @param state         停等快照
+     * @param runtime       运行配置
+     * @param userId        会话归属人
+     * @param sessionId     会话
+     * @param deadlineNanos 父墙钟
+     * @param progress      直播出口
+     * @param route         本段 span
+     * @param restored      快照恢复后的现场
+     * @param outcomes      续跑结果
+     * @return 原样交回续跑结果
+     */
+    private List<ChildOutcome> closeResume(AgentDef parent, MaRunSpec spec, MaPauseSnapshot state,
+                                           AgentRuntimeConfig runtime, long userId, long sessionId,
+                                           long deadlineNanos, TrialProgress progress, RouteSpan route,
+                                           ResumeSerialRestore restored, List<ChildOutcome> outcomes) {
+        if (restored.roundPlan != null) {
+            restored.roundPlan.finish(outcomes);
+        }
+        String stopped = MaRoundOutcomeJournal.stopReason();
+        if (stopped.isEmpty()) {
+            route.ok("串行方案续跑", null, null, "从等待成员继续", resumeRouteAttrs(runtime));
+            // 与首跑同一处组装：提前终止、再次停等、失败都走不到这里
+            if (restored.roundPlan != null) {
+                List<MaPauseMember> doneBefore = new ArrayList<>();
+                if (state.getDone() != null) {
+                    doneBefore.addAll(state.getDone());
+                }
+                if (restored.handOffToNext && restored.paused != null) {
+                    doneBefore.add(restored.paused);
+                }
+                // 与首跑同一口径：综述开关打开时先不推平台拼接
+                boolean awaitSummary = runtime != null && runtime.maModelSummaryOn();
+                RoundPlanClosing.Document closing = RoundPlanClosing.emit(restored.roundPlan, state.getSchemeName(),
+                        RoundPlanClosing.fromResume(restored.roundPlan.plan().members(), restored.byKey, doneBefore,
+                                outcomes),
+                        progress, !awaitSummary);
+                RoundClosingModelSummary.append(answers, closing, parent, spec, runtime, userId, sessionId,
+                        deadlineNanos, progress);
+            }
+        } else {
+            // 补课失败导致提前终止：span 必须记 ERROR，不能把没跑完的一轮标成成功
+            route.error("串行方案续跑提前终止", new TrialFailure(stopped));
+        }
+        return outcomes;
     }
 
     /**

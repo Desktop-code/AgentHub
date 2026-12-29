@@ -304,6 +304,24 @@ class MaWaitStopReplyTest {
                 anyLong(), nullable(String.class), anyList(), anyString());
     }
 
+    /**
+     * 输入框自填「下一条再给内容」：仍按已经答复继续，不改成等待下一条。
+     *
+     * <p>点选同一句选项文案才会走 WAIT。自填这句不是已列选项的原文，也不进入停用判定。
+     */
+    @Test
+    void typedNextMessagePromiseStillAnswers() {
+        MaPauseSnapshot state = state();
+        state.setChoice(AgentChoice.of("材料怎么给我？",
+                List.of(new AgentChoice.Option("later", "下一条再给"),
+                        new AgentChoice.Option("now", "这次就带上"))));
+
+        assertEquals(MaReplyResumer.ReplyIntent.ANSWER,
+                resumer.replyIntent(session, state, "", "下一条再给内容"));
+        verify(judge, never()).arrival(nullable(AgentDef.class), nullable(MaRunSpec.class), anyLong(),
+                anyLong(), nullable(String.class), anyList(), anyString());
+    }
+
     /** 规则吃不准才走模型；模型判停就结束，判继续 / 抛错都按答复继续。 */
     @Test
     void ambiguousReplyFallsBackToBoundModelAndFailsOpen() {
