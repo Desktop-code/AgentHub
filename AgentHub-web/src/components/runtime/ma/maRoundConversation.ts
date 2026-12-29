@@ -89,7 +89,7 @@ export interface MaRoundMessage {
    * <p>方案头只负责方案身份、名单进度与开场交接；入口是谁、把话交给本方案这件事，
    * 由同一行上面的入口分发段单独表达，不再写成方案头上的来源角标。
    */
-  kind: 'member' | 'handoff'
+  kind: 'member' | 'handoff' | 'user'
   /** 展示名（写进卡片顶行，同时是署名） */
   title: string
   /**
@@ -173,6 +173,16 @@ export interface MaRoundMessage {
    * 不写这个字段，继续留在方案段主轴。它只决定展示分桶，不是第二套事件坐标。
    */
   laneIndex?: number
+  /**
+   * 补上的用户消息正文。只在 {@code kind==='user'} 时有值。
+   *
+   * <p>画在第一句「下一条」回执后面，不另起方案轮。
+   */
+  userText?: string
+  /** 补上的用户消息附图；没有时缺省 */
+  userImages?: string[]
+  /** 补上的用户消息附件；没有时缺省 */
+  userAttachments?: ChatTurn['attachments']
 }
 
 /**
@@ -595,7 +605,8 @@ function sectionsOf(messages: MaRoundMessage[], meta: MaLanePlanMeta | undefined
           return meta.byTitle.get(message.title)?.index === lane.index
         }
         // 同一路的前后两位之间的机械交接夹在这一路里；跨路交接没有 laneIndex
-        return message.kind === 'handoff' && message.laneIndex === lane.index
+        return (message.kind === 'handoff' && message.laneIndex === lane.index)
+          || (message.kind === 'user' && message.laneIndex === lane.index)
       })
     })
   }
@@ -606,7 +617,9 @@ function sectionsOf(messages: MaRoundMessage[], meta: MaLanePlanMeta | undefined
   const tail = messages.filter((message) => message.head !== true
     && !(message.kind === 'handoff' && message.laneIndex !== undefined
       && laneIndexes.has(message.laneIndex))
-    && (message.kind !== 'member' || !meta.byTitle.has(message.title)))
+    && (message.kind !== 'member' || !meta.byTitle.has(message.title))
+    && !(message.kind === 'user' && message.laneIndex !== undefined
+      && laneIndexes.has(message.laneIndex)))
   if (tail.length) {
     sections.push({ key: 'ma-axis-tail', messages: tail })
   }
@@ -998,6 +1011,72 @@ function openingHandoffTextOf(titles: string[]): string {
     return ''
   }
   return `先交给${names.join(names.length === 2 ? ' 与 ' : '、')}`
+}
+
+/**
+ * 把补上的用户消息插到对应回执后面。
+ *
+ * <p>按回执事件主键对齐；没有主键时按回执出现顺序依次插入。不看用户原文。
+ *
+ * @param messages 已滤掉空交接的方案消息
+ * @param turn     本轮助手消息，用来读取 followUpUsers
+ * @param laneMeta 两路计划的线路元数据；单线时为空
+ * @return 插入用户消息后的列表
+ */
+function insertBroughtContentMessages(
+  messages: MaRoundMessage[],
+  turn: ChatTurn,
+  laneMeta: MaLanePlanMeta | undefined
+): MaRoundMessage[] {
+  const followUps = Array.isArray(turn.followUpUsers) ? turn.followUpUsers.filter((item) => !!(item?.text || '').trim()
+    || (item?.images && item.images.length) || (item?.attachments && item.attachments.length)) : []
+  if (!followUps.length) {
+    return messages
+  }
+  const next = [...messages]
+  let placed = 0
+  for (let i = 0; i < next.length && placed < followUps.length; i += 1) {
+    const message = next[i]
+    const reply = (message.choice?.reply || message.card?.choice?.reply || '').trim()
+    if (!reply) {
+      continue
+    }
+    const follow = followUps[placed]
+    const receiptId = message.choice?.eventId ?? message.card?.choice?.eventId
+    if (follow.afterChoiceEventId != null && receiptId != null && follow.afterChoiceEventId !== receiptId) {
+      continue
+    }
+    const userMessage: MaRoundMessage = {
+      key: follow.key || `ma-follow-up:${placed}`,
+      kind: 'user',
+      title: '',
+      streaming: false,
+      card: {
+        key: `${follow.key || placed}-card`,
+        kind: 'actor',
+        title: '',
+        roleLabel: '',
+        lines: [],
+        steps: [],
+        answer: '',
+        errors: [],
+        files: [],
+        look: fallbackLook(''),
+        pending: false
+      },
+      userText: follow.text || '',
+      userImages: follow.images,
+      userAttachments: follow.attachments
+    }
+    const lane = laneMeta?.byTitle.get((message.title || '').trim())?.index
+    if (lane !== undefined) {
+      userMessage.laneIndex = lane
+    }
+    next.splice(i + 1, 0, userMessage)
+    placed += 1
+    i += 1
+  }
+  return next
 }
 
 /**
@@ -3079,7 +3158,7 @@ export function buildMaRoundConversation(input: MaRoundConversationInput): MaRou
    * 计划一到由下面的分支原位补进度行与成员卡，直播、刷新、回放同一条口径。
    */
   if (!plan) {
-    const visible = messages.filter(handoffHasContent)
+    const visible = insertBroughtContentMessages(messages.filter(handoffHasContent), turn, undefined)
     return {
       planId,
       mainName,
@@ -3562,7 +3641,7 @@ export function buildMaRoundConversation(input: MaRoundConversationInput): MaRou
     })
     .filter((step) => !!step.title)
 
-  const visible = messages.filter(handoffHasContent)
+  const visible = insertBroughtContentMessages(messages.filter(handoffHasContent), turn, laneMeta)
   if (replannedProgress.length) {
     // 从后往前找最新一条提议：同一 planId 多次补人时，只有最后一份路线是最新展示顺序
     for (let i = visible.length - 1; i >= 0; i -= 1) {

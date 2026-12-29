@@ -117,8 +117,8 @@ public class RunEventRepositoryImpl implements RunEventRepository {
     /**
      * {@inheritDoc}
      *
-     * <p>{@code content_text} 是 CHOICE 的紧凑 JSON；等待态才写 {@code "waiting":true}，
-     * 已答复的正文不带该字段，因此只按这个标记取最新一条即可。
+     * <p>{@code content_text} 是 CHOICE 的紧凑 JSON。尚未答复的等待卡带 {@code "waiting":true}。
+     * 「下一条再给内容」的回执也会带 waiting，但同时有 reply，不能当成当前可点的等待卡。
      */
     @Override
     public Optional<RunEvent> findLatestWaitingChoice(Long sessionId) {
@@ -129,6 +129,8 @@ public class RunEventRepositoryImpl implements RunEventRepository {
                 .eq(RunEventEntity::getSessionId, sessionId)
                 .eq(RunEventEntity::getEventType, EventType.CHOICE.code())
                 .like(RunEventEntity::getContentText, "\"waiting\":true")
+                // 下一条回执也会带 waiting，但它已经有 reply；当前等待卡仍是尚未答复的那一张
+                .notLike(RunEventEntity::getContentText, "\"reply\":")
                 .orderByDesc(RunEventEntity::getSeq)
                 .orderByDesc(RunEventEntity::getId)
                 .last("limit 1"));

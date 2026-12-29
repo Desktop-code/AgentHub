@@ -32,11 +32,21 @@
           :class="`is-${message.kind}`"
         >
           <!--
+            补上的用户消息：画在第一句回执后面，仍属于原来的方案轮。
+            不另起助手轮，也不改第一句回执原文。
+          -->
+          <UserTurnRow
+            v-if="message.kind === 'user'"
+            :turn="followUpTurnOf(message)"
+            :attachments="followUpAttachmentsOf(message)"
+          />
+          <!--
             四块（思考 / 工具气泡 / 正文 / 附件）与单 Agent 完全同一套组件：
             这里只交投影好的卡片。成员正文沿用单 Agent 非综答的「约四行 + 展开全文 / 收起」，
             收口后不自动铺开；单 Agent / 工作流行为不变。
           -->
           <WorkbenchActorCard
+            v-else
             :turn="turnOf(message)"
             :card="message.card"
             :workbench="true"
@@ -202,6 +212,8 @@ import FileCard from '@/components/runtime/FileCard.vue'
 import type { UserAttachmentView } from '@/components/runtime/userMessageImages'
 import type { ParticipantChoiceOption } from '@/components/runtime/workbench/workbenchParticipantFeed'
 import WorkbenchActorCard from '@/components/runtime/workbench/chat/WorkbenchActorCard.vue'
+import UserTurnRow from '@/components/runtime/workbench/chat/UserTurnRow.vue'
+import { attachmentsOfTurn } from '@/components/runtime/userMessageImages'
 
 const props = withDefaults(
   defineProps<{
@@ -320,6 +332,36 @@ function awaitingChoice(message: MaRoundMessage): boolean {
  */
 function choiceOn(message: MaRoundMessage): boolean {
   return message.kind === 'member' || awaitingChoice(message)
+}
+
+/**
+ * 把补上的用户消息收成用户气泡所需的轮次形状。
+ *
+ * @param message 投影里的用户消息
+ * @return 只含正文与附件的用户轮
+ */
+function followUpTurnOf(message: MaRoundMessage): ChatTurn {
+  return {
+    key: message.key,
+    role: 'user',
+    text: message.userText || '',
+    images: message.userImages,
+    attachments: message.userAttachments,
+    blocks: [],
+    phase: 'done',
+    status: 'done',
+    startTime: 0
+  }
+}
+
+/**
+ * 补上的用户消息附件，口径与普通用户气泡相同。
+ *
+ * @param message 投影里的用户消息
+ * @return 附件列表
+ */
+function followUpAttachmentsOf(message: MaRoundMessage): UserAttachmentView[] {
+  return attachmentsOfTurn(followUpTurnOf(message))
 }
 
 /**

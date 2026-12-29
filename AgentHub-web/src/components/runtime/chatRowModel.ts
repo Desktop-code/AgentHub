@@ -19,6 +19,7 @@ import type { MaRoundConversation } from './ma/maRoundConversation.ts'
 import { buildMaRoundConversation } from './ma/maRoundConversation.ts'
 import type { MaEntrySegment } from './ma/maEntrySegment.ts'
 import { buildMaEntrySegment } from './ma/maEntrySegment.ts'
+import { foldNextMessageContentTurns } from './nextMessageContentTurns.ts'
 import type { ChatRowDisplay } from './chatRowDisplay.ts'
 
 /** 一行对话的渲染依据：各段独立存在，模板按顺序组合 */
@@ -50,7 +51,7 @@ export interface ChatRow {
  */
 export function buildChatRows(turns: ChatTurn[]): ChatRow[] {
   const rows: ChatRow[] = []
-  for (const turn of turns) {
+  for (const turn of foldNextMessageContentTurns(turns)) {
     if (turn.role !== 'assistant') {
       rows.push({ turn })
       continue

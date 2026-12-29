@@ -28,6 +28,7 @@ import {
   type OrchestrationLaneModel,
   type OrchestrationLaneRow
 } from '../../../utils/orchestrationLane.ts'
+import { foldNextMessageContentTurns } from '../nextMessageContentTurns.ts'
 
 /** 一轮运行对应的追踪数据；spans 为空表示还没采到或没有追踪权限 */
 export interface MaTurnTrace {
@@ -1410,7 +1411,7 @@ export function buildMaRunGroups(turns: ChatTurn[], traces: MaTurnTrace[]): MaRu
   const now = Date.now()
   const groups: MaRunGroup[] = []
   let current: MaRunGroup | undefined
-  for (const turn of turns) {
+  for (const turn of foldNextMessageContentTurns(turns)) {
     if (turn.role === 'user') {
       current = {
         key: `user-${turn.key}`,

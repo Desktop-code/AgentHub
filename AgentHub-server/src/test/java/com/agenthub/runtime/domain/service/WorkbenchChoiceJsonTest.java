@@ -101,6 +101,23 @@ class WorkbenchChoiceJsonTest {
         assertEquals(2, parsed.get().choice().options().size());
     }
 
+    /** 下一条回执同时带 reply 与 waiting，读回来不能把 waiting 丢掉。 */
+    @Test
+    void repliedAwaitingContentKeepsWaiting() {
+        AgentChoice receipt = AgentChoice.of("用哪种语言？",
+                java.util.List.of(new AgentChoice.Option("py", "Python"),
+                        new AgentChoice.Option("js", "JavaScript")))
+                .repliedAwaitingContent("语言我下一条再告诉你");
+        String json = WorkbenchChoiceJson.write(receipt);
+        assertTrue(json.contains("\"reply\":\"语言我下一条再告诉你\""), json);
+        assertTrue(json.contains("\"waiting\":true"), json);
+
+        AgentChoice parsed = WorkbenchChoiceJson.parseJson(json).orElseThrow();
+        assertEquals("语言我下一条再告诉你", parsed.reply());
+        assertTrue(parsed.waiting());
+        assertTrue(parsed.hasReply());
+    }
+
     @Test
     void legacyFenceWithWrongLanguageIsIgnored() {
         String raw = "Vue3 更合适。\n\n```agenthub-choice-extra\n" + VALID + "\n```\n";

@@ -692,6 +692,9 @@ export function workflowStillWaitingForReply(view: TrialWorkflowView | undefined
  *
  * <p>入口与工作流不受影响：它们没有这种选项块，仍走各自既有判定。
  *
+ * <p>回执已经写下、后端仍在等下一条内容时，选项块会同时带 reply 与 waiting。
+ * 这一拍仍算等待：下一句是对这次询问的补充，不能另起一轮。
+ *
  * @param turn 助手轮；可空
  * @return true 表示这一轮确实还在等用户回复
  */
@@ -705,6 +708,24 @@ export function turnStillWaitingChoice(turn: ChatTurn | undefined): boolean {
   }
   const blocks = Array.isArray(turn.blocks) ? turn.blocks : []
   return blocks.some((block) => block?.kind === 'choice' && block.choice?.waiting === true)
+}
+
+/**
+ * 这一轮是否停在「下一条再给内容」的回执之后，仍等用户把内容补上。
+ *
+ * <p>只认结构：询问卡已有回执，并且仍标 waiting。不看回执或下一句的固定文字。
+ *
+ * @param turn 助手轮；可空
+ * @return true 表示下一句应作为补上的内容挂回这一轮
+ */
+export function turnAwaitingBroughtContent(turn: ChatTurn | undefined): boolean {
+  if (!turnStillWaitingChoice(turn) || !turn) {
+    return false
+  }
+  const blocks = Array.isArray(turn.blocks) ? turn.blocks : []
+  return blocks.some((block) => block?.kind === 'choice'
+    && !!(block.choice?.reply || '').trim()
+    && block.choice?.waiting === true)
 }
 
 /**
@@ -2464,7 +2485,7 @@ export function appendChoice(
   const text = (choice.question || '').trim()
   const eventId = typeof choice?.eventId === 'number' ? choice.eventId : undefined
   const view: TrialChoiceView = reply
-    ? { question: text, options: [], reply, waiting: false, ...(eventId != null ? { eventId } : {}) }
+    ? { question: text, options: [], reply, waiting, ...(eventId != null ? { eventId } : {}) }
     : { question: text, options, waiting, ...(eventId != null ? { eventId } : {}) }
   /*
    * 同一轮里可能有多位专家先后询问（方案续跑复用等待那一轮）：
@@ -4706,29 +4727,29 @@ export function parseChoiceEvent(raw: string | undefined): TrialChoiceView | und
   const withId = (view: TrialChoiceView): TrialChoiceView => eventId != null ? { ...view, eventId } : view
   // 回复态允许 options 缺省 / 为空（选项已清掉），但必须有回复文案；普通选项没有 reply
   if (!Array.isArray(data.options)) {
-    return reply ? withId({ question, options: [], reply, waiting: false }) : undefined
+    return reply ? withId({ question, options: [], reply, waiting }) : undefined
   }
   const options: { id: string; label: string }[] = []
   for (const item of data.options) {
     if (!item || typeof item !== 'object') {
-      return reply ? withId({ question, options: [], reply, waiting: false }) : undefined
+      return reply ? withId({ question, options: [], reply, waiting }) : undefined
     }
     const one = item as { id?: unknown; label?: unknown }
     const id = typeof one.id === 'string' ? one.id.trim() : ''
     const label = typeof one.label === 'string' ? one.label.trim() : ''
     if (!id || !label) {
-      return reply ? withId({ question, options: [], reply, waiting: false }) : undefined
+      return reply ? withId({ question, options: [], reply, waiting }) : undefined
     }
     if (options.some((row) => row.id.toLowerCase() === id.toLowerCase())) {
-      return reply ? withId({ question, options: [], reply, waiting: false }) : undefined
+      return reply ? withId({ question, options: [], reply, waiting }) : undefined
     }
     options.push({ id, label })
   }
   if (options.length === 0) {
-    return reply ? withId({ question, options: [], reply, waiting: false }) : undefined
+    return reply ? withId({ question, options: [], reply, waiting }) : undefined
   }
   if (options.length < 2 || options.length > 6) {
-    return reply ? withId({ question, options: [], reply, waiting: false }) : undefined
+    return reply ? withId({ question, options: [], reply, waiting }) : undefined
   }
   return withId({ question, options, reply: reply || undefined, waiting })
 }

@@ -249,6 +249,7 @@ import {
   markLiveTail,
   markRouterTrace,
   markWaitingChoiceReplied,
+  turnAwaitingBroughtContent,
   openTurnStale,
   parseFile,
   parsePlan,
@@ -259,6 +260,7 @@ import {
   upsertPlan,
   upsertStep
 } from '@/components/runtime/trialMessages'
+import { attachBroughtContent, foldNextMessageContentTurns } from '@/components/runtime/nextMessageContentTurns'
 import { forgetTrialSession, recallTrialSession, rememberTrialSession } from '@/components/runtime/trialResume'
 import {
   beginLive,
@@ -1745,7 +1747,7 @@ async function openHistory(id: number, force = false) {
       return
     }
     // 本轮已落库收尾：以服务端事件为准，快照完成使命
-    turns.value = attachRouterTrace(turnsFromEvents(events))
+    turns.value = attachRouterTrace(foldNextMessageContentTurns(turnsFromEvents(events)))
     clearSnapshot(id)
     dropLive(id)
     // 计划停在待批准时不会再有后续事件，按钮只能靠专用接口恢复
@@ -2138,7 +2140,7 @@ function applyResumeEvents(id: number, events: TrialEvent[], live = false) {
     bindLiveTurns(id, turns.value)
     return
   }
-  turns.value = attachRouterTrace(turnsFromEvents(events))
+  turns.value = attachRouterTrace(foldNextMessageContentTurns(turnsFromEvents(events)))
   // live 的 assistant 是流式中间态，hasOpenTurn 会误判成已收尾，故用显式标志
   if (!userHalted.value && (live || hasOpenTurn(events))) {
     turns.value = attachRouterTrace(markLiveTail(turns.value, events))
@@ -2527,7 +2529,15 @@ async function runSend(
      * 后端的 replied CHOICE 会随直播帧推回来，刷新后也是同一张卡的状态。
      */
     if (isCurrentWaitingChoice(turns.value, choice?.choiceEventId)) {
-      markWaitingChoiceReplied(replyTurn, content, choice?.choiceEventId)
+      /*
+       * 回执已写下、仍在等下一条：这一句是补上的内容，不能改写第一句回执。
+       * 普通停等答复仍把选择写进询问卡。
+       */
+      if (turnAwaitingBroughtContent(replyTurn)) {
+        attachBroughtContent(replyTurn, content)
+      } else {
+        markWaitingChoiceReplied(replyTurn, content, choice?.choiceEventId)
+      }
     }
     replyTurn.status = 'streaming'
     replyTurn.phase = 'planning'

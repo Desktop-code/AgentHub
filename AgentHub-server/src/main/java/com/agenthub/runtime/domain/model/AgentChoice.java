@@ -83,6 +83,20 @@ public record AgentChoice(String question, List<Option> options, String reply, b
     }
 
     /**
+     * 回执已写下，但仍在等用户下一条把内容补上。
+     *
+     * <p>选项清空、留下这次承诺的原文；{@code waiting=true} 表示运行还没把这次询问收成
+     * 真正的答复。前端据此把下一句继续挂在原来的方案轮上。内容到了之后再改回
+     * {@link #replied(String)}，回执原文不变。
+     *
+     * @param replyText 用户这次承诺的展示文案，非空
+     * @return 已回执但仍等待补内容的结构
+     */
+    public AgentChoice repliedAwaitingContent(String replyText) {
+        return new AgentChoice(question, List.of(), replyText, true);
+    }
+
+    /**
      * 单个可点选项。
      *
      * @param id      稳定短标识（同一块内唯一；用于续作时定位用户点了哪一个）
