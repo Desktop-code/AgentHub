@@ -608,29 +608,18 @@ public class TrialRunAppService {
              * 分流必须在机械交接 / 续跑之前完成，规则吃不准才走一次方案已绑定模型。
              */
             MaReplyResumer.ReplyIntent intent = maReplies.replyIntent(session, state, optionKey, userText);
-            if (intent == MaReplyResumer.ReplyIntent.HOLD) {
-                MessageResp stopped = stopMaWait(session, state, userText, progress, false);
-                if (stopped != null) {
-                    return stopped;
-                }
-            } else if (intent == MaReplyResumer.ReplyIntent.STOP) {
-                MessageResp stopped = stopMaWait(session, state, userText, progress, true);
-                if (stopped != null) {
-                    return stopped;
-                }
-            } else if (intent == MaReplyResumer.ReplyIntent.WAIT) {
-                /*
-                 * 用户明确承诺下一条消息再给材料：把回执留在卡上、等待行保留，
-                 * 不把选项文案当成内容已经送到，也就不会马上重跑这一位再问一遍。
-                 * 只选定交付方式不走这里。
-                 */
-                MessageResp waiting = awaitMaContent(session, state, userText, progress);
-                if (waiting != null) {
-                    return waiting;
-                }
-            } else if (intent == MaReplyResumer.ReplyIntent.ROUND) {
-                // 只选定交付方式：续跑按本轮已有交付或已记下的结构化不通过继续，不停等用户贴正文
-                state.setUseRoundDelivery(true);
+            /*
+             * 点选与输入框共用同一处分派：停止、继续等待、只选定交付方式、按答复继续。
+             * 判定规则仍在 replyIntent，这里只按意图执行动作。
+             */
+            final String choiceReply = userText;
+            Optional<MessageResp> settledReply = MaWaitReplyDispatch.settle(intent,
+                    () -> stopMaWait(session, state, choiceReply, progress, false),
+                    () -> stopMaWait(session, state, choiceReply, progress, true),
+                    () -> awaitMaContent(session, state, choiceReply, progress),
+                    () -> state.setUseRoundDelivery(true));
+            if (settledReply.isPresent()) {
+                return settledReply.get();
             }
             // 「让检查重新检查」：先累加缺结论重试次数，续跑后到顶才不会只剩空转按钮
             boolean gateRetry = com.agenthub.runtime.application.router.GateReworkPolicy.isRetryOption(
@@ -1028,6 +1017,29 @@ public class TrialRunAppService {
         } finally {
             flight.finish(sessionId);
         }
+    }
+
+    /**
+     * 输入框停等回复已经收口时，把续跑结果并进本轮并按成功收尾。
+     *
+     * <p>点选路径的单飞 / 追踪由 {@link #stopMaWait} / {@link #awaitMaContent} 自己管；
+     * 输入框路径已经占着单飞和 trace，这里只负责落事件并成功收口。回调结果为空表示并发已收口。
+     *
+     * @param session   当前会话
+     * @param written   本轮已写事件
+     * @param trace     本轮追踪
+     * @param titleSeed 左栏预览
+     * @param resumed   停止或继续等待的结果；空表示并发已收口
+     * @return 本轮响应；并发已收口时为空
+     */
+    private MessageResp closeWaitReply(RunSession session, List<RunEvent> written, ObsTraceScope trace,
+                                       String titleSeed, Optional<MaReplyResumer.Resumed> resumed) {
+        if (resumed == null || resumed.isEmpty()) {
+            return null;
+        }
+        written.addAll(resumed.get().events());
+        obs.finishOk(trace);
+        return turnCloser.succeed(session, resumed.get().turn(), written, titleSeed);
     }
 
     /**
@@ -1787,36 +1799,24 @@ public class TrialRunAppService {
                  * 规则吃不准才走一次方案已绑定模型，失败 / 超时按继续。
                  */
                 MaReplyResumer.ReplyIntent intent = maReplies.replyIntent(session, maState, "", spoken);
-                Optional<MaReplyResumer.Resumed> stopped = intent == MaReplyResumer.ReplyIntent.HOLD
-                        ? maReplies.stopWaitingAsReply(sessionId, session.getUserId(), spoken)
-                        : intent == MaReplyResumer.ReplyIntent.STOP
-                        ? maReplies.stopWaitingAsUserStop(sessionId, session.getUserId(), spoken)
-                        : Optional.empty();
-                if (stopped.isPresent()) {
-                    written.addAll(stopped.get().events());
-                    obs.finishOk(trace);
-                    MessageResp done = turnCloser.succeed(session, stopped.get().turn(), written, titleSeed);
-                    settled = true;
-                    return done;
-                }
                 /*
-                 * 输入框里原样说出「下一条自己给内容」同一条选项：与点选同口径，
-                 * 只把回执留在卡上、等待行保留，不把这句话当成内容已经送到再跑一遍。
-                 * 只选定交付方式不走这里，改由续跑按本轮交付或交回修复继续。
+                 * 输入框与点选共用同一处分派。自填「下一条再给内容」仍由 replyIntent 按答复继续，
+                 * 这里不另开等待。HOLD / STOP / WAIT 收口成功才结束本轮。
                  */
-                if (intent == MaReplyResumer.ReplyIntent.WAIT) {
-                    Optional<MaReplyResumer.Resumed> waiting = maReplies.awaitAnswerContent(
-                            session, maState, spoken, mirrored);
-                    if (waiting.isPresent()) {
-                        written.addAll(waiting.get().events());
-                        obs.finishOk(trace);
-                        MessageResp done = turnCloser.succeed(session, waiting.get().turn(), written, titleSeed);
-                        settled = true;
-                        return done;
-                    }
-                }
-                if (intent == MaReplyResumer.ReplyIntent.ROUND) {
-                    maState.setUseRoundDelivery(true);
+                final ObsTraceScope waitTrace = trace;
+                final String waitTitle = titleSeed;
+                final TrialProgress waitSink = mirrored;
+                Optional<MessageResp> settledReply = MaWaitReplyDispatch.settle(intent,
+                        () -> closeWaitReply(session, written, waitTrace, waitTitle,
+                                maReplies.stopWaitingAsReply(sessionId, session.getUserId(), spoken)),
+                        () -> closeWaitReply(session, written, waitTrace, waitTitle,
+                                maReplies.stopWaitingAsUserStop(sessionId, session.getUserId(), spoken)),
+                        () -> closeWaitReply(session, written, waitTrace, waitTitle,
+                                maReplies.awaitAnswerContent(session, maState, spoken, waitSink)),
+                        () -> maState.setUseRoundDelivery(true));
+                if (settledReply.isPresent()) {
+                    settled = true;
+                    return settledReply.get();
                 }
                 // 语音里答到顶卡同样算用掉这一次机会，后续不再生成第二张
                 markCapConsumed(maState);
