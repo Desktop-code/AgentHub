@@ -7,7 +7,7 @@ import java.util.function.Supplier;
  * 方案停等回复：把意图分派到停止、继续等待、只选定交付方式或按答复继续。所属域：runtime。
  *
  * <p>点选走 {@code continueChoice}，输入框走 {@code runTurn}，两边共用这一处。
- * 不改 {@link MaReplyResumer#replyIntent} 的判定，也不改用户自填「下一条再给内容」时仍按答复继续。
+ * 不改 {@link MaReplyResumer#replyIntent} 的判定。自填是否等待下一条由 replyIntent 给出，这里只按意图分派。
  *
  * <p>HOLD / STOP / WAIT 的回调返回空，表示并发已经收口，调用方按原口径继续后面的路径。
  */

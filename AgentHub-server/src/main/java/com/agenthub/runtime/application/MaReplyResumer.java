@@ -70,8 +70,9 @@ import java.util.Set;
  *
  * <p>与工作流停等的 {@link WorkflowReplyResumer} 同构，但状态不是工作流节点，而是
  * 「一条串行方案跑到哪一位成员、问了什么、剩余谁没跑」。两侧共用同一套时间线投影：
- * 停等时把已完成成员、发问成员与 CHOICE 落成标准事件，续跑时只追加新成员，
- * 不新开运行、不再走智能网关、也不额外落一条 USER 事件。
+     * 停等时把已完成成员、发问成员与 CHOICE 落成标准事件，续跑时只追加新成员，
+     * 不新开运行、不再走智能网关。普通停等答复不落 USER；回执之后补上的内容要落成 USER，
+     * 回放才能在第一句回执后面看到这句原话。
  *
  * <p>硬边界：
  * <ul>
@@ -283,15 +284,28 @@ public class MaReplyResumer {
      */
     private Resumed closeBeforeReply(long sessionId, MaPauseSnapshot state, String reply, RuntimeException cause) {
         List<RunEvent> written = new ArrayList<>();
-        // 回执已经写过（用户先选「稍后给内容」，这条才是正文）时不再补第二张，避免盖掉原回执
-        if (state != null && state.getChoice() != null && !state.getChoice().hasReply()) {
+        /*
+         * 普通停等：回执还没写过，失败前补一张「已答复」，避免刷新后停在点不动的等待卡。
+         * 回执已经写过（用户先承诺下一条，这条才是正文）时，不能把第二句写进回执；
+         * 只把「仍在等下一条」收掉，第一句承诺原文保持不变。
+         */
+        if (state != null && state.getChoice() != null) {
             try {
-                Long waitingChoiceId = events.findLatestWaitingChoice(sessionId)
-                        .map(RunEvent::getId).orElse(null);
-                RunEvent replied = timeline.choice(sessionId, events.nextSeq(sessionId),
-                        state.getChoice().replied(reply.trim()), waitingChoiceId);
-                if (replied != null) {
-                    written.add(replied);
+                AgentChoice current = state.getChoice();
+                AgentChoice closed = null;
+                if (!current.hasReply()) {
+                    closed = current.replied(reply.trim());
+                } else if (current.waiting()) {
+                    closed = current.replied(current.reply());
+                }
+                if (closed != null) {
+                    Long waitingChoiceId = events.findLatestWaitingChoice(sessionId)
+                            .map(RunEvent::getId).orElse(null);
+                    RunEvent replied = timeline.choice(sessionId, events.nextSeq(sessionId),
+                            closed, waitingChoiceId);
+                    if (replied != null) {
+                        written.add(replied);
+                    }
                 }
             } catch (RuntimeException writeFailure) {
                 // 回执补写只是收口辅助：写不进去也不能盖住原始失败
@@ -483,14 +497,16 @@ public class MaReplyResumer {
      * 判断用户对等待卡的这一次回复：按现有逻辑继续、沿用原有 hold，还是用户自己打字要求停止。
      *
      * <p>调用位置固定在机械交接 / 下一步启动之前，不参与续跑本身。
-     * 规则见 {@link MaWaitStopIntent}；只有规则吃不准时才调用一次方案已绑定模型，
-     * 模型不可用 / 失败 / 超时一律按 {@link ReplyIntent#ANSWER} 继续。
+     * 规则见 {@link MaWaitStopIntent}；只有规则吃不准时才调用一次方案已绑定的停止模型，
+     * 停止模型不可用 / 失败 / 超时不误杀。自填未停止时再走内容到达判定。
      *
      * <p>模型自己给出的选项还要多判一层：用户明确承诺下一条自己给材料时
      * （见 {@link ReplyIntent#WAIT}）不能把选项文案当成内容已经送到。
      * 只选定交付方式（见 {@link ReplyIntent#ROUND}）也不拼回问句重跑，也不停等用户贴正文。
      * 选项带有结构化到达标记时，直接按该标记分流，不再调用「内容是否已到」的模型。
      * 平台自建的决策选项（停 / 重检 / 再补 / 补人 / 纠错）语义固定，仍按原逻辑继续。
+     * 用户自己打字且原文不等于已列选项时，先做停止判定；未停止再走同一套内容到达判定。
+     * 判为下一条或没有结论时继续等待；已经给出内容时仍按答复继续。判定不看某一句固定文字。
      *
      * @param session  当前会话；模型兜底用
      * @param state    等待快照（问句与选项的唯一真源）
@@ -505,6 +521,22 @@ public class MaReplyResumer {
         // 1) 原有「先停在这里」：点选或原样输入该选项，沿用现有停等收口
         if (isHoldSelection(choice, option, reply)) {
             return ReplyIntent.HOLD;
+        }
+        /*
+         * 回执已经写下、运行仍在等下一条内容：这一句就是补上的内容（或明确停止）。
+         * 不能再判成「下一条」，否则会再写一张回执把第一句承诺盖掉。
+         */
+        if (choice != null && choice.hasReply()) {
+            if (!reply.isEmpty()) {
+                MaWaitStopIntent.Verdict verdict = MaWaitStopIntent.rule(reply, labelsOf(choice));
+                if (verdict == MaWaitStopIntent.Verdict.STOP) {
+                    return ReplyIntent.STOP;
+                }
+                if (verdict != MaWaitStopIntent.Verdict.ANSWER && judgeStop(session, state, reply)) {
+                    return ReplyIntent.STOP;
+                }
+            }
+            return ReplyIntent.ANSWER;
         }
         // 2) 点选其它已列选项：先看这次选择有没有带来所问的内容
         if (isListedSelection(choice, option, reply)) {
@@ -541,11 +573,37 @@ public class MaReplyResumer {
         if (verdict == MaWaitStopIntent.Verdict.STOP) {
             return ReplyIntent.STOP;
         }
-        if (verdict == MaWaitStopIntent.Verdict.ANSWER) {
-            return ReplyIntent.ANSWER;
+        // 规则吃不准才走停止模型；明确答复跳过停止模型，失败仍按未停止
+        if (verdict != MaWaitStopIntent.Verdict.ANSWER && judgeStop(session, state, reply)) {
+            return ReplyIntent.STOP;
         }
-        // 4) 规则吃不准：单独走一次方案已绑定的现有模型，失败按继续
-        return judgeStop(session, state, reply) ? ReplyIntent.STOP : ReplyIntent.ANSWER;
+        /*
+         * 停止判定之后、按答复继续之前：自填也走现有内容到达判定。
+         * 承诺下一条或没有结论时继续等待，与点选同一口径；已经给出内容才按答复继续。
+         * 不按某一句固定文字判断，也不把自填的「只选定交付方式」改成 ROUND。
+         */
+        return typedArrivalIntent(session, state, reply);
+    }
+
+    /**
+     * 自填在停止判定之后，用现有内容到达判定决定是等待还是按答复继续。
+     *
+     * <p>只拦截「下一条」和「没有结论」。判定器返回只选定交付方式时仍按答复继续，
+     * 因为自填这一路原先没有交付方式分流，这次只补等待下一条。
+     *
+     * @param session 当前会话
+     * @param state   等待快照
+     * @param reply   用户自填原文
+     * @return {@link ReplyIntent#WAIT} 或 {@link ReplyIntent#ANSWER}
+     */
+    private ReplyIntent typedArrivalIntent(RunSession session, MaPauseSnapshot state, String reply) {
+        MaWaitStopTexts.AnswerArrival arrival = answerArrival(session, state, reply);
+        // 明确承诺下一条，或判定没有结论：先别把这句自填当成内容已经送到
+        if (arrival == MaWaitStopTexts.AnswerArrival.NEXT_MESSAGE
+                || arrival == MaWaitStopTexts.AnswerArrival.UNDECIDED) {
+            return ReplyIntent.WAIT;
+        }
+        return ReplyIntent.ANSWER;
     }
 
     /**
@@ -782,6 +840,15 @@ public class MaReplyResumer {
         MaRunSpec spec;
         int seq;
         List<RunEvent> written = new ArrayList<>();
+        /*
+         * 回执已写下、这次才是补上的内容：先落成 USER 事件，回放才能在第一句回执后面
+         * 看到这句原话。普通停等答复仍不落 USER，选择只写进询问卡。
+         */
+        boolean contentAfterPromise = state.getChoice() != null && state.getChoice().hasReply();
+        if (contentAfterPromise) {
+            seq = events.nextSeq(sessionId);
+            written.add(writer.append(sessionId, seq, EventType.USER, reply.trim(), null, null));
+        }
         try {
             agent = session.getAgentId() == null ? null
                     : agents.findById(session.getAgentId()).orElse(null);
@@ -800,7 +867,14 @@ public class MaReplyResumer {
              * waiting 就点不动。这里先把回执补上（卡从等待态收成「您的选择」），再按失败轮
              * 返回，由调用方统一写 ERROR 收口；不给用户留一张失效的等待卡。
              */
-            return Optional.of(closeBeforeReply(sessionId, state, reply, ex));
+            Resumed failed = closeBeforeReply(sessionId, state, reply, ex);
+            if (written.isEmpty()) {
+                return Optional.of(failed);
+            }
+            // 补上的内容已经落成 USER：失败收口也不能把这句从本轮事件里拿掉
+            List<RunEvent> combined = new ArrayList<>(written);
+            combined.addAll(failed.events());
+            return Optional.of(new Resumed(failed.turn(), combined, failed.failure()));
         }
         // 嵌套续跑要在同一条嵌套坐标里跑：成员 id / 方案键与停等那一次一致，回放才能挂回原卡
         boolean nested = state.getDepth() > 0;
@@ -837,6 +911,23 @@ public class MaReplyResumer {
                 }
                 seq++;
             }
+        } else if (contentAfterPromise) {
+            /*
+             * 内容已经补上：第一句回执原文不动，只把「仍在等下一条」收掉。
+             * 另写一条同文案、waiting=false 的 CHOICE，前端合并回原卡；不把第二句写进回执。
+             */
+            AgentChoice settled = state.getChoice().replied(state.getChoice().reply());
+            Long waitingChoiceId = events.findLatestWaitingChoice(sessionId)
+                    .map(RunEvent::getId).orElse(null);
+            RunEvent closed = timeline.choice(sessionId, seq, settled, waitingChoiceId);
+            if (closed != null) {
+                written.add(closed);
+                if (progress != null) {
+                    progress.choice(settled, waitingChoiceId);
+                }
+                seq++;
+            }
+            state.setChoice(settled);
         }
         /*
          * 动态加人确认卡上没选「补上并继续」（点「不补」或含糊自填）：不改名单、不升版本，
@@ -1038,8 +1129,8 @@ public class MaReplyResumer {
         int seq = events.nextSeq(sessionId);
         List<RunEvent> written = new ArrayList<>();
         AgentChoice repliedChoice = state.getChoice() == null
-                ? new AgentChoice("", List.of(), reply.trim(), false)
-                : state.getChoice().replied(reply.trim());
+                ? new AgentChoice("", List.of(), reply.trim(), true)
+                : state.getChoice().repliedAwaitingContent(reply.trim());
         /*
          * 回执写在这张卡上：主键取当前等待的那条 CHOICE，前端 / 回放都能原地收口，
          * 后面同一访次再出现别的询问，也不会把这条回执盖掉。
@@ -1054,8 +1145,8 @@ public class MaReplyResumer {
             seq++;
         }
         /*
-         * 快照改成「已答复」后原样重落等待行：下一条消息仍按同一轮续跑，
-         * 但用户已选过的那张卡不再回到等待态（刷新后只留回执），
+         * 快照改成「已回执、仍等下一条」后原样重落等待行：下一条消息仍按同一轮续跑。
+         * 回执带 waiting，前端才知道这一轮还没真正答完；刷新后只留回执，不再露出选项。
          * 续跑入口看到 hasReply 也不再写第二张回执。
          */
         state.setChoice(repliedChoice);

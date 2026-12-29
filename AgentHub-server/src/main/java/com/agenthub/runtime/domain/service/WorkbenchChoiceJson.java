@@ -248,12 +248,12 @@ public final class WorkbenchChoiceJson {
             JsonNode array = root.path("options");
             // 回复态允许没有 options（用户答复后选项已清掉）；没有 options 又没有 reply 才算非法
             if (!array.isArray()) {
-                return reply.isEmpty() ? null : new AgentChoice(question, List.of(), reply, false);
+                return reply.isEmpty() ? null : new AgentChoice(question, List.of(), reply, waiting);
             }
             List<AgentChoice.Option> options = new ArrayList<>();
             for (JsonNode one : array) {
                 if (one == null || !one.isObject()) {
-                    return reply.isEmpty() ? null : new AgentChoice(question, List.of(), reply, false);
+                    return reply.isEmpty() ? null : new AgentChoice(question, List.of(), reply, waiting);
                 }
                 options.add(new AgentChoice.Option(one.path("id").asText(""), one.path("label").asText(""),
                         one.path("arrival").asText("")));
@@ -261,7 +261,7 @@ public final class WorkbenchChoiceJson {
             // 统一走 AgentChoice.of：边界（非空 / id 唯一 / 2~6 项）与工具、整理结果同口径
             AgentChoice base = AgentChoice.of(question, options);
             if (base == null) {
-                return reply.isEmpty() ? null : new AgentChoice(question, List.of(), reply, false);
+                return reply.isEmpty() ? null : new AgentChoice(question, List.of(), reply, waiting);
             }
             if (waiting) {
                 return new AgentChoice(base.question(), base.options(), reply, true);

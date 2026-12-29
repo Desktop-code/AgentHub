@@ -27,8 +27,10 @@ import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.nullable;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -40,7 +42,8 @@ import static org.mockito.Mockito.when;
  *   <li>点所列选项、点原有「先停在这里」仍走现有逻辑；</li>
  *   <li>自己打字「不做了，停止吧」结束本轮：等待卡收成已答复、方案主一句机械收口、
  *       <b>不写 ERROR</b>、不拉下一位；</li>
- *   <li>规则吃不准才走一次模型；模型失败 / 抛错按答复继续，避免误杀。</li>
+ *   <li>规则吃不准才走一次停止模型；模型失败 / 抛错不误杀；</li>
+ *   <li>自填未停止时再走内容到达判定：下一条或没有结论则等待，已经给出内容则按答复继续。</li>
  * </ul>
  */
 class MaWaitStopReplyTest {
@@ -283,46 +286,119 @@ class MaWaitStopReplyTest {
                 resumer.replyIntent(session, state, "", "先停在这里"));
     }
 
-    /** 明显是在回答当前问题：直接当答复，连模型都不调。 */
+    /** 明显是在回答当前问题：停止规则直接当答复；内容已经给出时仍按答复继续。 */
     @Test
     void clearAnswerContinuesWithoutModel() {
         MaPauseSnapshot state = state();
         state.setChoice(AgentChoice.of("要不要加音效？",
                 List.of(new AgentChoice.Option("yes", "加音效"),
                         new AgentChoice.Option("no", "不要音效"))));
+        when(judge.arrival(nullable(AgentDef.class), nullable(MaRunSpec.class), anyLong(), anyLong(),
+                nullable(String.class), anyList(), anyString()))
+                .thenReturn(com.agenthub.runtime.application.router.MaWaitStopTexts.AnswerArrival.CONTENT);
 
         assertEquals(MaReplyResumer.ReplyIntent.ANSWER,
                 resumer.replyIntent(session, state, "", "用 TypeScript 实现"));
         // 带具体改动的句子不能因为出现「不做」被判成停止
         assertEquals(MaReplyResumer.ReplyIntent.ANSWER,
                 resumer.replyIntent(session, state, "", "先不做音效，加悔棋"));
-        // 整句都是停用句才结束本轮
+        // 整句都是停用句才结束本轮；停止判定之后不再走到达判定
         assertEquals(MaReplyResumer.ReplyIntent.STOP,
                 resumer.replyIntent(session, state, "", "不做了，停止吧"));
-        // 自己打字不走「内容是否已到」判定，即使卡上的选项带了标记
-        verify(judge, never()).arrival(nullable(AgentDef.class), nullable(MaRunSpec.class), anyLong(),
+        verify(judge, never()).shouldStop(nullable(AgentDef.class), nullable(MaRunSpec.class), anyLong(),
                 anyLong(), nullable(String.class), anyList(), anyString());
+        // 前两句自填已经给出内容，会走到到达判定；停止那句不能再调
+        verify(judge, times(2)).arrival(nullable(AgentDef.class), nullable(MaRunSpec.class), anyLong(),
+                anyLong(), nullable(String.class), anyList(), anyString());
+        verify(judge, never()).arrival(nullable(AgentDef.class), nullable(MaRunSpec.class), anyLong(),
+                anyLong(), nullable(String.class), anyList(), eq("不做了，停止吧"));
     }
 
     /**
-     * 输入框自填「下一条再给内容」：仍按已经答复继续，不改成等待下一条。
+     * 自填且原文不等于已列选项：到达判定为下一条时继续等待。
      *
-     * <p>点选同一句选项文案才会走 WAIT。自填这句不是已列选项的原文，也不进入停用判定。
+     * <p>判定看模型结论，不看某一句固定文字。这里用两句都不是已列选项的原文。
      */
     @Test
-    void typedNextMessagePromiseStillAnswers() {
+    void typedReplyWaitsWhenArrivalIsNextMessage() {
+        MaPauseSnapshot state = state();
+        state.setChoice(AgentChoice.of("材料怎么给我？",
+                List.of(new AgentChoice.Option("later", "下一条再给"),
+                        new AgentChoice.Option("now", "这次就带上"))));
+        when(judge.arrival(nullable(AgentDef.class), nullable(MaRunSpec.class), anyLong(), anyLong(),
+                nullable(String.class), anyList(), anyString()))
+                .thenReturn(com.agenthub.runtime.application.router.MaWaitStopTexts.AnswerArrival.NEXT_MESSAGE);
+
+        assertEquals(MaReplyResumer.ReplyIntent.WAIT,
+                resumer.replyIntent(session, state, "", "附件我回头再贴"));
+        assertEquals(MaReplyResumer.ReplyIntent.WAIT,
+                resumer.replyIntent(session, state, "", "正文随后发给你"));
+        verify(judge, times(2)).arrival(nullable(AgentDef.class), nullable(MaRunSpec.class),
+                anyLong(), anyLong(), nullable(String.class), anyList(), anyString());
+    }
+
+    /** 同样的自填，到达判定没有结论时也继续等待，不能当成已经给出内容。 */
+    @Test
+    void typedReplyWaitsWhenArrivalIsUndecided() {
+        MaPauseSnapshot state = state();
+        state.setChoice(AgentChoice.of("材料怎么给我？",
+                List.of(new AgentChoice.Option("later", "下一条再给"),
+                        new AgentChoice.Option("now", "这次就带上"))));
+        when(judge.arrival(nullable(AgentDef.class), nullable(MaRunSpec.class), anyLong(), anyLong(),
+                nullable(String.class), anyList(), anyString()))
+                .thenReturn(com.agenthub.runtime.application.router.MaWaitStopTexts.AnswerArrival.UNDECIDED);
+
+        assertEquals(MaReplyResumer.ReplyIntent.WAIT,
+                resumer.replyIntent(session, state, "", "附件我回头再贴"));
+    }
+
+    /** 自填的到达判定抛错：与点选同一口径，按没有结论继续等待。 */
+    @Test
+    void typedReplyWaitsWhenArrivalJudgeFails() {
+        MaPauseSnapshot state = state();
+        state.setChoice(AgentChoice.of("材料怎么给我？",
+                List.of(new AgentChoice.Option("later", "下一条再给"),
+                        new AgentChoice.Option("now", "这次就带上"))));
+        when(judge.arrival(nullable(AgentDef.class), nullable(MaRunSpec.class), anyLong(), anyLong(),
+                nullable(String.class), anyList(), anyString()))
+                .thenThrow(new IllegalStateException("系统提示词未带平台前缀"));
+
+        assertEquals(MaReplyResumer.ReplyIntent.WAIT,
+                resumer.replyIntent(session, state, "", "附件我回头再贴"));
+    }
+
+    /** 自填已经给出内容：停止判定之后仍按答复继续。 */
+    @Test
+    void typedReplyAnswersWhenArrivalIsContent() {
+        MaPauseSnapshot state = state();
+        state.setChoice(AgentChoice.of("材料怎么给我？",
+                List.of(new AgentChoice.Option("later", "下一条再给"),
+                        new AgentChoice.Option("now", "这次就带上"))));
+        when(judge.arrival(nullable(AgentDef.class), nullable(MaRunSpec.class), anyLong(), anyLong(),
+                nullable(String.class), anyList(), anyString()))
+                .thenReturn(com.agenthub.runtime.application.router.MaWaitStopTexts.AnswerArrival.CONTENT);
+
+        assertEquals(MaReplyResumer.ReplyIntent.ANSWER,
+                resumer.replyIntent(session, state, "", "方案按模块拆开，接口先定下来"));
+        verify(judge).arrival(nullable(AgentDef.class), nullable(MaRunSpec.class), anyLong(),
+                anyLong(), nullable(String.class), anyList(), anyString());
+    }
+
+    /** 自填明确停止：仍按停止处理，不因为到达判定改成等待。 */
+    @Test
+    void typedStopStillStopsWithoutArrivalJudge() {
         MaPauseSnapshot state = state();
         state.setChoice(AgentChoice.of("材料怎么给我？",
                 List.of(new AgentChoice.Option("later", "下一条再给"),
                         new AgentChoice.Option("now", "这次就带上"))));
 
-        assertEquals(MaReplyResumer.ReplyIntent.ANSWER,
-                resumer.replyIntent(session, state, "", "下一条再给内容"));
+        assertEquals(MaReplyResumer.ReplyIntent.STOP,
+                resumer.replyIntent(session, state, "", "不做了，停止吧"));
         verify(judge, never()).arrival(nullable(AgentDef.class), nullable(MaRunSpec.class), anyLong(),
                 anyLong(), nullable(String.class), anyList(), anyString());
     }
 
-    /** 规则吃不准才走模型；模型判停就结束，判继续 / 抛错都按答复继续。 */
+    /** 规则吃不准才走停止模型；模型判停就结束。未停止时再看到达判定，内容已到才按答复继续。 */
     @Test
     void ambiguousReplyFallsBackToBoundModelAndFailsOpen() {
         MaPauseSnapshot state = state();
@@ -337,10 +413,13 @@ class MaWaitStopReplyTest {
 
         when(judge.shouldStop(nullable(AgentDef.class), nullable(MaRunSpec.class), anyLong(), anyLong(),
                 nullable(String.class), anyList(), anyString())).thenReturn(false);
+        when(judge.arrival(nullable(AgentDef.class), nullable(MaRunSpec.class), anyLong(), anyLong(),
+                nullable(String.class), anyList(), anyString()))
+                .thenReturn(com.agenthub.runtime.application.router.MaWaitStopTexts.AnswerArrival.CONTENT);
         assertEquals(MaReplyResumer.ReplyIntent.ANSWER,
                 resumer.replyIntent(session, state, "", "嗯"));
 
-        // 模型不可用 / 抛错：按答复继续，不误杀
+        // 停止模型不可用 / 抛错：不误杀；到达判定给出内容时仍按答复继续
         when(judge.shouldStop(nullable(AgentDef.class), nullable(MaRunSpec.class), anyLong(), anyLong(),
                 nullable(String.class), anyList(), anyString()))
                 .thenThrow(new IllegalStateException("model down"));
@@ -360,6 +439,48 @@ class MaWaitStopReplyTest {
                 List.of(new AgentChoice.Option("yes", "加音效"),
                         new AgentChoice.Option("no", "不要音效"))).awaiting());
         return state;
+    }
+
+    /**
+     * 回执已写下、仍在等下一条：下一句按答复继续，不再判成「下一条」。
+     * 判定不看某一句固定文字。
+     */
+    @Test
+    void broughtContentAfterReceiptContinuesWithoutArrivalJudge() {
+        MaPauseSnapshot waiting = state();
+        waiting.setChoice(waiting.getChoice().repliedAwaitingContent("语言我下一条再告诉你"));
+
+        assertEquals(MaReplyResumer.ReplyIntent.ANSWER,
+                resumer.replyIntent(session, waiting, "", "用 Python 写"));
+        verify(judge, never()).arrival(nullable(AgentDef.class), nullable(MaRunSpec.class), anyLong(),
+                anyLong(), nullable(String.class), anyList(), anyString());
+    }
+
+    /** 点选留下的下一条回执之后，补上的内容同样按答复继续。 */
+    @Test
+    void clickedReceiptThenBroughtContentContinues() {
+        MaPauseSnapshot waiting = state();
+        waiting.setChoice(waiting.getChoice().repliedAwaitingContent("下一条再给"));
+
+        assertEquals(MaReplyResumer.ReplyIntent.ANSWER,
+                resumer.replyIntent(session, waiting, "", "材料在这里"));
+    }
+
+    /** 下一条回执同时带原文和 waiting，刷新后仍能看出这一轮还在等补内容。 */
+    @Test
+    void awaitAnswerContentKeepsReceiptWaiting() {
+        MaPauseSnapshot waiting = state();
+        Optional<MaReplyResumer.Resumed> held = resumer.awaitAnswerContent(
+                session, waiting, "语言我下一条再告诉你", null);
+
+        assertTrue(held.isPresent());
+        RunEvent receipt = held.get().events().get(0);
+        assertEquals(EventType.CHOICE.code(), receipt.getEventType());
+        assertTrue(receipt.getContentText().contains("语言我下一条再告诉你"), receipt.getContentText());
+        assertTrue(receipt.getContentText().contains("\"waiting\":true"), receipt.getContentText());
+        assertTrue(waiting.getChoice().hasReply());
+        assertTrue(waiting.getChoice().waiting());
+        assertEquals("语言我下一条再告诉你", waiting.getChoice().reply());
     }
 
     /** 最小事件替身：只回填序号、类型与正文，供断言使用。 */

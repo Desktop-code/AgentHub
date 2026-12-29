@@ -54,7 +54,7 @@ import static org.mockito.Mockito.when;
 /**
  * 方案停等：点选和输入框对同一次回复走同一处分派。所属域：runtime。
  *
- * <p>覆盖停止、继续等待、只选定交付方式、按答复继续。输入框自填「下一条再给内容」仍按答复继续。
+ * <p>覆盖停止、继续等待、只选定交付方式、按答复继续。自填被判为等待下一条时，与点选一样继续等待。
  * 不起服务，不出站模型。
  */
 @ExtendWith(MockitoExtension.class)
@@ -271,21 +271,21 @@ class MaWaitReplyAppServiceTest {
     }
 
     /**
-     * 输入框自填「下一条再给内容」：replyIntent 仍按答复，续跑而不是等待下一条。
+     * 输入框自填且原文不等于已列选项：replyIntent 判为等待下一条时，留下回执并继续等待，不续跑。
      */
     @Test
-    void typedNextMessagePromiseStillResumes() {
-        when(maReplies.replyIntent(session, state, "", "下一条再给内容"))
-                .thenReturn(MaReplyResumer.ReplyIntent.ANSWER);
-        when(maReplies.resumeWaiting(any(), any(), anyString(), nullable(TrialProgress.class)))
-                .thenReturn(Optional.of(resumed("按答复继续")));
+    void typedWaitKeepsWaitingWithoutResume() {
+        when(maReplies.replyIntent(session, state, "", "附件我回头再贴"))
+                .thenReturn(MaReplyResumer.ReplyIntent.WAIT);
+        when(maReplies.awaitAnswerContent(any(), any(), anyString(), nullable(TrialProgress.class)))
+                .thenReturn(Optional.of(resumed("等你补充内容后继续")));
 
-        MessageResp resp = service.send(SESSION_ID, "下一条再给内容");
+        MessageResp resp = service.send(SESSION_ID, "附件我回头再贴");
 
         assertEquals(RunStatus.SUCCESS.name(), resp.getStatus());
-        verify(maReplies).replyIntent(session, state, "", "下一条再给内容");
-        verify(maReplies).resumeWaiting(any(), any(), anyString(), nullable(TrialProgress.class));
-        verify(maReplies, never()).awaitAnswerContent(any(), any(), anyString(), nullable(TrialProgress.class));
+        verify(maReplies).replyIntent(session, state, "", "附件我回头再贴");
+        verify(maReplies).awaitAnswerContent(any(), any(), anyString(), nullable(TrialProgress.class));
+        verify(maReplies, never()).resumeWaiting(any(), any(), anyString(), nullable(TrialProgress.class));
     }
 
     /** @return 业务方案执行来源，试跑页也按计划停等 */

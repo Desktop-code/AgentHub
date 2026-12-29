@@ -1774,7 +1774,8 @@ public class TrialRunAppService {
                     : Optional.empty();
             /*
              * 方案在对话里停等（子专家询问）：这一句当回复而不是新问题，等待行在开 trace 前已探过
-             * （{@code waitingMa}），续跑成功后不落 USER 事件，选项清掉、选择写进该子专家卡。
+             * （{@code waitingMa}）。普通答复不落 USER，选择写进该子专家卡。
+             * 回执已写下、仍在等下一条时，这一句是补上的内容，续跑入口会把它落成 USER。
              * 业务方案开计划时，试跑页（DEBUG）也走这条续跑：只认自己落过的等待行，
              * 不做跨会话猜测；开关关闭的旧会话仍按新问题处理。
              */
@@ -1784,11 +1785,21 @@ public class TrialRunAppService {
             TrialProgress mirrored = progress;
             if ((waitingRun.isPresent() || waitingMa.isPresent()) && progress != null) {
                 /*
-                 * 续跑轮没有新的用户事件：beginAt 只对齐序号，避免内存快照多出一个用户气泡。
+                 * 普通停等答复不落 USER：beginAt 只对齐序号，避免内存快照多出一个用户气泡。
                  * 方案续跑会先把「已答复」的 CHOICE 写在 userSeq 上，再开始跑模型；
                  * 内存增量必须从 userSeq+1 起，否则刷新合并时同序号会覆盖掉这条回复。
+                 *
+                 * 回执已写下、这一句是补上的内容时，续跑会先落 USER。快照从这句用户事件起，
+                 * 刷新后才能在第一句回执后面看到它。
                  */
-                live.beginAt(sessionId, waitingMa.isPresent() ? userSeq + 1 : userSeq);
+                boolean broughtContent = waitingMa.isPresent()
+                        && waitingMa.get().getChoice() != null
+                        && waitingMa.get().getChoice().hasReply();
+                if (broughtContent) {
+                    live.begin(sessionId, userSeq, spoken);
+                } else {
+                    live.beginAt(sessionId, waitingMa.isPresent() ? userSeq + 1 : userSeq);
+                }
                 mirrored = TrialLiveBuffer.tee(progress, live.recorder(sessionId));
             }
             if (waitingMa.isPresent()) {
@@ -1800,8 +1811,8 @@ public class TrialRunAppService {
                  */
                 MaReplyResumer.ReplyIntent intent = maReplies.replyIntent(session, maState, "", spoken);
                 /*
-                 * 输入框与点选共用同一处分派。自填「下一条再给内容」仍由 replyIntent 按答复继续，
-                 * 这里不另开等待。HOLD / STOP / WAIT 收口成功才结束本轮。
+                 * 输入框与点选共用同一处分派。自填是否等待下一条由 replyIntent 判定，
+                 * 这里不另开分支。HOLD / STOP / WAIT 收口成功才结束本轮。
                  */
                 final ObsTraceScope waitTrace = trace;
                 final String waitTitle = titleSeed;

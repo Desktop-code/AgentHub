@@ -304,7 +304,10 @@ export interface TrialChoiceView {
   options: TrialChoiceOption[]
   /** 用户已答复的展示文案；未答复为空。方案停等续跑后只留它，选项清空 */
   reply?: string
-  /** true 表示这条询问对应的方案运行正停在这位子专家处等用户 */
+  /**
+   * true 表示这条询问对应的方案运行正停在这位子专家处等用户。
+   * 回执已写下、仍在等下一条内容时，reply 与 waiting 会同时有值。
+   */
   waiting?: boolean
   /**
    * 这条选项落库后的 CHOICE 事件主键（直播「已答复」帧携带）。
@@ -673,6 +676,19 @@ export interface ChatTurn {
    * 不落库。afterId 是这次上场边界块的 id；空串表示从本轮开头算。
    */
   pendingVisitConclusion?: { afterId: string; text: string }
+  /**
+   * 方案停等「下一条再给内容」之后补上的用户消息。
+   *
+   * <p>位置固定在第一句回执后面，仍挂在原来的方案轮上，不另起助手轮。
+   * 直播由发送路径写入；回放由落库 USER 事件折回这一轮。
+   */
+  followUpUsers?: Array<{
+    key: string
+    text: string
+    images?: string[]
+    attachments?: ChatTurn['attachments']
+    afterChoiceEventId?: number
+  }>
 }
 
 /**

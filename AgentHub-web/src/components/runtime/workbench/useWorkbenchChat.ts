@@ -81,6 +81,7 @@ import {
   retractAssistantText,
   stoppedClosure,
   turnProgressing,
+  turnAwaitingBroughtContent,
   turnStillWaitingChoice,
   turnsFromEvents,
   upsertPlan,
@@ -88,6 +89,7 @@ import {
   workflowStillWaitingForReply
 } from '@/components/runtime/trialMessages'
 import { alignTurnsAfterRun, mergeTurnsAfterRun } from '@/components/runtime/trialMerge'
+import { attachBroughtContent, foldNextMessageContentTurns } from '@/components/runtime/nextMessageContentTurns'
 import { routeWorkbenchAnswer } from '@/components/runtime/workbench/chat/workbenchAnswerText'
 import { forgetTrialSession, recallTrialSession, rememberTrialSession } from '@/components/runtime/trialResume'
 import {
@@ -1113,7 +1115,7 @@ export function useWorkbenchChat(pageActive: Ref<boolean>) {
        * 块、先后、正文、归属都取回放；第一轮规划条与补人后的新规划同理。
        * 这种局面下角色序列对不上，{@link alignTurnsAfterRun} 内部的合并会整表取回放。
        */
-      const fresh = turnsFromEvents(events)
+      const fresh = foldNextMessageContentTurns(turnsFromEvents(events))
       turns.value = alignTurnsAfterRun(turns.value, fresh, mergeKeys)
       clearSnapshot(id)
       dropLive(id)
@@ -1250,8 +1252,15 @@ export function useWorkbenchChat(pageActive: Ref<boolean>) {
       return
     }
     if (maContinuing && waitingTurn) {
-      // 方案停等：卡内先记下这次回复（选项清空），后续增量接在这一轮
-      markWaitingChoiceReplied(waitingTurn, content)
+      /*
+       * 回执已写下、仍在等下一条：这一句是补上的内容，不能改写第一句回执。
+       * 普通停等答复仍把选择写进询问卡。
+       */
+      if (turnAwaitingBroughtContent(waitingTurn)) {
+        attachBroughtContent(waitingTurn, content, images, pendingAttachments(images, files, order))
+      } else {
+        markWaitingChoiceReplied(waitingTurn, content)
+      }
     } else if (workflowContinuing) {
       // 工作流等待：先把旧选项摘掉，避免用户以为没点中而重复选
       clearWaitingChoice()
@@ -2617,7 +2626,7 @@ export function useWorkbenchChat(pageActive: Ref<boolean>) {
       bindLiveTurns(id, turns.value)
       return
     }
-    const rebuilt = turnsFromEvents(events)
+    const rebuilt = foldNextMessageContentTurns(turnsFromEvents(events))
     /*
      * 回放少掉了本地已经出现的用户提问（本轮 user 行还没落库 / 事件接口落后一拍）：
      * 整表替换就会把中栏已经画出来的问答气泡拍掉，只剩助手卡。
@@ -3098,7 +3107,7 @@ export function useWorkbenchChat(pageActive: Ref<boolean>) {
       }
       // 离开期间服务端已经跑完：对齐终态，不再挂轮询
       if (events.length) {
-        const rebuilt = turnsFromEvents(events)
+        const rebuilt = foldNextMessageContentTurns(turnsFromEvents(events))
         /*
          * 回放没带上本轮提问（user 行落后）：不许用它覆盖本地，否则用户气泡会消失。
          * 这条只在「回放不比本地少提问」时才对齐，其余情况保留本地时间线。
