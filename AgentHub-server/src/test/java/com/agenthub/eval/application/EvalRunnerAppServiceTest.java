@@ -114,7 +114,10 @@ class EvalRunnerAppServiceTest {
                 () -> currentTenant, operator, operLog, json);
 
         ReportBuilder reportBuilder = new ReportBuilder(json, properties);
-        runner = new EvalRunnerAppService(runs, results, cases, agents, trialPort, openJudgePort,
+        runner = new EvalRunnerAppService(runs, results, cases, agents,
+                mock(com.agenthub.agent.domain.repository.MaDefRepository.class),
+                mock(com.agenthub.workflow.domain.repository.WorkflowDefRepository.class),
+                trialPort, openJudgePort,
                 reportBuilder, flight, assembler, () -> currentTenant, operator, operLog, properties, json,
                 judgeResolver);
         runService = new EvalRunAppService(suites, cases, runs, results, assembler,
@@ -619,6 +622,10 @@ class EvalRunnerAppServiceTest {
         one.setInput(json.createObjectNode().put("message", "问题 " + key));
         one.setSortOrder(sort);
         one.setEnabled(1);
+        // 当前口径：没有断言不能当通过；默认套件补一条必过断言，避免旧用例被标成待补断言
+        one.setAssertions(json.createArrayNode().add(json.createObjectNode()
+                .put("type", "status_equals")
+                .set("args", json.createObjectNode().put("status", "SUCCESS"))));
         return one;
     }
 

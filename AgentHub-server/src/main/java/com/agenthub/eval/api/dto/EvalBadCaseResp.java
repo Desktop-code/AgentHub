@@ -17,7 +17,17 @@ public class EvalBadCaseResp {
     private Long suiteId;
     private Integer suiteVersion;
     private Long agentId;
+    /** AGENT|MA|WORKFLOW */
+    private String targetType;
+    /** 被测对象主键 */
+    private Long targetId;
     private String caseKey;
+    /** 用例标题 */
+    private String title;
+    /** 原始输入，补断言 / 回流展示用 */
+    private JsonNode input;
+    /** 期望 */
+    private JsonNode expect;
     private String verdict;
     private Integer rulePassed;
     private String openjudgeStatus;

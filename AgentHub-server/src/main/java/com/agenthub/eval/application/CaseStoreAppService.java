@@ -507,6 +507,7 @@ public class CaseStoreAppService {
         row.setSuiteVersion(version);
         row.setCaseKey(old.getCaseKey());
         row.setTitle(old.getTitle());
+        row.setTargetType(old.getTargetType());
         row.setTagsJson(old.getTagsJson());
         row.setInputJson(old.getInputJson());
         row.setExpectJson(old.getExpectJson());

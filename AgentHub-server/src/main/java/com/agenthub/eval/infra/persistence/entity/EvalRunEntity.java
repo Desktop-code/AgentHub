@@ -25,6 +25,10 @@ public class EvalRunEntity extends EvalAuditEntity {
     private Long tenantId;
     private Long suiteId;
     private Integer suiteVersion;
+    /** AGENT|MA|WORKFLOW */
+    private String targetType;
+    /** 被测对象主键 */
+    private Long targetId;
     private Long agentId;
     private String agentSnapshotHash;
     /** PENDING|RUNNING|CANCELING|SUCCEEDED|FAILED|PARTIAL */
@@ -32,6 +36,8 @@ public class EvalRunEntity extends EvalAuditEntity {
     /** 1 通过 / 0 未通过 / null 未出结果 */
     private Integer gatePassed;
     private Integer totalCases;
+    /** 同一条用例重复次数；未指定为 1 */
+    private Integer repeatCount;
     private Integer passed;
     private Integer failed;
     private Integer errored;

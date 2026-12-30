@@ -116,11 +116,14 @@ public class InMemoryEvalRunRepository implements EvalRunRepository {
         copy.setTenantId(src.getTenantId());
         copy.setSuiteId(src.getSuiteId());
         copy.setSuiteVersion(src.getSuiteVersion());
+        copy.setTargetType(src.getTargetType());
+        copy.setTargetId(src.getTargetId());
         copy.setAgentId(src.getAgentId());
         copy.setAgentSnapshotHash(src.getAgentSnapshotHash());
         copy.setStatus(src.getStatus());
         copy.setGatePassed(src.getGatePassed());
         copy.setTotalCases(src.getTotalCases());
+        copy.setRepeatCount(src.getRepeatCount());
         copy.setPassed(src.getPassed());
         copy.setFailed(src.getFailed());
         copy.setErrored(src.getErrored());

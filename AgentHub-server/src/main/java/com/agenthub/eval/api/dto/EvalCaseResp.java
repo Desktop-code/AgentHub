@@ -17,6 +17,8 @@ public class EvalCaseResp {
     private Integer suiteVersion;
     private String caseKey;
     private String title;
+    /** AGENT|MA|WORKFLOW */
+    private String targetType;
     /** 标签数组 */
     private List<String> tags;
     private JsonNode input;

@@ -27,7 +27,11 @@ public class EvalRun {
     private Long suiteId;
     /** 钉死的套件版本 */
     private Integer suiteVersion;
-    /** 被测 Agent */
+    /** 被测对象类型：AGENT|MA|WORKFLOW */
+    private String targetType;
+    /** 被测对象主键 */
+    private Long targetId;
+    /** 被测 Agent；方案 / 工作流跑批可空 */
     private Long agentId;
     /** 绑定/L3/runtime/模型槽指纹；本刀可为空（刀2b 再算真值） */
     private String agentSnapshotHash;
@@ -37,6 +41,8 @@ public class EvalRun {
     private Integer gatePassed;
     /** 计划用例数（等于建跑时插入的 result 行数） */
     private Integer totalCases;
+    /** 同一条用例重复次数；未指定为 1 */
+    private Integer repeatCount;
     /** 通过数 */
     private Integer passed;
     /** 未通过数 */

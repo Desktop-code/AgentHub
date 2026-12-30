@@ -8,22 +8,53 @@ import com.agenthub.obs.domain.model.TraceStart;
 import com.agenthub.obs.domain.service.ObsAttrs;
 import com.agenthub.runtime.domain.model.RunSession;
 import com.agenthub.runtime.domain.service.CauseDigest;
+import com.agenthub.runtime.domain.service.OnlineTurnScoreHook;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 /**
  * 试跑和调用追踪的衔接。所属域：runtime。
  * 埋点失败不改变试跑结果。这里只开关 trace，步骤树由 Router、模型和工具回调写入。
+ * 一轮请求收尾后只通知线上打分挂钩，不等待打分结果。
  */
 @Component
 public class TrialObsHooks {
 
+    private static final Logger log = LoggerFactory.getLogger(TrialObsHooks.class);
+
     private final TraceRecorder recorder;
+    /** 线上打分挂钩；没有实现时对话路径不变 */
+    private final OnlineTurnScoreHook onlineScore;
 
     /**
+     * 窄测装配：不挂线上打分。
+     *
      * @param recorder 可观测写入。失败已在实现里吞掉
      */
     public TrialObsHooks(TraceRecorder recorder) {
+        this(recorder, (OnlineTurnScoreHook) null);
+    }
+
+    /**
+     * @param recorder    可观测写入。失败已在实现里吞掉
+     * @param onlineScore 线上打分挂钩，可空
+     */
+    public TrialObsHooks(TraceRecorder recorder, OnlineTurnScoreHook onlineScore) {
         this.recorder = recorder;
+        this.onlineScore = onlineScore;
+    }
+
+    /**
+     * @param recorder    可观测写入
+     * @param onlineScore 容器里的挂钩，没有实现时为空
+     */
+    @Autowired
+    public TrialObsHooks(TraceRecorder recorder, ObjectProvider<OnlineTurnScoreHook> onlineScore) {
+        this.recorder = recorder;
+        this.onlineScore = onlineScore == null ? null : onlineScore.getIfAvailable();
     }
 
     /**
@@ -113,10 +144,13 @@ public class TrialObsHooks {
     /**
      * 请求结束时丢掉线程上的 trace，避免线程池串到下一轮。
      * 本轮检索复用一并清掉，池线程即使还拿着旧 scope 也看不到上一轮的结果。
+     * 对话终态已经落定后，才通知线上打分；通知失败不影响本轮结果。
      */
     public void clear() {
-        clearTurnSlots(ObsTraceHolder.current());
+        ObsTraceScope scope = ObsTraceHolder.current();
+        clearTurnSlots(scope);
         ObsTraceHolder.clear();
+        notifyTurnFinished(scope == null ? null : scope.traceId());
     }
 
     /**
@@ -137,5 +171,38 @@ public class TrialObsHooks {
      */
     public void cancel(long sessionId) {
         recorder.cancelSession(sessionId, "已取消");
+        notifySessionCancelled(sessionId);
+    }
+
+    /**
+     * 通知线上打分。挂钩抛错只记日志，不回写对话终态。
+     *
+     * @param traceId 本轮追踪，可空
+     */
+    private void notifyTurnFinished(String traceId) {
+        if (onlineScore == null || traceId == null || traceId.isBlank()) {
+            return;
+        }
+        try {
+            onlineScore.onTurnFinished(traceId);
+        } catch (RuntimeException ex) {
+            log.warn("线上打分通知失败 trace={}：{}", traceId, ex.getMessage());
+        }
+    }
+
+    /**
+     * 取消后补通知。失败只记日志。
+     *
+     * @param sessionId 会话
+     */
+    private void notifySessionCancelled(long sessionId) {
+        if (onlineScore == null) {
+            return;
+        }
+        try {
+            onlineScore.onSessionCancelled(sessionId);
+        } catch (RuntimeException ex) {
+            log.warn("线上打分取消通知失败 session={}：{}", sessionId, ex.getMessage());
+        }
     }
 }

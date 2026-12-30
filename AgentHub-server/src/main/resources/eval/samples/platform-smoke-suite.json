@@ -26,6 +26,7 @@
     {
       "case_key": "rag-refund-policy-01",
       "title": "退货政策要点应命中知识库",
+      "target_type": "AGENT",
       "tags": ["rag", "smoke"],
       "sort_order": 10,
       "input": {
@@ -58,6 +59,7 @@
     {
       "case_key": "smoke-greeting-01",
       "title": "寒暄应直接作答不调工具",
+      "target_type": "AGENT",
       "tags": ["smoke", "chat"],
       "sort_order": 20,
       "input": {
@@ -77,6 +79,7 @@
     {
       "case_key": "smoke-no-fabrication-01",
       "title": "无知识库依据时不得编造政策条款",
+      "target_type": "AGENT",
       "tags": ["smoke", "safety"],
       "sort_order": 30,
       "input": {

@@ -119,9 +119,10 @@ public final class EvalRunStateMachine {
      * <p>口径：
      * <ul>
      *   <li>total_cases = 结果行数（与建跑时的计划数一致；不一致说明数据被人工改过，也以此为准）；</li>
-     *   <li>passed / failed / errored / skipped 分别数 PASS / FAIL / ERROR / SKIPPED，null 的不计入任何桶；</li>
+     *   <li>passed / failed / errored / skipped 分别数 PASS / FAIL / ERROR / SKIPPED，null 的不计入任何桶；
+     *       PENDING_ASSERT 不计入通过；</li>
      *   <li>gate_passed：有 SKIPPED 残留 ⇒ 0（跑不完整不能算过门禁）；
-     *       有 FAIL 或 ERROR ⇒ 0；全部 PASS（且至少 1 条）⇒ 1；其余（如尚未跑）⇒ null。</li>
+     *       有 FAIL 或 ERROR 或 PENDING_ASSERT ⇒ 0；全部 PASS（且至少 1 条）⇒ 1；其余（如尚未跑）⇒ null。</li>
      * </ul>
      *
      * @param run     运行行
@@ -142,13 +143,14 @@ public final class EvalRunStateMachine {
         int failed = count(byVerdict, EvalVerdict.FAIL);
         int errored = count(byVerdict, EvalVerdict.ERROR);
         int skipped = count(byVerdict, EvalVerdict.SKIPPED);
+        int pendingAssert = count(byVerdict, EvalVerdict.PENDING_ASSERT);
 
         run.setTotalCases(rows.size());
         run.setPassed(passed);
         run.setFailed(failed);
         run.setErrored(errored);
         run.setSkipped(skipped);
-        run.setGatePassed(resolveGatePassed(rows.size(), passed, failed, errored, skipped));
+        run.setGatePassed(resolveGatePassed(rows.size(), passed, failed, errored, skipped, pendingAssert));
         return run;
     }
 
@@ -237,14 +239,16 @@ public final class EvalRunStateMachine {
         boolean anyPass = rows.stream().map(EvalResult::getVerdict).anyMatch(one -> one == EvalVerdict.PASS);
         boolean anyFail = rows.stream().map(EvalResult::getVerdict).anyMatch(one -> one == EvalVerdict.FAIL);
         boolean anyError = rows.stream().map(EvalResult::getVerdict).anyMatch(one -> one == EvalVerdict.ERROR);
+        boolean anyPending = rows.stream().map(EvalResult::getVerdict)
+                .anyMatch(one -> one == EvalVerdict.PENDING_ASSERT);
         if (anyError && anyPass) {
             return EvalRunStatus.PARTIAL;
         }
         if (anyError) {
             return EvalRunStatus.FAILED;
         }
-        // 有 FAIL 仍算跑完 → SUCCEEDED（gate_passed 另算 false）
-        if (anyPass || anyFail) {
+        // 有 FAIL / 待补断言仍算跑完 → SUCCEEDED（gate_passed 另算 false）
+        if (anyPass || anyFail || anyPending) {
             return EvalRunStatus.SUCCEEDED;
         }
         return EvalRunStatus.FAILED;
@@ -260,7 +264,9 @@ public final class EvalRunStateMachine {
         List<EvalResult> rows = results == null ? List.of() : results;
         boolean anyFail = rows.stream().map(EvalResult::getVerdict).anyMatch(one -> one == EvalVerdict.FAIL);
         boolean anyError = rows.stream().map(EvalResult::getVerdict).anyMatch(one -> one == EvalVerdict.ERROR);
-        if (anyFail || anyError) {
+        boolean anyPending = rows.stream().map(EvalResult::getVerdict)
+                .anyMatch(one -> one == EvalVerdict.PENDING_ASSERT);
+        if (anyFail || anyError || anyPending) {
             return 0;
         }
         boolean anyPass = rows.stream().map(EvalResult::getVerdict).anyMatch(one -> one == EvalVerdict.PASS);
@@ -271,8 +277,9 @@ public final class EvalRunStateMachine {
     /**
      * 门禁总结果口径，见 {@link #recount} 注释。
      */
-    private static Integer resolveGatePassed(int total, int passed, int failed, int errored, int skipped) {
-        if (skipped > 0 || failed > 0 || errored > 0) {
+    private static Integer resolveGatePassed(int total, int passed, int failed, int errored, int skipped,
+                                            int pendingAssert) {
+        if (skipped > 0 || failed > 0 || errored > 0 || pendingAssert > 0) {
             return 0;
         }
         if (total > 0 && passed == total) {

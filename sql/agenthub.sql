@@ -389,6 +389,7 @@ CREATE TABLE `eval_case`  (
   `suite_version` int(11) NOT NULL COMMENT '钉死的套件版本',
   `case_key` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL COMMENT '套件版本内用例键',
   `title` varchar(256) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL COMMENT '标题',
+  `target_type` varchar(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL DEFAULT 'AGENT' COMMENT '被测对象类型：AGENT|MA|WORKFLOW',
   `tags_json` json NULL COMMENT '标签数组',
   `input_json` json NOT NULL COMMENT '输入：message/locale/cache_policy 等',
   `expect_json` json NULL COMMENT '期望：reference/expect_tools 等',
@@ -410,6 +411,40 @@ CREATE TABLE `eval_case`  (
 ) ENGINE = InnoDB AUTO_INCREMENT = 1 CHARACTER SET = utf8mb4 COLLATE = utf8mb4_general_ci COMMENT = '评测用例（按 suite_version 钉死）' ROW_FORMAT = Dynamic;
 
 -- ----------------------------
+-- Table structure for eval_online_score
+-- ----------------------------
+DROP TABLE IF EXISTS `eval_online_score`;
+CREATE TABLE `eval_online_score`  (
+  `id` bigint(20) NOT NULL AUTO_INCREMENT COMMENT '主键',
+  `tenant_id` bigint(20) NOT NULL COMMENT '租户',
+  `session_id` bigint(20) NOT NULL COMMENT 'agent_run_session.id',
+  `trace_id` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL COMMENT '这次调用追踪',
+  `target_type` varchar(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL DEFAULT 'AGENT' COMMENT '被测对象类型：AGENT|MA|WORKFLOW',
+  `target_id` bigint(20) NULL DEFAULT NULL COMMENT '被测对象主键',
+  `verdict` varchar(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL COMMENT 'PASS|FAIL|ERROR',
+  `rule_passed` tinyint(4) NULL DEFAULT NULL COMMENT '通用硬检查是否通过',
+  `fail_reasons_json` json NULL COMMENT '失败原因数组',
+  `checks_json` json NULL COMMENT '通用检查明细',
+  `input_json` json NULL COMMENT '当时原始输入；多轮含前文 turns',
+  `has_artifact` tinyint(4) NULL DEFAULT NULL COMMENT '是否留下产物文件',
+  `latency_ms` int(11) NULL DEFAULT NULL COMMENT '这次调用耗时毫秒',
+  `llm_call_count` int(11) NULL DEFAULT NULL COMMENT '模型调用次数',
+  `tool_call_count` int(11) NULL DEFAULT NULL COMMENT '工具调用次数',
+  `error_message` varchar(1024) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NULL DEFAULT NULL COMMENT '打分自身失败说明',
+  `deleted` tinyint(4) NOT NULL DEFAULT 0 COMMENT '0未删 1已删',
+  `finished_time` datetime NULL DEFAULT NULL COMMENT '这次调用终态时间',
+  `create_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '打分写入时间',
+  `update_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+  PRIMARY KEY (`id`) USING BTREE,
+  UNIQUE INDEX `uk_trace_id`(`trace_id`) USING BTREE,
+  INDEX `idx_tenant_finished`(`tenant_id`, `finished_time`) USING BTREE,
+  INDEX `idx_tenant_target`(`tenant_id`, `target_type`, `target_id`) USING BTREE,
+  INDEX `idx_session`(`session_id`) USING BTREE,
+  INDEX `idx_verdict`(`verdict`) USING BTREE,
+  INDEX `idx_deleted`(`deleted`) USING BTREE
+) ENGINE = InnoDB AUTO_INCREMENT = 1 CHARACTER SET = utf8mb4 COLLATE = utf8mb4_general_ci COMMENT = '对话页一轮结束后的线上打分' ROW_FORMAT = Dynamic;
+
+-- ----------------------------
 -- Table structure for eval_result
 -- ----------------------------
 DROP TABLE IF EXISTS `eval_result`;
@@ -420,11 +455,13 @@ CREATE TABLE `eval_result`  (
   `case_key` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL COMMENT '对应 eval_case.case_key',
   `case_id` bigint(20) NULL DEFAULT NULL COMMENT '可选钉死 eval_case.id',
   `sort_order` int(11) NOT NULL DEFAULT 0,
-  `verdict` varchar(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NULL DEFAULT NULL COMMENT 'PASS|FAIL|ERROR|SKIPPED；未跑完可空',
+  `verdict` varchar(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NULL DEFAULT NULL COMMENT 'PASS|FAIL|ERROR|SKIPPED|PENDING_ASSERT；未跑完可空',
+  `repeat_summary` varchar(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NULL DEFAULT NULL COMMENT 'ALWAYS_PASS|PARTIAL_PASS|NEVER_PASS|PENDING_ASSERT；未跑完可空',
   `rule_passed` tinyint(4) NULL DEFAULT NULL,
   `openjudge_status` varchar(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NULL DEFAULT NULL COMMENT 'OK|SKIPPED|ERROR|DISABLED',
   `scores_json` json NULL COMMENT '规则明细 + openjudge',
   `artifact_summary_json` json NULL COMMENT '终答摘要/工具/usage',
+  `repeats_json` json NULL COMMENT '每一次重复的判定、输入、实际输出和调用追踪',
   `session_id` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NULL DEFAULT NULL COMMENT '现网试跑会话 id',
   `trace_id` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NULL DEFAULT NULL,
   `cache_hit` tinyint(4) NULL DEFAULT NULL,
@@ -455,11 +492,14 @@ CREATE TABLE `eval_run`  (
   `tenant_id` bigint(20) NOT NULL COMMENT '租户',
   `suite_id` bigint(20) NOT NULL COMMENT 'eval_suite.id',
   `suite_version` int(11) NOT NULL COMMENT '钉死的套件版本',
-  `agent_id` bigint(20) NOT NULL COMMENT '被测 Agent',
+  `target_type` varchar(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL DEFAULT 'AGENT' COMMENT '被测对象类型：AGENT|MA|WORKFLOW',
+  `target_id` bigint(20) NULL DEFAULT NULL COMMENT '被测对象主键',
+  `agent_id` bigint(20) NULL DEFAULT NULL COMMENT '被测 Agent；方案/工作流跑批可空',
   `agent_snapshot_hash` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NULL DEFAULT NULL COMMENT '绑定/L3/runtime/模型槽指纹',
   `status` varchar(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL DEFAULT 'PENDING' COMMENT 'PENDING|RUNNING|CANCELING|SUCCEEDED|FAILED|PARTIAL',
   `gate_passed` tinyint(4) NULL DEFAULT NULL COMMENT '规则门禁总结果；跑完前可空',
   `total_cases` int(11) NOT NULL DEFAULT 0 COMMENT '计划用例数',
+  `repeat_count` int(11) NOT NULL DEFAULT 1 COMMENT '同一条用例重复次数；未指定为 1',
   `passed` int(11) NOT NULL DEFAULT 0,
   `failed` int(11) NOT NULL DEFAULT 0,
   `errored` int(11) NOT NULL DEFAULT 0,

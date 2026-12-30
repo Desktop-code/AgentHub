@@ -96,6 +96,7 @@ public class EvalAssembler {
         resp.setSuiteVersion(one.getSuiteVersion());
         resp.setCaseKey(one.getCaseKey());
         resp.setTitle(one.getTitle());
+        resp.setTargetType(one.getTargetType() == null ? "AGENT" : one.getTargetType());
         resp.setTags(readTags(one.getTagsJson()));
         resp.setInput(readNode(one.getInputJson()));
         resp.setExpect(readNode(one.getExpectJson()));
@@ -155,11 +156,14 @@ public class EvalAssembler {
         resp.setTenantId(run.getTenantId());
         resp.setSuiteId(run.getSuiteId());
         resp.setSuiteVersion(run.getSuiteVersion());
+        resp.setTargetType(run.getTargetType() == null ? "AGENT" : run.getTargetType());
+        resp.setTargetId(run.getTargetId() != null ? run.getTargetId() : run.getAgentId());
         resp.setAgentId(run.getAgentId());
         resp.setAgentSnapshotHash(run.getAgentSnapshotHash());
         resp.setStatus(run.getStatus() == null ? null : run.getStatus().name());
         resp.setGatePassed(run.getGatePassed());
         resp.setTotalCases(run.getTotalCases());
+        resp.setRepeatCount(run.getRepeatCount() == null || run.getRepeatCount() < 1 ? 1 : run.getRepeatCount());
         resp.setPassed(run.getPassed());
         resp.setFailed(run.getFailed());
         resp.setErrored(run.getErrored());
@@ -196,6 +200,8 @@ public class EvalAssembler {
         resp.setCaseId(one.getCaseId());
         resp.setSortOrder(one.getSortOrder());
         resp.setVerdict(one.getVerdict() == null ? null : one.getVerdict().name());
+        resp.setRepeatSummary(one.getRepeatSummary());
+        resp.setRepeats(readNode(one.getRepeatsJson()));
         resp.setRulePassed(one.getRulePassed());
         resp.setOpenjudgeStatus(one.getOpenjudgeStatus());
         resp.setScores(readNode(one.getScoresJson()));

@@ -2,7 +2,7 @@
   <div class="page">
     <PageHeader
       title="Agent 评测"
-      description="套件与用例管理、跑批执行与报告、规则失败坏案回流。OpenJudge 仅为软评分，不翻转门禁。"
+      description="套件与用例管理、跑批执行与报告、规则失败坏案回流、线上检查汇总。OpenJudge 仅为软评分，不翻转门禁。"
     />
 
     <el-tabs v-model="tab" class="eval-tabs" @tab-change="onTabChange">
@@ -17,14 +17,6 @@
               <el-button class="btn-query" @click="loadSuites">
                 <el-icon class="btn-icon"><Search /></el-icon>
                 查询
-              </el-button>
-              <el-button
-                v-if="user.hasPerm('eval:suite:edit')"
-                type="primary"
-                :loading="sampleLoading"
-                @click="onImportSample"
-              >
-                导入样例
               </el-button>
               <el-button v-if="user.hasPerm('eval:suite:edit')" type="primary" @click="openSuiteCreate">
                 新建套件
@@ -131,13 +123,13 @@
                 </el-tooltip>
               </template>
             </el-table-column>
-            <el-table-column label="Agent" min-width="200" align="center" show-overflow-tooltip>
+            <el-table-column label="被测对象" min-width="220" align="center" show-overflow-tooltip>
               <template #default="{ row }">
-                <el-tooltip :content="`Agent ID: ${row.agentId}`" placement="top">
+                <el-tooltip :content="targetTooltip(row)" placement="top">
                   <span class="cell-inline">
-                    <span class="cell-main">{{ agentPrimary(row.agentId) }}</span>
+                    <span class="cell-main">{{ targetPrimary(row) }}</span>
                     <el-tag size="small" type="info" effect="plain" class="cell-tag">
-                      #{{ row.agentId }}
+                      #{{ targetIdOf(row) ?? '—' }}
                     </el-tag>
                   </span>
                 </el-tooltip>
@@ -213,6 +205,13 @@
       <el-tab-pane label="坏案" name="bad">
         <div class="filter-bar">
           <el-form class="filter-form" inline @submit.prevent="loadBad">
+            <el-form-item>
+              <el-radio-group v-model="badQ.kind" @change="onBadKindChange">
+                <el-radio-button label="ALL">全部</el-radio-button>
+                <el-radio-button label="PENDING_ASSERT">待补断言</el-radio-button>
+                <el-radio-button label="FAIL">规则失败</el-radio-button>
+              </el-radio-group>
+            </el-form-item>
             <el-form-item label="含 ERROR">
               <el-switch v-model="badQ.includeError" @change="loadBad" />
             </el-form-item>
@@ -228,36 +227,40 @@
           <el-table
             v-loading="badLoading"
             :data="badCases"
-            empty-text="暂无规则失败坏案"
+            empty-text="暂无坏案"
             class="eval-table"
           >
-            <el-table-column prop="resultId" label="结果ID" min-width="90" align="center" />
-            <el-table-column label="跑批/套件" min-width="200" align="center" show-overflow-tooltip>
+            <el-table-column label="用例" min-width="160" align="center" show-overflow-tooltip>
+              <template #default="{ row }">{{ row.title || row.caseKey }}</template>
+            </el-table-column>
+            <el-table-column label="来源" min-width="140" align="center" show-overflow-tooltip>
+              <template #default="{ row }">跑批 #{{ row.runId }}</template>
+            </el-table-column>
+            <el-table-column label="原始输入" min-width="200" align="center" show-overflow-tooltip>
+              <template #default="{ row }">{{ inputPreview(row.input) }}</template>
+            </el-table-column>
+            <el-table-column label="断言" min-width="120" align="center">
               <template #default="{ row }">
-                <span class="cell-inline">
-                  <span class="cell-main">run {{ row.runId }}</span>
-                  <el-tag size="small" type="info" effect="plain" class="cell-tag">
-                    {{ suitePrimary({ suiteId: row.suiteId, suiteVersion: row.suiteVersion }) }}
-                  </el-tag>
-                </span>
+                {{ row.verdict === 'PENDING_ASSERT' ? '还没有断言' : '已有规则检查' }}
               </template>
             </el-table-column>
-            <el-table-column prop="caseKey" label="case" min-width="120" align="center" show-overflow-tooltip />
-            <el-table-column prop="verdict" label="判定" min-width="90" align="center" />
-            <el-table-column label="规则失败摘要" min-width="180" align="center" show-overflow-tooltip>
-              <template #default="{ row }">{{ ruleFailSummary(row.assertionDetails) }}</template>
-            </el-table-column>
-            <el-table-column label="终答摘要" min-width="140" align="center" show-overflow-tooltip>
-              <template #default="{ row }">{{ finalAnswerOf(row.artifactSummary) }}</template>
-            </el-table-column>
-            <el-table-column label="Judge" min-width="100" align="center">
-              <template #default="{ row }">{{ ojLabel(row) }}</template>
-            </el-table-column>
-            <el-table-column prop="finishedTime" label="时间" min-width="170" align="center">
-              <template #default="{ row }">{{ formatDateTime(row.finishedTime) }}</template>
-            </el-table-column>
-            <el-table-column label="操作" min-width="180" align="center" fixed="right">
+            <el-table-column label="状态" min-width="110" align="center">
               <template #default="{ row }">
+                <el-tag size="small" :type="verdictTagType(row.verdict)" effect="light">
+                  {{ verdictLabel(row.verdict) }}
+                </el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column label="操作" min-width="200" align="center" fixed="right">
+              <template #default="{ row }">
+                <el-button
+                  v-if="row.verdict === 'PENDING_ASSERT' && user.hasPerm('eval:suite:edit')"
+                  link
+                  type="primary"
+                  @click="openFillAssert(row)"
+                >
+                  补断言
+                </el-button>
                 <el-button
                   v-if="user.hasPerm('eval:suite:edit')"
                   link
@@ -272,7 +275,7 @@
                   :disabled="!row.traceId"
                   @click="openTraceDrawer(row)"
                 >
-                  Trace
+                  执行链路
                 </el-button>
               </template>
             </el-table-column>
@@ -285,13 +288,281 @@
           />
         </section>
       </el-tab-pane>
+
+      <!-- ========== 对比 ========== -->
+      <el-tab-pane label="对比" name="compare">
+        <div class="filter-bar">
+          <el-form class="filter-form" inline @submit.prevent="onCompare">
+            <el-form-item label="改前">
+              <el-select
+                v-model="compareForm.beforeRunId"
+                filterable
+                clearable
+                placeholder="选择改前跑批"
+                class="filter-select-wide"
+              >
+                <el-option
+                  v-for="r in compareRunOptions"
+                  :key="`b-${r.id}`"
+                  :label="compareRunLabel(r)"
+                  :value="r.id"
+                />
+              </el-select>
+            </el-form-item>
+            <el-form-item label="改后">
+              <el-select
+                v-model="compareForm.afterRunId"
+                filterable
+                clearable
+                placeholder="选择改后跑批"
+                class="filter-select-wide"
+              >
+                <el-option
+                  v-for="r in compareRunOptions"
+                  :key="`a-${r.id}`"
+                  :label="compareRunLabel(r)"
+                  :value="r.id"
+                />
+              </el-select>
+            </el-form-item>
+            <el-form-item>
+              <el-button type="primary" :loading="compareLoading" @click="onCompare">开始对比</el-button>
+            </el-form-item>
+          </el-form>
+        </div>
+        <section class="panel">
+          <el-alert
+            v-if="compareResult && !compareResult.comparable"
+            type="warning"
+            :closable="false"
+            :title="compareResult.reason || '这两次跑批不能对比'"
+            class="compare-block"
+          />
+          <template v-else-if="compareResult?.comparable">
+            <div class="compare-head">
+              <p class="compare-delta">
+                改后比改前
+                <template v-if="(compareResult.extraFailCount ?? 0) > 0">
+                  多了 <strong class="gate-fail">{{ compareResult.extraFailCount }}</strong> 条失败
+                </template>
+                <template v-else-if="(compareResult.extraFailCount ?? 0) < 0">
+                  少了 <strong class="gate-ok">{{ Math.abs(compareResult.extraFailCount ?? 0) }}</strong> 条失败
+                </template>
+                <template v-else>失败条数没有变化</template>
+              </p>
+              <el-radio-group v-model="compareFilter" size="small">
+                <el-radio-button label="WORSE">变差 {{ compareResult.worseCount ?? 0 }}</el-radio-button>
+                <el-radio-button label="FIXED">修复 {{ compareResult.fixedCount ?? 0 }}</el-radio-button>
+                <el-radio-button label="SAME">不变 {{ compareResult.sameCount ?? 0 }}</el-radio-button>
+                <el-radio-button label="ERROR">出错 {{ compareResult.errorCount ?? 0 }}</el-radio-button>
+              </el-radio-group>
+            </div>
+            <el-empty v-if="filteredCompareItems.length === 0" description="这一类没有用例" :image-size="64" />
+            <article v-for="item in filteredCompareItems" :key="item.caseKey" class="compare-card">
+              <header class="compare-card-head">
+                <div>
+                  <strong>{{ item.title || item.caseKey }}</strong>
+                  <span class="meta-muted">{{ targetPrimary({ targetType: item.targetType, targetId: item.targetId }) }}</span>
+                </div>
+                <el-tag size="small" :type="changeTagType(item.change)" effect="light">
+                  {{ changeLabel(item.change) }}
+                  · {{ verdictLabel(item.before?.verdict) }} → {{ verdictLabel(item.after?.verdict) }}
+                </el-tag>
+              </header>
+              <div class="compare-sides">
+                <div class="compare-side">
+                  <h4>改前 · 跑批 #{{ item.before?.runId }}</h4>
+                  <p>判定 {{ verdictLabel(item.before?.verdict) }}</p>
+                  <p>输入 {{ jsonPreview(item.before?.input) }}</p>
+                  <p>期望 {{ jsonPreview(item.before?.expect) }}</p>
+                  <p>实际 {{ item.before?.actual || '—' }}</p>
+                  <el-button
+                    link
+                    type="primary"
+                    :disabled="!item.before?.traceId"
+                    @click="openTraceDrawer({
+                      traceId: item.before?.traceId,
+                      sessionId: item.before?.sessionId,
+                      runId: item.before?.runId,
+                      resultId: item.before?.resultId
+                    })"
+                  >
+                    查看改前执行链路
+                  </el-button>
+                </div>
+                <div class="compare-side">
+                  <h4>改后 · 跑批 #{{ item.after?.runId }}</h4>
+                  <p>判定 {{ verdictLabel(item.after?.verdict) }}</p>
+                  <p>输入 {{ jsonPreview(item.after?.input) }}</p>
+                  <p>期望 {{ jsonPreview(item.after?.expect) }}</p>
+                  <p>实际 {{ item.after?.actual || '—' }}</p>
+                  <el-button
+                    link
+                    type="primary"
+                    :disabled="!item.after?.traceId"
+                    @click="openTraceDrawer({
+                      traceId: item.after?.traceId,
+                      sessionId: item.after?.sessionId,
+                      runId: item.after?.runId,
+                      resultId: item.after?.resultId
+                    })"
+                  >
+                    查看改后执行链路
+                  </el-button>
+                </div>
+              </div>
+            </article>
+          </template>
+          <el-empty v-else description="选择同一套件版本、同一被测对象的两次跑批后开始对比" :image-size="72" />
+        </section>
+      </el-tab-pane>
+
+      <!-- ========== 线上 ========== -->
+      <el-tab-pane label="线上" name="online">
+        <div class="filter-bar">
+          <el-form class="filter-form" inline @submit.prevent="loadOnline">
+            <el-form-item label="粒度">
+              <el-select v-model="onlineQ.grain" class="filter-select">
+                <el-option label="按天" value="day" />
+                <el-option label="按周" value="week" />
+              </el-select>
+            </el-form-item>
+            <el-form-item label="时间">
+              <el-date-picker
+                v-model="onlineQ.range"
+                type="daterange"
+                value-format="YYYY-MM-DD"
+                start-placeholder="开始日期"
+                end-placeholder="结束日期"
+                class="filter-select-wide"
+              />
+            </el-form-item>
+            <el-form-item label="对象类型">
+              <el-select v-model="onlineQ.targetType" clearable placeholder="全部" class="filter-select">
+                <el-option label="Agent" value="AGENT" />
+                <el-option label="方案" value="MA" />
+                <el-option label="工作流" value="WORKFLOW" />
+              </el-select>
+            </el-form-item>
+            <el-form-item label="对象 ID">
+              <el-input v-model="onlineQ.targetIdText" clearable placeholder="可空" class="filter-input" />
+            </el-form-item>
+            <el-form-item label="判定">
+              <el-select v-model="onlineQ.verdict" clearable placeholder="全部" class="filter-select">
+                <el-option label="通过" value="PASS" />
+                <el-option label="失败" value="FAIL" />
+                <el-option label="出错" value="ERROR" />
+              </el-select>
+            </el-form-item>
+            <el-form-item>
+              <el-button class="btn-query" @click="loadOnline">
+                <el-icon class="btn-icon"><Search /></el-icon>
+                查询
+              </el-button>
+            </el-form-item>
+          </el-form>
+        </div>
+        <section class="panel">
+          <p class="hint">汇总数字来自已经留下的线上打分记录。只查看，不做告警。</p>
+          <el-table
+            v-loading="onlineLoading"
+            :data="onlineBuckets"
+            empty-text="这段时间还没有线上打分"
+            class="eval-table"
+          >
+            <el-table-column prop="period" label="时间" min-width="120" align="center" />
+            <el-table-column label="通过情况" min-width="160" align="center">
+              <template #default="{ row }">
+                {{ row.passed }}/{{ row.total }}（{{ Math.round((row.passRate || 0) * 100) }}%）
+              </template>
+            </el-table-column>
+            <el-table-column prop="failed" label="失败" min-width="70" align="center" />
+            <el-table-column prop="errored" label="出错" min-width="70" align="center" />
+            <el-table-column label="失败原因" min-width="220" align="center" show-overflow-tooltip>
+              <template #default="{ row }">{{ failReasonText(row.failReasons) }}</template>
+            </el-table-column>
+            <el-table-column label="平均耗时" min-width="100" align="center">
+              <template #default="{ row }">{{ avgText(row.avgLatencyMs, 'ms') }}</template>
+            </el-table-column>
+            <el-table-column label="模型调用" min-width="90" align="center">
+              <template #default="{ row }">{{ avgText(row.avgLlmCallCount) }}</template>
+            </el-table-column>
+            <el-table-column label="工具调用" min-width="90" align="center">
+              <template #default="{ row }">{{ avgText(row.avgToolCallCount) }}</template>
+            </el-table-column>
+          </el-table>
+        </section>
+        <section class="panel">
+          <el-table
+            v-loading="onlineLoading"
+            :data="onlineScores"
+            empty-text="暂无线上打分"
+            class="eval-table"
+          >
+            <el-table-column label="结束时间" min-width="160" align="center">
+              <template #default="{ row }">{{ formatDateTime(row.finishedTime) }}</template>
+            </el-table-column>
+            <el-table-column label="被测对象" min-width="140" align="center">
+              <template #default="{ row }">{{ targetPrimary(row) }}</template>
+            </el-table-column>
+            <el-table-column label="判定" min-width="90" align="center">
+              <template #default="{ row }">
+                <el-tag size="small" :type="statusTagType(row.verdict)" effect="light">
+                  {{ verdictLabel(row.verdict) }}
+                </el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column label="原始输入" min-width="180" align="center" show-overflow-tooltip>
+              <template #default="{ row }">{{ inputPreview(row.input) }}</template>
+            </el-table-column>
+            <el-table-column label="耗时" min-width="80" align="center">
+              <template #default="{ row }">{{ row.latencyMs == null ? '—' : `${row.latencyMs}ms` }}</template>
+            </el-table-column>
+            <el-table-column label="模型/工具" min-width="90" align="center">
+              <template #default="{ row }">{{ row.llmCallCount ?? '—' }}/{{ row.toolCallCount ?? '—' }}</template>
+            </el-table-column>
+            <el-table-column label="操作" min-width="200" align="center" fixed="right">
+              <template #default="{ row }">
+                <el-button
+                  link
+                  type="primary"
+                  :disabled="!row.traceId"
+                  @click="openTraceDrawer({
+                    traceId: row.traceId,
+                    sessionId: row.sessionId == null ? null : String(row.sessionId)
+                  })"
+                >
+                  执行链路
+                </el-button>
+                <el-button
+                  v-if="(row.verdict === 'FAIL' || row.verdict === 'ERROR') && user.hasPerm('eval:suite:edit')"
+                  link
+                  type="primary"
+                  @click="openOnlinePromote(row)"
+                >
+                  留进回归
+                </el-button>
+              </template>
+            </el-table-column>
+          </el-table>
+          <TablePager
+            v-model:current="onlineQ.current"
+            v-model:size="onlineQ.size"
+            :total="onlineTotal"
+            @change="reloadOnlineScores"
+          />
+        </section>
+      </el-tab-pane>
     </el-tabs>
 
     <!-- 套件详情抽屉 -->
-    <el-drawer v-model="suiteDetailOpen" :title="suiteDetailTitle" size="560px" destroy-on-close>
+    <el-drawer v-model="suiteDetailOpen" :title="suiteDetailTitle" size="680px" destroy-on-close>
       <el-table :data="suiteCases" empty-text="该版本无用例" size="small" class="eval-table">
         <el-table-column prop="caseKey" label="键" min-width="120" align="center" />
         <el-table-column prop="title" label="标题" min-width="140" align="center" show-overflow-tooltip />
+        <el-table-column label="被测对象" min-width="100" align="center">
+          <template #default="{ row }">{{ targetTypeLabel(row.targetType) }}</template>
+        </el-table-column>
         <el-table-column label="标签" min-width="120" align="center">
           <template #default="{ row }">
             <el-tag v-for="t in row.tags || []" :key="t" size="small" class="tag">{{ t }}</el-tag>
@@ -299,6 +570,9 @@
         </el-table-column>
         <el-table-column label="启用" min-width="70" align="center">
           <template #default="{ row }">{{ row.enabled === 0 ? '否' : '是' }}</template>
+        </el-table-column>
+        <el-table-column label="断言" min-width="110" align="center">
+          <template #default="{ row }">{{ caseAssertLabel(row) }}</template>
         </el-table-column>
       </el-table>
       <p class="hint">编辑用例须走升版接口；请用「导入」或回流写入，勿直改历史版本行。</p>
@@ -318,6 +592,8 @@
         </el-tag>
         <span>门禁 {{ gateText(runDetail.gatePassed) }}</span>
         <span>打分模型 {{ judgeModelLabel(runDetail) }}</span>
+        <span>被测对象 {{ targetPrimary(runDetail) }}</span>
+        <span>重复 {{ runDetail.repeatCount && runDetail.repeatCount > 0 ? runDetail.repeatCount : 1 }} 次</span>
         <span>{{ passRate(runDetail) }}</span>
         <span v-if="runDetail.createTime" class="meta-muted">{{ formatDateTime(runDetail.createTime) }}</span>
         <el-button v-if="user.hasPerm('eval:run:view')" size="small" @click="loadReport">刷新报告</el-button>
@@ -328,10 +604,73 @@
         size="small"
         empty-text="暂无结果"
         class="eval-table"
+        row-key="id"
       >
-        <el-table-column prop="caseKey" label="case" min-width="200" align="center" />
-        <el-table-column prop="verdict" label="判定" min-width="60" align="center" />
-        <el-table-column prop="rulePassed" label="规则" min-width="60" align="center" />
+        <el-table-column type="expand">
+          <template #default="{ row }">
+            <div v-if="repeatsOf(row).length" class="turn-box">
+              <div v-for="item in repeatsOf(row)" :key="item.index" class="turn-row">
+                <span>第 {{ item.index }} 次</span>
+                <span>{{ verdictLabel(item.verdict) }}</span>
+                <span>输入 {{ jsonPreview(item.input) }}</span>
+                <span>实际 {{ item.actual || '—' }}</span>
+                <el-button
+                  v-if="item.traceId"
+                  link
+                  type="primary"
+                  @click="openTraceDrawer({
+                    traceId: item.traceId,
+                    sessionId: item.sessionId || row.sessionId,
+                    runId: row.runId,
+                    resultId: row.id
+                  })"
+                >
+                  查看
+                </el-button>
+              </div>
+            </div>
+            <div v-if="turnsOf(row).length" class="turn-box">
+              <div v-for="turn in turnsOf(row)" :key="turn.index" class="turn-row">
+                <span>第 {{ turn.index }} 轮</span>
+                <span>{{ verdictLabel(turn.verdict) || turn.status || '—' }}</span>
+                <span>{{ turn.ruleSummary || turn.finalAnswer || '—' }}</span>
+                <el-button
+                  v-if="turn.traceId"
+                  link
+                  type="primary"
+                  @click="openTraceDrawer({
+                    traceId: turn.traceId,
+                    sessionId: turn.sessionId || row.sessionId,
+                    runId: row.runId,
+                    resultId: row.id
+                  })"
+                >
+                  查看
+                </el-button>
+              </div>
+            </div>
+            <div v-if="workflowArtifactOf(row)" class="turn-box">
+              <p>是否到达终态：{{ workflowArtifactOf(row)?.reachedTerminal ? '是' : '否' }}</p>
+              <p>最终输出：{{ workflowArtifactOf(row)?.finalAnswer || '—' }}</p>
+              <p>经过的节点：{{ workflowArtifactOf(row)?.nodesText || '—' }}</p>
+              <p>留下的文件：{{ workflowArtifactOf(row)?.filesText || '—' }}</p>
+              <p v-if="workflowArtifactOf(row)?.workflowRunId">工作流运行：{{ workflowArtifactOf(row)?.workflowRunId }}</p>
+            </div>
+            <p v-else-if="!turnsOf(row).length && !repeatsOf(row).length" class="hint">单轮用例没有分轮结果。</p>
+          </template>
+        </el-table-column>
+        <el-table-column label="用例" min-width="200" align="center" show-overflow-tooltip>
+          <template #default="{ row }">
+            <span>{{ row.title || row.caseKey }}</span>
+            <el-tag v-if="turnsOf(row).length > 1" size="small" class="cell-tag">多轮</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="判定" min-width="110" align="center">
+          <template #default="{ row }">{{ caseSummaryLabel(row) }}</template>
+        </el-table-column>
+        <el-table-column label="规则" min-width="80" align="center">
+          <template #default="{ row }">{{ rulePassedText(row) }}</template>
+        </el-table-column>
         <el-table-column label="Judge" min-width="100" align="center">
           <template #default="{ row }">{{ ojStatusText(row.openjudgeStatus) }}</template>
         </el-table-column>
@@ -356,17 +695,24 @@
       <div class="report-box">
         <div class="report-head">
           <h3>报告</h3>
-          <el-button
-            v-if="reportText"
-            size="small"
-            @click="copyReport"
-          >
-            复制
-          </el-button>
         </div>
         <p class="hint">规则失败 ≠ Judge 不可用。gate_passed 仅由规则决定。</p>
         <el-empty v-if="!reportJson" description="跑完后生成报告" :image-size="64" />
-        <pre v-else class="report-pre">{{ reportText }}</pre>
+        <!-- 复制入口贴在 JSON 框内的右上角：框内定位，不占标题行 -->
+        <div v-else class="report-frame">
+          <el-button
+            v-if="reportText"
+            class="report-copy"
+            size="small"
+            circle
+            title="复制报告 JSON"
+            aria-label="复制报告 JSON"
+            @click="copyReport"
+          >
+            <el-icon :size="14"><CopyDocument /></el-icon>
+          </el-button>
+          <pre class="report-pre">{{ reportText }}</pre>
+        </div>
       </div>
     </el-drawer>
 
@@ -408,6 +754,7 @@
         <div class="import-toolbar">
           <el-button size="small" @click="clearImportText">一键清空</el-button>
         </div>
+        <p class="field-tip">粘贴套件 JSON。用例里可写被测对象类型：Agent、方案或工作流。</p>
         <el-input
           v-model="importText"
           type="textarea"
@@ -441,12 +788,31 @@
             />
           </el-select>
         </el-form-item>
-        <el-form-item label="Agent" required>
-          <el-select v-model="runForm.agentId" filterable class="full" placeholder="请选择 Agent">
-            <el-option v-for="a in agents" :key="a.id" :label="a.name" :value="a.id" />
+        <el-form-item label="被测对象" required>
+          <el-radio-group v-model="runForm.targetType" @change="onRunTargetTypeChange">
+            <el-radio-button label="AGENT">Agent</el-radio-button>
+            <el-radio-button label="MA">方案</el-radio-button>
+            <el-radio-button label="WORKFLOW">工作流</el-radio-button>
+          </el-radio-group>
+        </el-form-item>
+        <el-form-item :label="targetTypeLabel(runForm.targetType)" required>
+          <el-select v-model="runForm.targetId" filterable class="full" :placeholder="`请选择${targetTypeLabel(runForm.targetType)}`">
+            <el-option
+              v-for="opt in runTargetOptions"
+              :key="opt.id"
+              :label="opt.name"
+              :value="opt.id"
+            />
           </el-select>
+          <p class="field-tip">
+            可选 Agent、方案或工作流。一次跑批只执行与这次被测对象同类的用例。
+          </p>
         </el-form-item>
         <!-- 可选打分模型：清空 = 只跑规则门禁；选择 = 用该 CHAT 实例做软评分 -->
+        <el-form-item label="重复次数">
+          <el-input-number v-model="runForm.repeatCount" :min="1" :max="20" :step="1" />
+          <p class="field-tip">同一条用例重复运行几次。不改则仍只运行一次。用来区分偶然通过和稳定通过。</p>
+        </el-form-item>
         <el-form-item label="打分模型">
           <el-select
             v-model="runForm.judgeModelInstanceId"
@@ -496,6 +862,14 @@
         <el-form-item label="标题">
           <el-input v-model="promoteForm.title" />
         </el-form-item>
+        <el-form-item label="原始输入">
+          <el-input :model-value="promoteForm.inputText" type="textarea" :rows="3" readonly />
+          <p class="field-tip">带回原始输入，不用占位文字。</p>
+        </el-form-item>
+        <el-form-item label="断言">
+          <el-input :model-value="promoteForm.assertionHint" readonly />
+          <p class="field-tip">没有断言时标「待补断言」，不显示成通过，补好前不进门禁。</p>
+        </el-form-item>
         <el-form-item label="备注">
           <el-input v-model="promoteForm.note" type="textarea" :rows="2" />
         </el-form-item>
@@ -503,6 +877,65 @@
       <template #footer>
         <el-button @click="promoteOpen = false">取消</el-button>
         <el-button type="primary" :loading="promoteSaving" @click="onPromote">升版写入</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 线上失败留进回归：写入后仍是待补断言 -->
+    <el-dialog v-model="onlinePromoteOpen" title="线上失败留进回归用例" width="520px" destroy-on-close @open="ensureSuiteOptions">
+      <el-form label-width="100px">
+        <el-form-item label="目标套件" required>
+          <el-select v-model="onlinePromoteForm.suiteId" filterable class="full">
+            <el-option
+              v-for="s in suiteOptions.filter((x) => !x.readOnly)"
+              :key="s.id"
+              :label="s.name"
+              :value="s.id"
+            />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="case_key">
+          <el-input v-model="onlinePromoteForm.caseKey" placeholder="空则自动生成 ol-..." />
+        </el-form-item>
+        <el-form-item label="标题">
+          <el-input v-model="onlinePromoteForm.title" />
+        </el-form-item>
+        <el-form-item label="原始输入">
+          <el-input :model-value="onlinePromoteForm.inputText" type="textarea" :rows="4" readonly />
+          <p class="field-tip">带回原始输入；多轮会带回前文。同时保留对象类型和追踪指针。</p>
+        </el-form-item>
+        <el-form-item label="断言">
+          <el-input model-value="待补断言" readonly />
+          <p class="field-tip">写入后标「待补断言」，不算通过，补好前不进门禁。</p>
+        </el-form-item>
+        <el-form-item label="备注">
+          <el-input v-model="onlinePromoteForm.note" type="textarea" :rows="2" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="onlinePromoteOpen = false">取消</el-button>
+        <el-button type="primary" :loading="onlinePromoteSaving" @click="onOnlinePromote">升版写入</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 补断言：保存前仍是待补断言 -->
+    <el-dialog v-model="fillOpen" :title="fillTitle" width="560px" destroy-on-close>
+      <el-form label-width="100px">
+        <el-form-item label="原始输入">
+          <el-input :model-value="fillForm.inputText" type="textarea" :rows="3" readonly />
+        </el-form-item>
+        <el-form-item label="检查" required>
+          <el-input
+            v-model="fillForm.assertionsText"
+            type="textarea"
+            :rows="6"
+            placeholder="粘贴断言 JSON 数组"
+          />
+          <p class="field-tip">填写规则检查的 JSON 数组。保存前仍是「待补断言」。</p>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="fillOpen = false">取消</el-button>
+        <el-button type="primary" :loading="fillSaving" @click="onFillAssert">保存断言</el-button>
       </template>
     </el-dialog>
 
@@ -520,48 +953,61 @@
 <script setup lang="ts">
 /**
  * 评测控制台。所属域：eval。
- * 单路由三 Tabs：套件 / 跑批 / 坏案；薄 FE 调既有 API。
- * Trace 统一走 TraceLinkDrawer（禁跳 /ops/traces）；套件/Agent 名由 FE 字典拼接。
+ * 单路由四 Tabs：套件 / 跑批 / 坏案 / 对比；薄 FE 调既有 API。
+ * Trace 统一走 TraceLinkDrawer（禁跳 /ops/traces）；套件/被测对象名由 FE 字典拼接。
  * 跑批进度用轮询 GET run（禁 SSE）；卸载须 clearInterval。
  */
-import { onActivated, onBeforeUnmount, onDeactivated, reactive, ref } from 'vue'
+import { computed, onActivated, onBeforeUnmount, onDeactivated, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Search } from '@element-plus/icons-vue'
+import { CopyDocument, Search } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
 import TablePager from '@/components/TablePager.vue'
 import { useListIndexColumn } from '@/composables/listIndex'
 import TraceLinkDrawer from '@/components/obs/TraceLinkDrawer.vue'
 import {
   cancelEvalRun,
+  compareEvalRuns,
   createEvalRun,
   createEvalSuite,
   executeEvalRun,
+  fillEvalAssertions,
   getEvalReport,
   getEvalRun,
   getEvalSuite,
-  importEvalSample,
   importEvalSuite,
   pageEvalBadCases,
   pageEvalRunResults,
   pageEvalRuns,
   pageEvalSuites,
+  pageEvalOnlineScores,
+  promoteEvalOnline,
   promoteFromResult,
+  summarizeEvalOnline,
   updateEvalSuite
 } from '@/api/eval'
 import { pageAgents } from '@/api/agent'
+import { pageMaDefs } from '@/api/ma'
+import { pageWorkflowDefs } from '@/api/workflow'
 import { pageInstances } from '@/api/model'
 import { useUserStore } from '@/stores/user'
 import { formatDateTime } from '@/utils/datetime'
 import type { AgentCard } from '@/types/agent'
+import type { MaDefRow } from '@/types/ma'
+import type { WorkflowDefRow } from '@/types/workflow'
 import type { InstanceRow } from '@/types/model'
 import { normalizeCapability } from '@/types/model'
 import type {
   EvalBadCaseRow,
   EvalCaseRow,
+  EvalCompareItem,
+  EvalCompareResp,
+  EvalJson,
   EvalResultRow,
   EvalRunRow,
   EvalSuiteDetail,
-  EvalSuiteRow
+  EvalSuiteRow,
+  EvalOnlineScoreRow,
+  EvalOnlineSummaryBucket
 } from '@/types/eval'
 
 defineOptions({ name: 'EvalConsole' })
@@ -593,7 +1039,41 @@ const executingId = ref<number | null>(null)
 const badLoading = ref(false)
 const badCases = ref<EvalBadCaseRow[]>([])
 const badTotal = ref(0)
-const badQ = reactive({ current: 1, size: 10, includeError: false })
+const badQ = reactive({ current: 1, size: 10, kind: 'ALL', includeError: false })
+
+const compareLoading = ref(false)
+const compareRunOptions = ref<EvalRunRow[]>([])
+const compareForm = reactive({
+  beforeRunId: undefined as number | undefined,
+  afterRunId: undefined as number | undefined
+})
+const compareResult = ref<EvalCompareResp | null>(null)
+/** 对比默认只列出变差 */
+const compareFilter = ref('WORSE')
+
+const onlineLoading = ref(false)
+const onlineBuckets = ref<EvalOnlineSummaryBucket[]>([])
+const onlineScores = ref<EvalOnlineScoreRow[]>([])
+const onlineTotal = ref(0)
+const onlineQ = reactive({
+  current: 1,
+  size: 10,
+  grain: 'day',
+  range: null as [string, string] | null,
+  targetType: '' as string,
+  targetIdText: '',
+  verdict: '' as string
+})
+const onlinePromoteOpen = ref(false)
+const onlinePromoteSaving = ref(false)
+const onlinePromoteForm = reactive({
+  scoreId: 0,
+  suiteId: undefined as number | undefined,
+  caseKey: '',
+  title: '',
+  note: '',
+  inputText: ''
+})
 
 const suiteDetailOpen = ref(false)
 const suiteDetailTitle = ref('')
@@ -618,7 +1098,6 @@ let deactivated = false
 const suiteCreateOpen = ref(false)
 const suiteSaving = ref(false)
 const suiteForm = reactive({ suiteKey: '', name: '', description: '' })
-const sampleLoading = ref(false)
 
 const importOpen = ref(false)
 const importSaving = ref(false)
@@ -631,12 +1110,17 @@ const runCreateOpen = ref(false)
 const runCreating = ref(false)
 const runForm = reactive({
   suiteId: undefined as number | undefined,
-  agentId: undefined as number | undefined,
+  targetType: 'AGENT' as string,
+  targetId: undefined as number | undefined,
   /** 可选打分模型；undefined / null = 不打分（仅规则门禁） */
   judgeModelInstanceId: undefined as number | undefined,
+  /** 同一条用例重复次数；默认 1，不指定时后端也按 1 次 */
+  repeatCount: 1,
   executeNow: true
 })
 const agents = ref<AgentCard[]>([])
+const maDefs = ref<MaDefRow[]>([])
+const workflows = ref<WorkflowDefRow[]>([])
 /** 可打分模型候选：仅启用中的 CHAT 实例（含历史 LLM 旧码归一） */
 const judgeOptions = ref<InstanceRow[]>([])
 let judgeOptionsLoaded = false
@@ -649,7 +1133,18 @@ const promoteForm = reactive({
   caseKey: '',
   title: '',
   note: '',
-  force: false
+  force: false,
+  inputText: '',
+  assertionHint: ''
+})
+
+const fillOpen = ref(false)
+const fillSaving = ref(false)
+const fillTitle = ref('补断言')
+const fillForm = reactive({
+  resultId: 0,
+  inputText: '',
+  assertionsText: ''
 })
 
 /** 执行链路抽屉上下文 */
@@ -769,6 +1264,7 @@ async function loadBad() {
     const { data } = await pageEvalBadCases({
       current: badQ.current,
       size: badQ.size,
+      kind: badQ.kind,
       includeError: badQ.includeError || undefined
     })
     badCases.value = data.data.records
@@ -783,6 +1279,8 @@ function onTabChange(name: string | number) {
   if (name === 'runs') {
     void loadSuiteOptions()
     void ensureAgents()
+    void ensureMaDefs()
+    void ensureWorkflows()
     void ensureJudgeOptions()
     loadRuns()
   }
@@ -790,6 +1288,26 @@ function onTabChange(name: string | number) {
     void loadSuiteOptions()
     loadBad()
   }
+  if (name === 'compare') {
+    void loadSuiteOptions()
+    void ensureAgents()
+    void ensureMaDefs()
+    void ensureWorkflows()
+    void loadCompareRuns()
+  }
+  if (name === 'online') {
+    void loadSuiteOptions()
+    void ensureAgents()
+    void ensureMaDefs()
+    void ensureWorkflows()
+    void loadOnline()
+  }
+}
+
+/** 切换坏案筛选后从第一页重查 */
+function onBadKindChange() {
+  badQ.current = 1
+  void loadBad()
 }
 
 async function openSuiteDetail(row: EvalSuiteRow) {
@@ -806,17 +1324,6 @@ async function refreshSuiteDetailIfOpen(suiteId: number) {
   const { data } = await getEvalSuite(suiteId)
   suiteDetailTitle.value = `${data.data.name} · v${data.data.currentVersion}`
   suiteCases.value = data.data.cases || []
-}
-
-async function onImportSample() {
-  sampleLoading.value = true
-  try {
-    const { data } = await importEvalSample()
-    ElMessage.success(`样例已导入：v${data.data.currentVersion}，${data.data.caseCount} 条`)
-    await loadSuites()
-  } finally {
-    sampleLoading.value = false
-  }
 }
 
 function openSuiteCreate() {
@@ -897,6 +1404,7 @@ function stringifySuiteSpec(detail: EvalSuiteDetail): string {
     cases: (detail.cases || []).map((c) => ({
       case_key: c.caseKey,
       title: c.title,
+      target_type: c.targetType || 'AGENT',
       tags: c.tags?.length ? c.tags : undefined,
       enabled: c.enabled,
       sort_order: c.sortOrder,
@@ -965,6 +1473,28 @@ async function ensureAgents() {
   agents.value = data.data.records
 }
 
+/** 方案字典；无权限或失败时留空，不挡建跑弹窗 */
+async function ensureMaDefs() {
+  if (maDefs.value.length) return
+  try {
+    const { data } = await pageMaDefs({ current: 1, size: 100 })
+    maDefs.value = data.data?.records || []
+  } catch {
+    maDefs.value = []
+  }
+}
+
+/** 工作流字典；无权限或失败时留空 */
+async function ensureWorkflows() {
+  if (workflows.value.length) return
+  try {
+    const { data } = await pageWorkflowDefs({ current: 1, size: 100 })
+    workflows.value = data.data?.records || []
+  } catch {
+    workflows.value = []
+  }
+}
+
 /**
  * 拉取可打分模型：复用现网实例分页 API，只要启用中的 CHAT 实例。
  * 无 model:instance:list 权限或接口失败时降级为空列表（仍可建「不打分」跑批）。
@@ -994,6 +1524,8 @@ async function ensureJudgeOptions() {
 async function openRunCreate() {
   await ensureSuiteOptions()
   await ensureAgents()
+  await ensureMaDefs()
+  await ensureWorkflows()
   await ensureJudgeOptions()
   resetRunForm()
   runCreateOpen.value = true
@@ -1002,14 +1534,21 @@ async function openRunCreate() {
 /** 每次打开创建跑批弹窗都重置，避免 destroy-on-close 仍残留父级 reactive */
 function resetRunForm() {
   runForm.suiteId = undefined
-  runForm.agentId = undefined
+  runForm.targetType = 'AGENT'
+  runForm.targetId = undefined
   runForm.judgeModelInstanceId = undefined
+  runForm.repeatCount = 1
   runForm.executeNow = true
 }
 
+/** 切换被测对象类型后清空已选对象，避免把 Agent id 误当成方案 id */
+function onRunTargetTypeChange() {
+  runForm.targetId = undefined
+}
+
 async function onCreateRun() {
-  if (!runForm.suiteId || !runForm.agentId) {
-    ElMessage.warning('请选择套件与 Agent')
+  if (!runForm.suiteId || !runForm.targetId) {
+    ElMessage.warning('请选择套件与被测对象')
     return
   }
   // 关弹窗前先记下是否立即执行，避免关窗/重置导致漏刷或漏跑
@@ -1018,9 +1557,13 @@ async function onCreateRun() {
   try {
     const { data } = await createEvalRun({
       suiteId: runForm.suiteId,
-      agentId: runForm.agentId,
+      targetType: runForm.targetType,
+      targetId: runForm.targetId,
+      agentId: runForm.targetType === 'AGENT' ? runForm.targetId : undefined,
       // 不选 = 显式 null：后端按「本 run 关闭打分」处理，不会回落全局默认模型
-      judgeModelInstanceId: runForm.judgeModelInstanceId ?? null
+      judgeModelInstanceId: runForm.judgeModelInstanceId ?? null,
+      // 默认 1：不改次数就和现在一样只运行一次
+      repeatCount: runForm.repeatCount && runForm.repeatCount > 0 ? runForm.repeatCount : 1
     })
     ElMessage.success(
       `已建跑批 #${data.data.id}（${runForm.judgeModelInstanceId ? '含软评分' : '仅规则门禁'}）`
@@ -1076,7 +1619,9 @@ async function openRunDetail(row: EvalRunRow) {
   // 字典是尽力而为：标题先退化成 #id，取到后再刷一次标题
   await Promise.all([
     ensureSuiteOptions().catch(() => undefined),
-    ensureAgents().catch(() => undefined)
+    ensureAgents().catch(() => undefined),
+    ensureMaDefs().catch(() => undefined),
+    ensureWorkflows().catch(() => undefined)
   ])
   runDetailTitle.value = buildRunDetailTitle(row)
   try {
@@ -1089,11 +1634,10 @@ async function openRunDetail(row: EvalRunRow) {
   startPoll(row.id)
 }
 
-/** 可读标题：跑批 #id · 套件名 · Agent 名 */
+/** 可读标题：跑批 #id · 套件名 · 被测对象 */
 function buildRunDetailTitle(row: EvalRunRow) {
   const suite = suitePrimary(row)
-  const agent = agentPrimary(row.agentId)
-  return `跑批 #${row.id} · ${suite} · ${agent}`
+  return `跑批 #${row.id} · ${suite} · ${targetPrimary(row)}`
 }
 
 async function refreshRunDetail(id: number) {
@@ -1191,7 +1735,48 @@ function openPromote(row: EvalBadCaseRow) {
   promoteForm.note = ''
   promoteForm.force = row.verdict === 'ERROR'
   promoteForm.suiteId = row.suiteId
+  promoteForm.inputText = jsonPreview(row.input)
+  promoteForm.assertionHint = row.verdict === 'PENDING_ASSERT' ? '待补断言' : '已有规则检查'
   promoteOpen.value = true
+}
+
+/**
+ * 打开补断言：展示原始输入；保存前该行仍是待补断言。
+ *
+ * @param row 坏案行
+ */
+function openFillAssert(row: EvalBadCaseRow) {
+  fillForm.resultId = row.resultId
+  fillForm.inputText = jsonPreview(row.input)
+  fillForm.assertionsText = ''
+  fillTitle.value = `补断言 · ${row.title || row.caseKey}`
+  fillOpen.value = true
+}
+
+/**
+ * 保存断言并升版。保存成功后旧结果仍保持待补断言，需重新跑批才会按新检查判定。
+ */
+async function onFillAssert() {
+  let assertions: unknown
+  try {
+    assertions = JSON.parse(fillForm.assertionsText)
+  } catch {
+    ElMessage.warning('断言必须是 JSON 数组')
+    return
+  }
+  if (!Array.isArray(assertions) || assertions.length === 0) {
+    ElMessage.warning('请至少写一条断言')
+    return
+  }
+  fillSaving.value = true
+  try {
+    const { data } = await fillEvalAssertions({ resultId: fillForm.resultId, assertions })
+    ElMessage.success(`已写入套件，新版本 v${data.data.currentVersion}。保存前这条仍是待补断言。`)
+    fillOpen.value = false
+    await loadBad()
+  } finally {
+    fillSaving.value = false
+  }
 }
 
 async function onPromote() {
@@ -1254,11 +1839,379 @@ function suiteTooltip(row: EvalRunRow) {
   return `suiteId=${row.suiteId}${key ? ' · ' + key : ''} · v${row.suiteVersion}`
 }
 
-/** Agent 主文案：字典名；缺失则 Agent #id */
-function agentPrimary(agentId: number) {
-  const a = agents.value.find((x) => x.id === agentId)
-  if (a?.name) return a.name
-  return `Agent #${agentId}`
+/** 被测对象主键：优先 targetId，旧行回落 agentId */
+function targetIdOf(row: { targetId?: number | null; agentId?: number | null }) {
+  return row.targetId ?? row.agentId ?? null
+}
+
+/** 被测对象类型中文名 */
+function targetTypeLabel(type?: string | null) {
+  const t = (type || 'AGENT').toUpperCase()
+  if (t === 'MA') return '方案'
+  if (t === 'WORKFLOW') return '工作流'
+  return 'Agent'
+}
+
+/**
+ * 被测对象主文案：类型 · 名称。
+ *
+ * @param row 跑批或对比行
+ */
+function targetPrimary(row: { targetType?: string | null; targetId?: number | null; agentId?: number | null }) {
+  const type = targetTypeLabel(row.targetType)
+  const id = targetIdOf(row)
+  if (id == null) return type
+  if ((row.targetType || 'AGENT').toUpperCase() === 'MA') {
+    const ma = maDefs.value.find((x) => x.id === id)
+    return `${type} · ${ma?.name || `#${id}`}`
+  }
+  if ((row.targetType || '').toUpperCase() === 'WORKFLOW') {
+    const wf = workflows.value.find((x) => x.id === id)
+    return `${type} · ${wf?.name || `#${id}`}`
+  }
+  const a = agents.value.find((x) => x.id === id)
+  return `${type} · ${a?.name || `#${id}`}`
+}
+
+function targetTooltip(row: EvalRunRow) {
+  return `${targetTypeLabel(row.targetType)} ID: ${targetIdOf(row) ?? '—'}`
+}
+
+/** 判定中文；待补断言不得显示成通过 */
+function verdictLabel(verdict?: string | null) {
+  if (!verdict) return '未判定'
+  if (verdict === 'PENDING_ASSERT') return '待补断言'
+  if (verdict === 'PASS') return '通过'
+  if (verdict === 'FAIL') return '失败'
+  if (verdict === 'ERROR') return '出错'
+  if (verdict === 'SKIPPED') return '跳过'
+  if (verdict === 'ALWAYS_PASS') return '每次都过'
+  if (verdict === 'PARTIAL_PASS') return '部分通过'
+  if (verdict === 'NEVER_PASS') return '每次都不过'
+  return verdict
+}
+
+/**
+ * 用例汇总：重复多次时显示每次都过 / 部分通过 / 每次都不过。
+ * 没有断言仍显示待补断言，不能写成每次都过。单次运行保持原来的通过/失败。
+ */
+function caseSummaryLabel(row: EvalResultRow) {
+  if (row.verdict === 'PENDING_ASSERT' || row.repeatSummary === 'PENDING_ASSERT') return '待补断言'
+  const repeats = repeatsOf(row)
+  if (repeats.length > 1) {
+    if (row.repeatSummary === 'ALWAYS_PASS') return '每次都过'
+    if (row.repeatSummary === 'PARTIAL_PASS') return '部分通过'
+    if (row.repeatSummary === 'NEVER_PASS') return '每次都不过'
+  }
+  return verdictLabel(row.verdict)
+}
+
+/** 每一次重复挂在该用例下，不拆成平级行 */
+function repeatsOf(row: EvalResultRow): Array<{
+  index: number
+  verdict?: string
+  input?: EvalJson
+  actual?: string
+  sessionId?: string
+  traceId?: string
+}> {
+  const raw = row.repeats
+  if (!Array.isArray(raw) || raw.length === 0) return []
+  return raw.map((one, i) => {
+    const item = (one && typeof one === 'object' ? one : {}) as Record<string, unknown>
+    return {
+      index: typeof item.repeat_index === 'number' ? item.repeat_index : i + 1,
+      verdict: typeof item.verdict === 'string' ? item.verdict : undefined,
+      input: (item.input as EvalJson) ?? undefined,
+      actual: typeof item.actual === 'string' ? item.actual : undefined,
+      sessionId: typeof item.session_id === 'string' ? item.session_id : undefined,
+      traceId: typeof item.trace_id === 'string' ? item.trace_id : undefined
+    }
+  })
+}
+
+function verdictTagType(verdict?: string | null): 'success' | 'warning' | 'info' | 'danger' {
+  if (verdict === 'PASS') return 'success'
+  if (verdict === 'PENDING_ASSERT') return 'warning'
+  if (verdict === 'FAIL' || verdict === 'ERROR') return 'danger'
+  return 'info'
+}
+
+function rulePassedText(row: EvalResultRow) {
+  if (row.verdict === 'PENDING_ASSERT') return '待补断言'
+  if (row.rulePassed == null) return '—'
+  return row.rulePassed === 1 ? '通过' : '失败'
+}
+
+/** 多轮挂在该用例下，不拆成平级行 */
+function turnsOf(row: EvalResultRow): Array<{
+  index: number
+  status?: string
+  verdict?: string
+  ruleSummary?: string
+  finalAnswer?: string
+  sessionId?: string
+  traceId?: string
+}> {
+  const artifact = row.artifactSummary
+  if (!artifact || typeof artifact !== 'object' || Array.isArray(artifact)) return []
+  const turns = (artifact as { turns?: unknown }).turns
+  if (!Array.isArray(turns) || turns.length <= 1) return []
+  return turns.map((one, i) => {
+    const t = (one && typeof one === 'object' ? one : {}) as Record<string, unknown>
+    return {
+      index: typeof t.index === 'number' ? t.index : i + 1,
+      status: typeof t.status === 'string' ? t.status : undefined,
+      verdict: typeof t.verdict === 'string' ? t.verdict : undefined,
+      ruleSummary: typeof t.ruleSummary === 'string' ? t.ruleSummary : undefined,
+      finalAnswer: typeof t.finalAnswer === 'string' ? t.finalAnswer : typeof t.final_answer === 'string' ? t.final_answer : undefined,
+      sessionId: typeof t.sessionId === 'string' ? t.sessionId : typeof t.session_id === 'string' ? t.session_id : undefined,
+      traceId: typeof t.traceId === 'string' ? t.traceId : typeof t.trace_id === 'string' ? t.trace_id : undefined
+    }
+  })
+}
+
+/**
+ * 工作流产物：节点、终态、输出、文件。没有 workflow_run_id 时不当成工作流结果。
+ */
+function workflowArtifactOf(row: EvalResultRow): {
+  reachedTerminal: boolean
+  finalAnswer: string
+  nodesText: string
+  filesText: string
+  workflowRunId: string
+} | null {
+  const artifact = row.artifactSummary
+  if (!artifact || typeof artifact !== 'object' || Array.isArray(artifact)) return null
+  const raw = artifact as Record<string, unknown>
+  const runId = raw.workflow_run_id ?? raw.workflowRunId
+  if (runId == null || runId === '') return null
+  const nodes = Array.isArray(raw.nodes) ? raw.nodes : []
+  const files = Array.isArray(raw.files) ? raw.files : []
+  const nodesText = nodes
+    .map((one) => {
+      const n = (one && typeof one === 'object' ? one : {}) as Record<string, unknown>
+      const name = typeof n.nodeCode === 'string' ? n.nodeCode : typeof n.node_code === 'string' ? n.node_code : n.nodeId
+      const status = typeof n.status === 'string' ? n.status : ''
+      return `${name || '?'}${status ? '(' + status + ')' : ''}`
+    })
+    .join(' → ')
+  const filesText = files
+    .map((one) => {
+      const f = (one && typeof one === 'object' ? one : {}) as Record<string, unknown>
+      return typeof f.name === 'string' ? f.name : typeof f.path === 'string' ? f.path : ''
+    })
+    .filter(Boolean)
+    .join('、')
+  const reached = raw.reached_terminal ?? raw.reachedTerminal
+  const answer = typeof raw.final_answer === 'string' ? raw.final_answer : typeof raw.finalAnswer === 'string' ? raw.finalAnswer : ''
+  return {
+    reachedTerminal: reached === true,
+    finalAnswer: answer,
+    nodesText,
+    filesText,
+    workflowRunId: String(runId)
+  }
+}
+
+function inputPreview(input: EvalJson | undefined) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return jsonPreview(input)
+  const message = (input as { message?: unknown }).message
+  if (typeof message === 'string' && message) return message
+  return jsonPreview(input)
+}
+
+/**
+ * 套件用例是否还缺断言。没有断言时显示「待补断言」，不得显示成通过。
+ *
+ * @param row 用例行
+ * @return 断言状态文案
+ */
+function caseAssertLabel(row: EvalCaseRow) {
+  const assertions = row.assertions
+  if (assertions == null) return '待补断言'
+  if (Array.isArray(assertions) && assertions.length === 0) return '待补断言'
+  return '已有规则检查'
+}
+
+/**
+ * 失败原因分布文案。
+ *
+ * @param reasons 原因 → 次数
+ * @return 展示文本
+ */
+function failReasonText(reasons?: Record<string, number>) {
+  if (!reasons) return '—'
+  const keys = Object.keys(reasons)
+  if (keys.length === 0) return '—'
+  return keys.map((key) => `${key} ×${reasons[key]}`).join('；')
+}
+
+/**
+ * 平均值展示。没有记录时显示破折号，不编造 0。
+ *
+ * @param value 平均值
+ * @param unit  单位，可空
+ * @return 展示文本
+ */
+function avgText(value?: number | null, unit?: string) {
+  if (value == null) return '—'
+  const text = Number.isInteger(value) ? String(value) : value.toFixed(1)
+  return unit ? `${text}${unit}` : text
+}
+
+/**
+ * 解析线上筛选里的对象 ID。空或非法时不带这个条件。
+ *
+ * @return 对象主键；无法解析时 undefined
+ */
+function onlineTargetId() {
+  const raw = onlineQ.targetIdText.trim()
+  if (!raw) return undefined
+  const id = Number(raw)
+  return Number.isFinite(id) ? id : undefined
+}
+
+/**
+ * 拉取线上汇总和打分列表。数字只来自已留下的打分记录。
+ */
+async function loadOnline() {
+  if (!user.hasPerm('eval:run:view')) return
+  onlineLoading.value = true
+  try {
+    const targetId = onlineTargetId()
+    const from = onlineQ.range?.[0]
+    const to = onlineQ.range?.[1]
+    const { data } = await summarizeEvalOnline({
+      grain: onlineQ.grain,
+      from,
+      to,
+      targetType: onlineQ.targetType || undefined,
+      targetId
+    })
+    onlineBuckets.value = data.data.buckets || []
+    await loadOnlineScores()
+  } finally {
+    onlineLoading.value = false
+  }
+}
+
+/**
+ * 分页列出线上打分。
+ */
+async function loadOnlineScores() {
+  if (!user.hasPerm('eval:run:view')) return
+  const { data } = await pageEvalOnlineScores({
+    current: onlineQ.current,
+    size: onlineQ.size,
+    targetType: onlineQ.targetType || undefined,
+    targetId: onlineTargetId(),
+    verdict: onlineQ.verdict || undefined
+  })
+  onlineScores.value = data.data.records
+  onlineTotal.value = data.data.total
+}
+
+/**
+ * 翻页时只重拉打分列表，汇总数字保持当前筛选结果。
+ */
+async function reloadOnlineScores() {
+  onlineLoading.value = true
+  try {
+    await loadOnlineScores()
+  } finally {
+    onlineLoading.value = false
+  }
+}
+
+/**
+ * 打开线上失败回流。展示原始输入；写入后仍是待补断言。
+ *
+ * @param row 线上打分行
+ */
+function openOnlinePromote(row: EvalOnlineScoreRow) {
+  onlinePromoteForm.scoreId = row.id
+  onlinePromoteForm.suiteId = undefined
+  onlinePromoteForm.caseKey = ''
+  onlinePromoteForm.title = ''
+  onlinePromoteForm.note = ''
+  onlinePromoteForm.inputText = jsonPreview(row.input)
+  onlinePromoteOpen.value = true
+}
+
+/**
+ * 把线上失败的一轮写入套件。不写断言。
+ */
+async function onOnlinePromote() {
+  if (!onlinePromoteForm.suiteId) {
+    ElMessage.warning('请选择目标套件')
+    return
+  }
+  onlinePromoteSaving.value = true
+  try {
+    const { data } = await promoteEvalOnline(onlinePromoteForm.scoreId, {
+      suiteId: onlinePromoteForm.suiteId,
+      caseKey: onlinePromoteForm.caseKey || undefined,
+      title: onlinePromoteForm.title || undefined,
+      note: onlinePromoteForm.note || undefined
+    })
+    ElMessage.success(`已写入套件，新版本 v${data.data.currentVersion}。这条仍是待补断言。`)
+    onlinePromoteOpen.value = false
+  } finally {
+    onlinePromoteSaving.value = false
+  }
+}
+
+function jsonPreview(value: EvalJson | undefined) {
+  if (value == null) return '—'
+  if (typeof value === 'string') return value
+  try {
+    return JSON.stringify(value)
+  } catch {
+    return '—'
+  }
+}
+
+function compareRunLabel(row: EvalRunRow) {
+  return `跑批 #${row.id} · ${targetPrimary(row)}`
+}
+
+function changeLabel(change?: string) {
+  if (change === 'WORSE') return '变差'
+  if (change === 'FIXED') return '修复'
+  if (change === 'ERROR') return '出错'
+  return '不变'
+}
+
+function changeTagType(change?: string): 'success' | 'warning' | 'info' | 'danger' {
+  if (change === 'WORSE' || change === 'ERROR') return 'danger'
+  if (change === 'FIXED') return 'success'
+  return 'info'
+}
+
+/** 对比候选：拉最近跑批，页面自己选改前改后 */
+async function loadCompareRuns() {
+  if (!user.hasPerm('eval:run:view')) return
+  const { data } = await pageEvalRuns({ current: 1, size: 100 })
+  compareRunOptions.value = data.data.records
+}
+
+/**
+ * 发起对比。对象不同或套件版本不同时后端 comparable=false，页面展示原因。
+ */
+async function onCompare() {
+  if (!compareForm.beforeRunId || !compareForm.afterRunId) {
+    ElMessage.warning('请选择改前跑批和改后跑批')
+    return
+  }
+  compareLoading.value = true
+  try {
+    const { data } = await compareEvalRuns(compareForm.beforeRunId, compareForm.afterRunId)
+    compareResult.value = data.data
+    compareFilter.value = 'WORSE'
+  } finally {
+    compareLoading.value = false
+  }
 }
 
 /**
@@ -1416,6 +2369,21 @@ onActivated(() => {
     })
 })
 
+const runTargetOptions = computed(() => {
+  if (runForm.targetType === 'MA') {
+    return maDefs.value.map((one) => ({ id: one.id, name: one.name }))
+  }
+  if (runForm.targetType === 'WORKFLOW') {
+    return workflows.value.map((one) => ({ id: one.id, name: one.name }))
+  }
+  return agents.value.map((one) => ({ id: one.id, name: one.name }))
+})
+
+const filteredCompareItems = computed(() => {
+  const items = compareResult.value?.items || []
+  return items.filter((one: EvalCompareItem) => one.change === compareFilter.value)
+})
+
 void loadSuites()
 void ensureAgents()
 void loadSuiteOptions()
@@ -1444,6 +2412,9 @@ void loadSuiteOptions()
 .filter-input,
 .filter-select {
   width: 200px;
+}
+.filter-select-wide {
+  width: 280px;
 }
 .btn-icon {
   margin-right: 4px;
@@ -1553,8 +2524,27 @@ void loadSuiteOptions()
   background: var(--ah-surface-muted);
   border-radius: 8px;
   padding: 12px;
+  /* 顶部留出图标位置，长行不会被按钮压住 */
+  padding-right: 44px;
   font-size: 12px;
   line-height: 1.45;
+}
+/* JSON 框：作为复制图标的定位容器；图标压在框内右上角 */
+.report-frame {
+  position: relative;
+}
+.report-copy {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 1;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  color: var(--ah-text-secondary);
+}
+.report-copy:hover {
+  color: var(--ah-primary, #635bff);
 }
 .full {
   width: 100%;
@@ -1566,5 +2556,61 @@ void loadSuiteOptions()
   display: flex;
   justify-content: flex-end;
   margin-bottom: 8px;
+}
+.compare-block {
+  margin-bottom: 12px;
+}
+.compare-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.compare-delta {
+  margin: 0;
+  font-size: 14px;
+}
+.compare-card {
+  border: 1px solid var(--ah-border, #ebeef5);
+  border-radius: 8px;
+  padding: 12px 16px;
+  margin-bottom: 12px;
+}
+.compare-card-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  align-items: center;
+  margin-bottom: 12px;
+}
+.compare-card-head .meta-muted {
+  margin-left: 8px;
+}
+.compare-sides {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+}
+.compare-side h4 {
+  margin: 0 0 8px;
+  font-size: 13px;
+}
+.compare-side p {
+  margin: 0 0 6px;
+  font-size: 12px;
+  color: var(--ah-text-secondary);
+  word-break: break-all;
+}
+.turn-box {
+  padding: 8px 16px 8px 48px;
+}
+.turn-row {
+  display: flex;
+  gap: 16px;
+  align-items: center;
+  padding: 4px 0;
+  font-size: 12px;
 }
 </style>

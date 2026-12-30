@@ -63,6 +63,7 @@ public class EvalCaseRepositoryImpl implements EvalCaseRepository {
             entity.setSuiteVersion(one.getSuiteVersion());
             entity.setCaseKey(one.getCaseKey());
             entity.setTitle(one.getTitle());
+            entity.setTargetType(one.getTargetType() == null ? "AGENT" : one.getTargetType());
             entity.setTagsJson(one.getTagsJson());
             entity.setInputJson(one.getInputJson());
             entity.setExpectJson(one.getExpectJson());
@@ -108,6 +109,7 @@ public class EvalCaseRepositoryImpl implements EvalCaseRepository {
         one.setSuiteVersion(entity.getSuiteVersion());
         one.setCaseKey(entity.getCaseKey());
         one.setTitle(entity.getTitle());
+        one.setTargetType(entity.getTargetType());
         one.setTagsJson(entity.getTagsJson());
         one.setInputJson(entity.getInputJson());
         one.setExpectJson(entity.getExpectJson());

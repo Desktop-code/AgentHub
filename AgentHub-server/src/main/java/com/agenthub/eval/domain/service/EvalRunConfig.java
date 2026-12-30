@@ -19,6 +19,10 @@ public final class EvalRunConfig {
 
     /** openjudge 里指定 Judge 模型实例的字段名（定稿 §5.3）。 */
     public static final String JUDGE_MODEL_FIELD = "judge_model_instance_id";
+    /** 同一条用例重复次数；未指定按 1 */
+    public static final String REPEAT_COUNT_FIELD = "repeat_count";
+    /** 重复次数上限：单轮有上限，避免一次跑批把同一条用例炸成无限次 */
+    public static final int REPEAT_COUNT_MAX = 20;
 
     private EvalRunConfig() {
     }
@@ -361,6 +365,49 @@ public final class EvalRunConfig {
         }
         long value = node.asLong();
         return value >= 1_000L ? value : fallback;
+    }
+
+    /**
+     * 读取重复次数。缺失、非数字、小于 1 一律按 1（只运行一次）。
+     *
+     * @param config 合并后的配置，可空
+     * @return 1～{@link #REPEAT_COUNT_MAX}
+     */
+    public static int repeatCount(JsonNode config) {
+        if (config == null || !config.isObject()) {
+            return 1;
+        }
+        JsonNode node = config.get(REPEAT_COUNT_FIELD);
+        if (node == null || node.isNull()) {
+            node = config.get("repeatCount");
+        }
+        if (node == null || !node.isNumber()) {
+            return 1;
+        }
+        int value = node.asInt();
+        if (value < 1) {
+            return 1;
+        }
+        return Math.min(value, REPEAT_COUNT_MAX);
+    }
+
+    /**
+     * 把本跑批的重复次数钉进配置快照。未指定写成 1。
+     *
+     * @param config      已合并配置，可空
+     * @param repeatCount 已校验的次数
+     * @return 新节点
+     */
+    public static ObjectNode pinRepeatCount(JsonNode config, int repeatCount) {
+        ObjectNode root;
+        if (config != null && config.isObject()) {
+            root = ((ObjectNode) config).deepCopy();
+        } else {
+            root = JsonNodeFactory.instance.objectNode();
+        }
+        int pinned = repeatCount < 1 ? 1 : Math.min(repeatCount, REPEAT_COUNT_MAX);
+        root.put(REPEAT_COUNT_FIELD, pinned);
+        return root;
     }
 
     /**

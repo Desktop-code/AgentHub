@@ -501,6 +501,13 @@ agenthub:
     case-timeout-ms: ${AGENTHUB_EVAL_CASE_TIMEOUT_MS:180000}
     continue-on-case-error: true
     channel: EVAL
+    # 对话页一轮结束后异步打分：不挡对话；队列满只丢本次打分
+    online:
+      enabled: ${AGENTHUB_EVAL_ONLINE_ENABLED:true}
+      queue-capacity: ${AGENTHUB_EVAL_ONLINE_QUEUE:200}
+      workers: 1
+      timeout-ms: ${AGENTHUB_EVAL_ONLINE_TIMEOUT_MS:15000}
+      retry: 1
     # OpenJudge 软评分 sidecar（默认关；不进 gate_passed）
     openjudge:
       enabled: ${AGENTHUB_EVAL_OPENJUDGE_ENABLED:false}

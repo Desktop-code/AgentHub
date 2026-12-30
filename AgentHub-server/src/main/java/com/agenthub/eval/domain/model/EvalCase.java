@@ -23,6 +23,8 @@ public class EvalCase {
     private String caseKey;
     /** 标题 */
     private String title;
+    /** 被测对象类型：AGENT|MA|WORKFLOW；空按 AGENT */
+    private String targetType;
     /** 标签数组 JSON，如 ["rag","smoke"] */
     private String tagsJson;
     /** 输入 JSON（message / locale / plan_action / cache_policy） */

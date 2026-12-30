@@ -5,6 +5,7 @@ import com.agenthub.common.api.PageResult;
 import com.agenthub.common.api.Result;
 import com.agenthub.eval.api.dto.EvalBadCasePageReq;
 import com.agenthub.eval.api.dto.EvalBadCaseResp;
+import com.agenthub.eval.api.dto.EvalFillAssertionsReq;
 import com.agenthub.eval.api.dto.EvalImportResp;
 import com.agenthub.eval.api.dto.EvalPromoteFromResultReq;
 import com.agenthub.eval.api.dto.EvalPromoteFromTraceReq;
@@ -73,5 +74,17 @@ public class EvalBadCaseController {
     public Result<EvalImportResp> fromTrace(@PathVariable Long id,
                                             @Valid @RequestBody EvalPromoteFromTraceReq req) {
         return Result.ok(badCases.promoteFromTrace(id, req));
+    }
+
+    /**
+     * 给待补断言的坏案补检查并升版。保存前该结果仍是待补断言。
+     *
+     * @param req 结果与断言
+     * @return 升版结果
+     */
+    @SaCheckPermission(EvalPermissions.SUITE_EDIT)
+    @PostMapping("/results/assertions")
+    public Result<EvalImportResp> fillAssertions(@Valid @RequestBody EvalFillAssertionsReq req) {
+        return Result.ok(badCases.fillAssertions(req));
     }
 }
