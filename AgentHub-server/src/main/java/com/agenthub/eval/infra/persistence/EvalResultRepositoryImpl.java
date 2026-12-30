@@ -49,10 +49,12 @@ public class EvalResultRepositoryImpl implements EvalResultRepository {
             entity.setSortOrder(one.getSortOrder() == null ? 0 : one.getSortOrder());
             // 占位行：判定与评分字段全部留空，由后续刀回填
             entity.setVerdict(null);
+            entity.setRepeatSummary(null);
             entity.setRulePassed(null);
             entity.setOpenjudgeStatus(null);
             entity.setScoresJson(null);
             entity.setArtifactSummaryJson(null);
+            entity.setRepeatsJson(null);
             entity.setSessionId(null);
             entity.setTraceId(null);
             entity.setCacheHit(null);
@@ -150,10 +152,12 @@ public class EvalResultRepositoryImpl implements EvalResultRepository {
                 .eq(EvalResultEntity::getRunId, result.getRunId())
                 .eq(EvalResultEntity::getTenantId, result.getTenantId())
                 .set(EvalResultEntity::getVerdict, result.getVerdict() == null ? null : result.getVerdict().name())
+                .set(EvalResultEntity::getRepeatSummary, result.getRepeatSummary())
                 .set(EvalResultEntity::getRulePassed, result.getRulePassed())
                 .set(EvalResultEntity::getOpenjudgeStatus, result.getOpenjudgeStatus())
                 .set(EvalResultEntity::getScoresJson, result.getScoresJson())
                 .set(EvalResultEntity::getArtifactSummaryJson, result.getArtifactSummaryJson())
+                .set(EvalResultEntity::getRepeatsJson, result.getRepeatsJson())
                 .set(EvalResultEntity::getSessionId, result.getSessionId())
                 .set(EvalResultEntity::getTraceId, result.getTraceId())
                 .set(EvalResultEntity::getCacheHit, result.getCacheHit())
@@ -175,10 +179,12 @@ public class EvalResultRepositoryImpl implements EvalResultRepository {
         one.setCaseId(entity.getCaseId());
         one.setSortOrder(entity.getSortOrder());
         one.setVerdict(EvalVerdict.parse(entity.getVerdict()));
+        one.setRepeatSummary(entity.getRepeatSummary());
         one.setRulePassed(entity.getRulePassed());
         one.setOpenjudgeStatus(entity.getOpenjudgeStatus());
         one.setScoresJson(entity.getScoresJson());
         one.setArtifactSummaryJson(entity.getArtifactSummaryJson());
+        one.setRepeatsJson(entity.getRepeatsJson());
         one.setSessionId(entity.getSessionId());
         one.setTraceId(entity.getTraceId());
         one.setCacheHit(entity.getCacheHit());

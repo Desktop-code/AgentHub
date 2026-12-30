@@ -70,7 +70,7 @@ class EvalBadCaseAppServiceTest {
         runService = new EvalRunAppService(suites, cases, runs, results, assembler,
                 () -> currentTenant, operator, operLog, json, runner, properties,
                 mock(com.agenthub.model.domain.repository.ModelInstanceRepository.class));
-        badCases = new EvalBadCaseAppService(results, runs, caseStore, assembler,
+        badCases = new EvalBadCaseAppService(results, runs, cases, caseStore, assembler,
                 () -> currentTenant, operator, operLog, json);
 
         suiteId = caseStore.create(suiteReq("t.bad", 2, 0)).getId();
@@ -149,7 +149,7 @@ class EvalBadCaseAppServiceTest {
     }
 
     /**
-     * 坏案分页默认仅 FAIL；租户隔离。
+     * 坏案分页默认全部（待补断言 + 规则失败）；ERROR 默认不进；租户隔离。
      */
     @Test
     void pageBadCasesDefaultsToFailAndIsolatesTenant() {

@@ -15,6 +15,7 @@ import com.agenthub.eval.domain.model.EvalResult;
 import com.agenthub.eval.domain.model.EvalRun;
 import com.agenthub.eval.domain.model.EvalRunStatus;
 import com.agenthub.eval.domain.model.EvalSuite;
+import com.agenthub.eval.domain.model.EvalTargetType;
 import com.agenthub.eval.domain.model.EvalVerdict;
 import com.agenthub.eval.domain.repository.EvalCaseRepository;
 import com.agenthub.eval.domain.repository.EvalResultRepository;
@@ -40,7 +41,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * 评测跑批用例。所属域：eval 的 application。
@@ -126,14 +129,22 @@ public class EvalRunAppService {
         EvalSuite suite = requireRunnableSuite(req.getSuiteId(), tenantId);
         int version = resolveVersion(suite, req.getSuiteVersion());
 
+        EvalTargetType targetType = resolveTargetType(req);
+        Long targetId = resolveTargetId(req, targetType);
         List<EvalCase> enabledCases = cases.listByVersion(suite.getId(), version).stream()
                 .filter(one -> one.getEnabled() == null || one.getEnabled() == EvalSuite.ENABLED)
                 .toList();
+        // 一次跑批只收与被测对象同类的用例；其它类型不进本 run，也不算通过
+        List<EvalCase> matchedCases = enabledCases.stream()
+                .filter(one -> EvalTargetType.same(one.getTargetType(), targetType.name()))
+                .toList();
         // N=0 明确拒绝：空跑既验证不了任何东西，又会在列表里堆一堆「成功 0/0」的假绿记录
-        if (enabledCases.isEmpty()) {
+        if (matchedCases.isEmpty()) {
             throw new BizException(ErrorCode.BAD_REQUEST,
-                    "套件版本 " + version + " 没有可跑用例，请先导入启用的用例");
+                    "套件版本 " + version + " 没有与被测对象（" + targetType.getLabel()
+                            + "）同类的启用用例，请先导入对应用例");
         }
+        enabledCases = matchedCases;
         if (enabledCases.size() > EvalSpecs.CASES_MAX) {
             throw new BizException(ErrorCode.BAD_REQUEST, "单个套件最多 " + EvalSpecs.CASES_MAX + " 条用例");
         }
@@ -153,18 +164,25 @@ public class EvalRunAppService {
                                 assembler.readNode(suite.getDefaultConfigJson())),
                         req.getConfigOverride()),
                 judgeModelInstanceId);
+        // 重复次数：顶层优先，其次 config_override；都没给就是 1，和现在一样只跑一次
+        int repeatCount = resolveRepeatCount(req);
+        mergedConfig = EvalRunConfig.pinRepeatCount(mergedConfig, repeatCount);
         Long operatorId = operatorContext.requireUserId();
 
         EvalRun run = new EvalRun();
         run.setTenantId(tenantId);
         run.setSuiteId(suite.getId());
         run.setSuiteVersion(version);
-        run.setAgentId(req.getAgentId());
+        run.setTargetType(targetType.name());
+        run.setTargetId(targetId);
+        // AGENT 跑批继续写 agent_id，方案 / 工作流留空
+        run.setAgentId(targetType == EvalTargetType.AGENT ? targetId : null);
         // 真指纹要装配完 runtime/模型槽才算得出，属刀2b；本刀留空并在出参里注明
         run.setAgentSnapshotHash(null);
         run.setStatus(EvalRunStatus.PENDING);
         run.setGatePassed(null);
         run.setTotalCases(enabledCases.size());
+        run.setRepeatCount(repeatCount);
         // 软评分开关只认本 run 的选择；无模型即 0（RuleScorer 不受影响）
         run.setOpenjudgeEnabled(judgeModelInstanceId != null ? 1 : 0);
         run.setConfigJson(EvalSpecs.writeJson(json, mergedConfig));
@@ -175,10 +193,11 @@ public class EvalRunAppService {
 
         operLogWriter.write("eval", "createRun", "eval_run", String.valueOf(runId),
                 "建评测跑批：套件 " + suite.getSuiteKey() + " v" + version
-                        + "，Agent " + req.getAgentId() + "，计划 " + enabledCases.size() + " 条"
+                        + "，" + targetType.getLabel() + " " + targetId + "，计划 " + enabledCases.size() + " 条"
+                        + "，重复 " + repeatCount + " 次"
                         + "，打分模型 " + (judgeModelInstanceId == null ? "不打分" : judgeModelInstanceId));
-        log.info("评测跑批已建单 run={} suite={} v{} cases={}", runId, suite.getSuiteKey(), version,
-                enabledCases.size());
+        log.info("评测跑批已建单 run={} suite={} v{} cases={} repeat={}", runId, suite.getSuiteKey(), version,
+                enabledCases.size(), repeatCount);
         return getRun(runId);
     }
 
@@ -224,8 +243,17 @@ public class EvalRunAppService {
         long current = req == null ? 1 : req.getCurrent();
         long size = req == null ? 20 : req.getSize();
         PageResult<EvalResult> page = results.pageByRun(run.getId(), run.getTenantId(), current, size);
+        Map<Long, EvalCase> byId = new HashMap<>();
+        Map<String, EvalCase> byKey = new HashMap<>();
+        for (EvalCase one : cases.listByVersion(run.getSuiteId(), run.getSuiteVersion())) {
+            if (one.getId() != null) {
+                byId.put(one.getId(), one);
+            }
+            byKey.put(one.getCaseKey(), one);
+        }
         return PageResult.of(page.getTotal(), page.getCurrent(), page.getSize(),
-                page.getRecords().stream().map(assembler::toResultResp).toList());
+                page.getRecords().stream().map(row -> fillCase(assembler.toResultResp(row),
+                        row.getCaseId() != null ? byId.get(row.getCaseId()) : byKey.get(row.getCaseKey()))).toList());
     }
 
     /**
@@ -343,6 +371,35 @@ public class EvalRunAppService {
     }
 
     /**
+     * 解析重复次数：顶层 {@code repeat_count} 优先，其次覆盖配置；都空则 1。
+     * 小于 1 或大于上限直接 400，不静默改成别的次数。
+     *
+     * @param req 建跑请求
+     * @return 1～上限
+     * @throws BizException 次数非法
+     */
+    private int resolveRepeatCount(EvalRunCreateReq req) {
+        Integer requested = req.getRepeatCount();
+        if (requested == null && req.getConfigOverride() != null && req.getConfigOverride().isObject()) {
+            JsonNode node = req.getConfigOverride().get("repeat_count");
+            if (node == null) {
+                node = req.getConfigOverride().get("repeatCount");
+            }
+            if (node != null && node.isNumber()) {
+                requested = node.asInt();
+            }
+        }
+        if (requested == null) {
+            return 1;
+        }
+        if (requested < 1 || requested > EvalRunConfig.REPEAT_COUNT_MAX) {
+            throw new BizException(ErrorCode.BAD_REQUEST,
+                    "重复次数只能是 1～" + EvalRunConfig.REPEAT_COUNT_MAX + "，当前 " + requested);
+        }
+        return requested;
+    }
+
+    /**
      * 解析本 run 的打分模型：顶层字段优先，其次 {@code config_override.openjudge.judge_model_instance_id}。
      * <p>两处都没有非空值 → 返回 null（本 run 不打分）。<b>不回落到</b> suite default 或全局 yml，
      * 避免「没选模型却被默认配置拉去打分」。
@@ -392,6 +449,45 @@ public class EvalRunAppService {
      * @return 可跑套件
      * @throws BizException 404 或 400
      */
+    /**
+     * 解析被测对象类型：显式 target_type 优先；只传 agent_id 时按 AGENT。
+     */
+    private EvalTargetType resolveTargetType(EvalRunCreateReq req) {
+        if (req.getTargetType() != null && !req.getTargetType().isBlank()) {
+            return EvalTargetType.parseOrAgent(req.getTargetType());
+        }
+        if (req.getAgentId() != null) {
+            return EvalTargetType.AGENT;
+        }
+        throw new BizException(ErrorCode.BAD_REQUEST, "请选择被测对象类型和具体对象");
+    }
+
+    /**
+     * 解析被测对象主键：target_id 优先；AGENT 可回落 agent_id。
+     */
+    private Long resolveTargetId(EvalRunCreateReq req, EvalTargetType type) {
+        if (req.getTargetId() != null) {
+            return req.getTargetId();
+        }
+        if (type == EvalTargetType.AGENT && req.getAgentId() != null) {
+            return req.getAgentId();
+        }
+        throw new BizException(ErrorCode.BAD_REQUEST, "请选择具体的被测对象");
+    }
+
+    /**
+     * 把用例标题 / 输入 / 期望填进结果行，详情页才能展开多轮并对照原文。
+     */
+    private EvalResultResp fillCase(EvalResultResp resp, EvalCase caseRow) {
+        if (resp == null || caseRow == null) {
+            return resp;
+        }
+        resp.setTitle(caseRow.getTitle());
+        resp.setInput(assembler.readNode(caseRow.getInputJson()));
+        resp.setExpect(assembler.readNode(caseRow.getExpectJson()));
+        return resp;
+    }
+
     private EvalSuite requireRunnableSuite(Long suiteId, long tenantId) {
         if (suiteId == null) {
             throw new BizException(ErrorCode.BAD_REQUEST, "suite_id 不能为空");

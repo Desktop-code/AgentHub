@@ -27,8 +27,10 @@ public class EvalResultEntity {
     private String caseKey;
     private Long caseId;
     private Integer sortOrder;
-    /** PASS|FAIL|ERROR|SKIPPED；未跑完为 null */
+    /** PASS|FAIL|ERROR|SKIPPED|PENDING_ASSERT；未跑完为 null */
     private String verdict;
+    /** ALWAYS_PASS|PARTIAL_PASS|NEVER_PASS|PENDING_ASSERT */
+    private String repeatSummary;
     private Integer rulePassed;
     /** OK|SKIPPED|ERROR|DISABLED */
     private String openjudgeStatus;
@@ -36,6 +38,8 @@ public class EvalResultEntity {
     private String scoresJson;
     @ToString.Exclude
     private String artifactSummaryJson;
+    @ToString.Exclude
+    private String repeatsJson;
     private String sessionId;
     private String traceId;
     private Integer cacheHit;

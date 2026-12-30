@@ -25,6 +25,13 @@ public class EvalCaseSpec {
     private String caseKey;
     /** 标题，必填 */
     private String title;
+    /**
+     * 被测对象类型：AGENT / MA / WORKFLOW。
+     * 空则按 AGENT，便于只测 Agent 的套件继续导入。
+     */
+    @JsonProperty("target_type")
+    @JsonAlias("targetType")
+    private String targetType;
     /** 标签 */
     private List<String> tags = new ArrayList<>();
     /** 展示与执行序 */

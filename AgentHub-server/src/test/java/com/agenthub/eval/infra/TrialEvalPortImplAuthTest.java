@@ -5,7 +5,6 @@ import com.agenthub.common.error.ErrorCode;
 import com.agenthub.eval.application.EvalRunFlight;
 import com.agenthub.eval.domain.model.EvalArtifact;
 import com.agenthub.eval.domain.model.EvalTrialRequest;
-import com.agenthub.obs.domain.repository.ObsTraceRepository;
 import com.agenthub.runtime.api.dto.MessageResp;
 import com.agenthub.runtime.api.dto.SessionResp;
 import com.agenthub.runtime.application.TrialRunAppService;
@@ -43,7 +42,7 @@ class TrialEvalPortImplAuthTest {
 
     private TrialSessionAppService sessions;
     private TrialRunAppService runs;
-    private ObsTraceRepository traces;
+    private EvalTraceArtifactReader traces;
     private EvalRunFlight flight;
     private TrialEvalPortImpl port;
 
@@ -51,9 +50,9 @@ class TrialEvalPortImplAuthTest {
     void setUp() {
         sessions = mock(TrialSessionAppService.class);
         runs = mock(TrialRunAppService.class);
-        traces = mock(ObsTraceRepository.class);
+        traces = mock(EvalTraceArtifactReader.class);
         flight = new EvalRunFlight();
-        port = new TrialEvalPortImpl(sessions, runs, traces, flight);
+        port = new TrialEvalPortImpl(sessions, runs, traces, mock(EvalWorkspaceFileReader.class), flight);
     }
 
     @AfterEach

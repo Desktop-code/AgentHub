@@ -31,8 +31,13 @@ public class EvalResult {
     private Long caseId;
     /** 执行与展示序，越小越前 */
     private Integer sortOrder;
-    /** 判定；占位行为 null */
+    /** 判定；占位行为 null。重复多次时：每次都过才是 PASS，部分通过写成 FAIL */
     private EvalVerdict verdict;
+    /**
+     * 重复汇总：ALWAYS_PASS / PARTIAL_PASS / NEVER_PASS / PENDING_ASSERT。
+     * 单次运行也会写入，便于详情展示；没有断言时只能是 PENDING_ASSERT。
+     */
+    private String repeatSummary;
     /** 规则门禁是否通过：1/0/null */
     private Integer rulePassed;
     /** OpenJudge 状态：OK|SKIPPED|ERROR|DISABLED；本刀不写 */
@@ -41,6 +46,8 @@ public class EvalResult {
     private String scoresJson;
     /** 终答摘要 / 工具列表 / usage（JSON 文本） */
     private String artifactSummaryJson;
+    /** 每一次重复的判定、输入、实际输出和调用追踪（JSON 数组文本） */
+    private String repeatsJson;
     /** 现网试跑会话 id；本刀不写 */
     private String sessionId;
     /** 链路追踪 id；本刀不写 */

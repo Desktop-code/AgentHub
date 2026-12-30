@@ -42,8 +42,8 @@ class EvalRunControllerAnnotationsTest {
                     "权限码必须是跑批常量：" + method.getName() + " -> " + values[0]);
             checked++;
         }
-        // 7 个端点：page / create / execute / get / results / report / cancel
-        assertEquals(7, checked, "端点数量异常：" + checked);
+        // 8 个端点：page / create / compare / execute / get / results / report / cancel
+        assertEquals(8, checked, "端点数量异常：" + checked);
     }
 
     @Test

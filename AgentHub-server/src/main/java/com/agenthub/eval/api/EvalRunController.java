@@ -7,7 +7,10 @@ import com.agenthub.eval.api.dto.EvalResultPageReq;
 import com.agenthub.eval.api.dto.EvalResultResp;
 import com.agenthub.eval.api.dto.EvalRunCreateReq;
 import com.agenthub.eval.api.dto.EvalRunPageReq;
+import com.agenthub.eval.api.dto.EvalCompareReq;
+import com.agenthub.eval.api.dto.EvalCompareResp;
 import com.agenthub.eval.api.dto.EvalRunResp;
+import com.agenthub.eval.application.EvalCompareAppService;
 import com.agenthub.eval.application.EvalRunAppService;
 import com.agenthub.eval.application.EvalRunnerAppService;
 import jakarta.validation.Valid;
@@ -27,6 +30,7 @@ import org.springframework.web.bind.annotation.RestController;
  * <pre>
  *   GET  /api/eval/runs                跑批分页
  *   POST /api/eval/runs                建跑（PENDING）
+ *   POST /api/eval/runs/compare        两次跑批对比
  *   POST /api/eval/runs/{id}/execute   开跑
  *   GET  /api/eval/runs/{id}           查状态与汇总
  *   GET  /api/eval/runs/{id}/results   分页结果
@@ -42,14 +46,29 @@ public class EvalRunController {
 
     private final EvalRunAppService runs;
     private final EvalRunnerAppService runner;
+    private final EvalCompareAppService compare;
 
     /**
-     * @param runs   跑批壳（建/查/取消/报告）
-     * @param runner 真执行
+     * @param runs    跑批壳（建/查/取消/报告）
+     * @param runner  真执行
+     * @param compare 两次跑批对比
      */
-    public EvalRunController(EvalRunAppService runs, EvalRunnerAppService runner) {
+    public EvalRunController(EvalRunAppService runs, EvalRunnerAppService runner, EvalCompareAppService compare) {
         this.runs = runs;
         this.runner = runner;
+        this.compare = compare;
+    }
+
+    /**
+     * 对比两次跑批。不可比时仍返回原因，由页面展示。
+     *
+     * @param req 改前 / 改后
+     * @return 对比结果
+     */
+    @SaCheckPermission(EvalPermissions.RUN_VIEW)
+    @PostMapping("/compare")
+    public Result<EvalCompareResp> compareRuns(@Valid @RequestBody EvalCompareReq req) {
+        return Result.ok(compare.compare(req));
     }
 
     /**

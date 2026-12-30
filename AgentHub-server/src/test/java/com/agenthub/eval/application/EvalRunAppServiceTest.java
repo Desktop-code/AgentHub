@@ -268,7 +268,7 @@ class EvalRunAppServiceTest {
     }
 
     /**
-     * 边界：该版本没有启用用例 → 400「无可跑用例」，不建空 run（N=0 的假绿不做）。
+     * 边界：该版本没有与被测对象同类的启用用例 → 400，不建空 run（N=0 的假绿不做）。
      */
     @Test
     void createRunRejectsVersionWithoutEnabledCases() {
@@ -277,7 +277,7 @@ class EvalRunAppServiceTest {
 
         BizException ex = assertThrows(BizException.class, () -> service.createRun(runReq(disabledSuite, null)));
         assertEquals(ErrorCode.BAD_REQUEST, ex.getErrorCode());
-        assertTrue(ex.getMessage().contains("没有可跑用例"));
+        assertTrue(ex.getMessage().contains("没有与被测对象"));
         assertEquals(0, results.countByRun(1L), "拒绝时不得残留任何结果行");
     }
 

@@ -42,6 +42,9 @@ public class EvalProperties {
     /** EvalScope 可选桥全局缺省（默认关） */
     private EvalScope evalscope = new EvalScope();
 
+    /** 对话页一轮结束后的线上打分 */
+    private Online online = new Online();
+
     /**
      * @return 当前租户
      */
@@ -152,6 +155,20 @@ public class EvalProperties {
      */
     public void setReport(Report report) {
         this.report = report == null ? new Report() : report;
+    }
+
+    /**
+     * @return 线上打分配置
+     */
+    public Online getOnline() {
+        return online;
+    }
+
+    /**
+     * @param online 线上打分配置
+     */
+    public void setOnline(Online online) {
+        this.online = online == null ? new Online() : online;
     }
 
     /**
@@ -346,6 +363,64 @@ public class EvalProperties {
 
         public void setNote(String note) {
             this.note = note;
+        }
+    }
+
+    /**
+     * 线上打分缺省。所属域：eval 的 infra。
+     * <p>默认开启；队列有界，拒收只打日志。超时当打分失败，不改对话终态。
+     */
+    public static class Online {
+
+        /** 总闸；false 时挂钩直接返回，零打分 */
+        private boolean enabled = true;
+        /** 异步队列容量 */
+        private int queueCapacity = 200;
+        /** 工作线程数，保守 */
+        private int workers = 1;
+        /** 单次打分超时毫秒 */
+        private long timeoutMs = 15_000L;
+        /** 失败后再试次数；计入上限，禁止对失败全集重炸 */
+        private int retry = 1;
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public int getQueueCapacity() {
+            return queueCapacity;
+        }
+
+        public void setQueueCapacity(int queueCapacity) {
+            this.queueCapacity = queueCapacity;
+        }
+
+        public int getWorkers() {
+            return workers;
+        }
+
+        public void setWorkers(int workers) {
+            this.workers = workers;
+        }
+
+        public long getTimeoutMs() {
+            return timeoutMs;
+        }
+
+        public void setTimeoutMs(long timeoutMs) {
+            this.timeoutMs = timeoutMs;
+        }
+
+        public int getRetry() {
+            return retry;
+        }
+
+        public void setRetry(int retry) {
+            this.retry = retry;
         }
     }
 }

@@ -9,6 +9,7 @@ import java.util.Locale;
  * 单 case 判定结果。所属域：eval 的 domain。落库为 eval_result.verdict（VARCHAR(16)）。
  * <p>口径：Trial 成功后由 RuleScorer 写 {@link #PASS}/{@link #FAIL}；
  * 基础设施失败写 {@link #ERROR}（不因规则改写）；取消收尾写 {@link #SKIPPED}。
+ * 没有断言时写 {@link #PENDING_ASSERT}，不算通过、不计入通过数、不能进门禁。
  * 线程：枚举无状态。
  */
 public enum EvalVerdict {
@@ -20,7 +21,9 @@ public enum EvalVerdict {
     /** 基础设施错误导致该 case 没跑出结论 */
     ERROR("错误"),
     /** 未执行（用户取消 / 跳过） */
-    SKIPPED("跳过");
+    SKIPPED("跳过"),
+    /** 用例还没有断言，待补齐后才能进门禁 */
+    PENDING_ASSERT("待补断言");
 
     private final String label;
 

@@ -40,11 +40,14 @@ public class EvalRunRepositoryImpl implements EvalRunRepository {
         entity.setTenantId(run.getTenantId());
         entity.setSuiteId(run.getSuiteId());
         entity.setSuiteVersion(run.getSuiteVersion());
+        entity.setTargetType(run.getTargetType() == null ? "AGENT" : run.getTargetType());
+        entity.setTargetId(run.getTargetId());
         entity.setAgentId(run.getAgentId());
         entity.setAgentSnapshotHash(run.getAgentSnapshotHash());
         entity.setStatus(run.getStatus() == null ? EvalRunStatus.PENDING.name() : run.getStatus().name());
         entity.setGatePassed(run.getGatePassed());
         entity.setTotalCases(run.getTotalCases() == null ? 0 : run.getTotalCases());
+        entity.setRepeatCount(run.getRepeatCount() == null || run.getRepeatCount() < 1 ? 1 : run.getRepeatCount());
         // 建跑时四个计数器恒为 0：占位结果行还没有任何判定，先显式写 0 避免 null 与 0 两种「空」
         entity.setPassed(0);
         entity.setFailed(0);
@@ -157,12 +160,15 @@ public class EvalRunRepositoryImpl implements EvalRunRepository {
         run.setTenantId(entity.getTenantId());
         run.setSuiteId(entity.getSuiteId());
         run.setSuiteVersion(entity.getSuiteVersion());
+        run.setTargetType(entity.getTargetType());
+        run.setTargetId(entity.getTargetId());
         run.setAgentId(entity.getAgentId());
         run.setAgentSnapshotHash(entity.getAgentSnapshotHash());
         // 脏状态值走 parse 直接抛错，不静默当 PENDING：否则会把「库被手改」伪装成正常待跑
         run.setStatus(EvalRunStatus.parse(entity.getStatus()));
         run.setGatePassed(entity.getGatePassed());
         run.setTotalCases(entity.getTotalCases());
+        run.setRepeatCount(entity.getRepeatCount() == null || entity.getRepeatCount() < 1 ? 1 : entity.getRepeatCount());
         run.setPassed(entity.getPassed());
         run.setFailed(entity.getFailed());
         run.setErrored(entity.getErrored());

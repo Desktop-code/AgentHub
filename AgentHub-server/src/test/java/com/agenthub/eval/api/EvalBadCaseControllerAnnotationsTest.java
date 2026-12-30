@@ -45,8 +45,8 @@ class EvalBadCaseControllerAnnotationsTest {
                     "权限码越界：" + method.getName() + " -> " + values[0]);
             checked++;
         }
-        // pageResults / fromResult / fromTrace
-        assertEquals(3, checked, "端点数量异常：" + checked);
+        // pageResults / fromResult / fromTrace / fillAssertions
+        assertEquals(4, checked, "端点数量异常：" + checked);
     }
 
     /**

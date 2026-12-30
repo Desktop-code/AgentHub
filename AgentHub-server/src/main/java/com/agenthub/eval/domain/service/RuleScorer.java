@@ -19,6 +19,7 @@ import java.util.regex.PatternSyntaxException;
  * 规则硬门禁打分器。所属域：eval 的 domain。
  * <p>纯确定性、零 LLM、无 HTTP/Trial：只读 {@link EvalArtifact} + assertions_json。
  * <p>P0 类型对齐定稿 §3.4（不含 span_exists / llm_judge_inline）。
+ * 过程与产物检查（文件、工具参数、失败步骤、禁止动作、方案成员/交接/检查）见 {@link EvalProcessChecks}。
  * <p>口径：
  * <ul>
  *   <li>空断言 → rule_passed=true；</li>
@@ -113,6 +114,15 @@ public final class RuleScorer {
                 case "max_latency_ms" -> maxLatency(art, args, blocking);
                 case "prompt_chars_max" -> promptCharsMax(art, args, blocking);
                 case "cache_hit_equals" -> cacheHitEquals(art, args, blocking);
+                case "file_left" -> EvalProcessChecks.fileLeft(art, args, blocking);
+                case "tool_args_match" -> EvalProcessChecks.toolArgsMatch(art, args, blocking);
+                case "no_failed_process" -> EvalProcessChecks.noFailedProcess(art, blocking);
+                case "action_forbidden" -> EvalProcessChecks.actionForbidden(art, args, blocking);
+                case "member_appeared" -> EvalProcessChecks.memberAppeared(art, args, blocking);
+                case "handoff_occurred" -> EvalProcessChecks.handoffOccurred(art, args, blocking);
+                case "check_member_appeared" -> EvalProcessChecks.checkMemberAppeared(art, args, blocking);
+                case "reached_terminal" -> EvalProcessChecks.reachedTerminal(art, args, blocking);
+                case "workflow_output" -> EvalProcessChecks.workflowOutput(art, args, blocking);
                 case "llm_judge_inline", "span_exists" -> AssertionResult.of(type, blocking, false,
                         "断言类型 " + type + " 不在 RuleScorer P0 范围");
                 default -> AssertionResult.of(type, blocking, false, "未知断言类型：" + type);

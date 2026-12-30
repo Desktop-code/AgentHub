@@ -17,9 +17,22 @@ public class EvalResultResp {
     private Long runId;
     private String caseKey;
     private Long caseId;
+    /** 用例标题，详情展开用 */
+    private String title;
+    /** 用例输入（含多轮 turns） */
+    private JsonNode input;
+    /** 用例期望 */
+    private JsonNode expect;
     private Integer sortOrder;
-    /** PASS|FAIL|ERROR|SKIPPED；null = 尚未出判定 */
+    /** PASS|FAIL|ERROR|SKIPPED|PENDING_ASSERT；null = 尚未出判定 */
     private String verdict;
+    /**
+     * 重复汇总：ALWAYS_PASS / PARTIAL_PASS / NEVER_PASS / PENDING_ASSERT。
+     * 部分通过不能显示成每次都过；没有断言时仍是 PENDING_ASSERT。
+     */
+    private String repeatSummary;
+    /** 每一次重复的判定、输入、实际输出和调用追踪 */
+    private JsonNode repeats;
     /** 1 规则门禁通过 / 0 未通过 / null 未判定 */
     private Integer rulePassed;
     /** OK|SKIPPED|ERROR|DISABLED */

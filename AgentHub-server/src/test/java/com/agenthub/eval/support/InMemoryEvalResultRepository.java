@@ -125,10 +125,12 @@ public class InMemoryEvalResultRepository implements EvalResultRepository {
             return 0;
         }
         stored.setVerdict(result.getVerdict());
+        stored.setRepeatSummary(result.getRepeatSummary());
         stored.setRulePassed(result.getRulePassed());
         stored.setOpenjudgeStatus(result.getOpenjudgeStatus());
         stored.setScoresJson(result.getScoresJson());
         stored.setArtifactSummaryJson(result.getArtifactSummaryJson());
+        stored.setRepeatsJson(result.getRepeatsJson());
         stored.setSessionId(result.getSessionId());
         stored.setTraceId(result.getTraceId());
         stored.setCacheHit(result.getCacheHit());

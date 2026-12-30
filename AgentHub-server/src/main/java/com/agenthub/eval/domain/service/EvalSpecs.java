@@ -7,6 +7,7 @@ import com.agenthub.common.text.FieldText;
 import com.agenthub.eval.domain.model.EvalCase;
 import com.agenthub.eval.domain.model.EvalCaseSpec;
 import com.agenthub.eval.domain.model.EvalSuite;
+import com.agenthub.eval.domain.model.EvalTargetType;
 import com.agenthub.eval.domain.model.EvalSuiteSpec;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -102,6 +103,7 @@ public final class EvalSpecs {
         }
         one.setCaseKey(requiredText(one.getCaseKey(), KEY_MAX, "case_key"));
         one.setTitle(requiredText(one.getTitle(), TITLE_MAX, "标题"));
+        one.setTargetType(EvalTargetType.parseOrAgent(one.getTargetType()).name());
 
         // input 必填：评测最基础的信息是「发什么」。缺 message 的用例跑起来只能空转
         JsonNode input = one.getInput();
@@ -166,6 +168,7 @@ public final class EvalSpecs {
             row.setSuiteVersion(version);
             row.setCaseKey(one.getCaseKey());
             row.setTitle(one.getTitle());
+            row.setTargetType(EvalTargetType.parseOrAgent(one.getTargetType()).name());
             row.setTagsJson(writeJson(json, one.getTags()));
             row.setInputJson(writeJson(json, one.getInput()));
             row.setExpectJson(writeJson(json, one.getExpect()));

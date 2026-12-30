@@ -23,6 +23,8 @@ public class EvalCaseEntity extends EvalAuditEntity {
     private Integer suiteVersion;
     private String caseKey;
     private String title;
+    /** AGENT|MA|WORKFLOW */
+    private String targetType;
     /** JSON 列：标签数组 */
     private String tagsJson;
     @ToString.Exclude
