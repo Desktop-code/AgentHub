@@ -71,6 +71,10 @@ AgentHub-web/scripts/*.selftest.ts
 AgentHub-web/scripts/*.selftest.mjs
 AgentHub-web/tests/_*.json
 
+# 评测固定用例：针对本机配置维护，只留本地、不随仓库分发
+# （fixed-suite.json / README.md / reports/ 运行记录）；eval/samples/ 仍正常入库
+AgentHub-server/src/main/resources/eval/fixed/
+
 # 本地知识图谱与编辑器配置
 .cursor/mcp.json
 .devctx
